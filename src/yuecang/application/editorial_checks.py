@@ -1,7 +1,9 @@
 """Book terminology, branch-bound reading notes and read-only export checks."""
 import json
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+
+from .review_scope import chapters
 
 from yuecang.storage.project import DomainError, canonical, uid
 
@@ -24,14 +26,65 @@ def reading_notes(db, revision_id, branch_id=None):
     return [dict(row) | {"anchors": json.loads(row["anchors"])} for row in records]
 
 
-def editorial_records(wb, revision_id, branch_id):
-    revision = wb.revision(revision_id, summary=True)
+def _queue_page(db, wb, revision, branch_id, state, scope, search, offset, limit):
+    if state not in {"open", "resolved", "all"} or not 0 <= offset < 2**63 or not 1 <= limit <= 100:
+        raise DomainError("note_filter", "批注状态或分页范围无效")
+    sections = chapters(revision["blocks"])
+    if scope not in {"all", "historical"} and not any(chapter["id"] == scope for chapter in sections):
+        raise DomainError("note_filter", "当前修订没有所选章节")
+    # Temporary index on this connection only. Sort by the current manuscript,
+    # not the insertion date, while retaining notes whose block has gone away.
+    db.execute("CREATE TEMP TABLE note_positions(block_id TEXT PRIMARY KEY,number INTEGER,chapter TEXT)")
+    positions = ((bid, chapter["id"]) for chapter in sections for bid in chapter["block_ids"])
+    db.executemany("INSERT INTO note_positions VALUES(?,?,?)",
+                   ((bid, number, chapter_id) for number, (bid, chapter_id) in enumerate(positions, 1)))
+    where = """ FROM reading_notes n JOIN lineage l ON l.id=n.revision_id
+        LEFT JOIN note_positions p ON p.block_id=n.block_id WHERE n.branch_id=?"""
+    params = [revision["id"], branch_id]
+    if scope == "historical":
+        where += " AND p.block_id IS NULL"
+    elif scope != "all":
+        where += " AND p.chapter=?"
+        params.append(scope)
+    if search.strip():
+        where += " AND instr(lower(n.body),lower(?))>0"
+        params.append(search.strip())
+    counts = dict(db.execute(LINEAGE + "SELECT n.state,count(*)" + where + " GROUP BY n.state", params))
+    total = sum(counts.values()) if state == "all" else counts.get(state, 0)
+    if state != "all":
+        where += " AND n.state=?"
+        params.append(state)
+    offset = min(offset, (max(total, 1) - 1) // limit * limit)
+    rows = db.execute(LINEAGE + "SELECT n.*,p.number,p.chapter" + where + """
+        ORDER BY p.number IS NULL,p.number,n.start,n.created,n.id LIMIT ? OFFSET ?""", (*params, limit, offset))
+    items = [dict(row) | {"anchors": json.loads(row["anchors"])} for row in rows]
+    excerpts_by_revision = defaultdict(list)
+    for note in items:
+        excerpts_by_revision[revision["id"] if note["number"] else note["revision_id"]].append(note)
+    # Only read frozen documents for historical notes visible on this page.
+    for revision_id, notes in excerpts_by_revision.items():
+        document = revision if revision_id == revision["id"] else wb.revision(revision_id)
+        by_id = {b["id"]: b["text"] for b in document["blocks"]}
+        for note in notes:
+            a, z = note["start"], note["end"]
+            note["excerpt"] = by_id[note["block_id"]][a:min(z, a + 140)] + ("…" if z - a > 140 else "")
+    return {"notes": items, "total": total, "offset": offset, "open_count": counts.get("open", 0),
+            "chapters": [{"id": c["id"], "title": c["title"]} for c in sections]}
+
+
+def editorial_records(wb, revision_id, branch_id, note_state=None, scope="all", search="", offset=0, limit=20):
+    revision = wb.revision(revision_id, summary=note_state is None)
     with wb.project.connect() as db:
+        db.execute("BEGIN")
         if wb.project.row("branches", branch_id, db)["book_id"] != revision["book_id"]:
             raise DomainError("wrong_book", "分支与修订不属于同一本图书")
         terms = db.execute("SELECT * FROM book_terms WHERE book_id=? ORDER BY spelling", (revision["book_id"],))
-        return {"notes": reading_notes(db, revision_id, branch_id), "terms": [dict(r) for r in terms]}
-
+        result = {"terms": [dict(r) for r in terms]}
+        if note_state is None:
+            result["notes"] = reading_notes(db, revision_id, branch_id)
+        else:
+            result.update(_queue_page(db, wb, revision, branch_id, note_state, scope, search, offset, limit))
+        return result
 
 def add_note(wb, branch_id, expected_revision_id, block_id, start, end, body):
     from .source_witnesses import source_anchors
@@ -94,7 +147,7 @@ def remove_term(wb, branch_id, expected_revision_id, term_id):
     return {"id": term_id}
 
 
-def terminology_hits(blocks, terms):
+def terminology_hits(blocks, terms, *, retained=False):
     # Longest literal spelling wins at each position, so an approved compound
     # can contain a shorter variant without reporting it as a misspelling.
     root = {}
@@ -119,13 +172,41 @@ def terminology_hits(blocks, terms):
             if hit is None:
                 pos += 1
                 continue
-            if hit["preferred"]:
+            if (not hit["preferred"]) == retained:
                 yield (number, pos, hit)
             pos += len(hit["spelling"])
 
 
-def quality_report(wb, revision_id, format, offset=0):
-    if format not in ("markdown", "txt", "epub") or offset < 0:
+def protected_spellings(project, book_id, block, start, old, new):
+    """Flag glossary entries covered by the model's changed span, using frozen code points."""
+    left = 0
+    shared = min(len(old), len(new))
+    while left < shared and old[left] == new[left]:
+        left += 1
+    if left == len(old) == len(new):
+        return []
+    right = 0
+    while right < shared - left and old[-1 - right] == new[-1 - right]:
+        right += 1
+    a, b = start + left, start + len(old) - right
+    covered = {}
+    with project.connect() as db:
+        terms = db.execute("SELECT spelling,preferred FROM book_terms WHERE book_id=?", (book_id,))
+        for _, pos, term in terminology_hits([block], terms, retained=True):
+            if pos >= b:
+                break
+            spelling = term["spelling"]
+            if pos + len(spelling) > a:
+                covered[spelling] = None
+    return list(covered)
+
+
+QUALITY_CATEGORIES = ("empty", "empty_chapter", "empty_heading", "duplicate", "structure", "format",
+                      "resource", "revision_issue", "pending", "note", "term")
+
+
+def quality_report(wb, revision_id, format, offset=0, category=""):
+    if format not in ("markdown", "txt", "epub") or offset < 0 or (category and category not in QUALITY_CATEGORIES):
         raise DomainError("check_options", "导出格式或页码有误")
     revision = wb.revision(revision_id)
     counts, items = Counter(), []
@@ -134,7 +215,11 @@ def quality_report(wb, revision_id, format, offset=0):
     def report(code, message, number=None, **location):
         nonlocal total
         counts[code] += 1
+        if category and category != code:
+            return
         if offset <= total < offset + 50:
+            if number:
+                location["block_id"] = blocks[number - 1]["id"]
             items.append({"code": code, "message": message, "number": number, **location})
         total += 1
 
@@ -164,7 +249,8 @@ def quality_report(wb, revision_id, format, offset=0):
             headings[-1][2] = True
         if kind == "paragraph" and text:
             if text in seen:
-                report("duplicate", f"正文与第 {seen[text]} 块相同，请核对是否有意重复", number)
+                report("duplicate", f"正文与第 {seen[text]} 块相同，请核对是否有意重复", number,
+                       related_block_id=blocks[seen[text] - 1]["id"], related_number=seen[text])
             else:
                 seen[text] = number
         if attrs.get("structure_stale"):
@@ -182,23 +268,25 @@ def quality_report(wb, revision_id, format, offset=0):
     for issue in revision.get("issues", []):
         report("revision_issue", issue.get("message") or issue.get("code") or "修订有待核事项")
     with wb.project.connect() as db:
-        pending = db.execute(LINEAGE + """SELECT count(*) FROM proposals p JOIN branches b ON b.id=p.branch_id
+        pending = db.execute(LINEAGE + """SELECT p.request_id,count(*) AS amount FROM proposals p JOIN branches b ON b.id=p.branch_id
             WHERE p.risk='high' AND p.state='pending' AND p.revision_id IN (SELECT id FROM lineage)
-            AND (p.revision_id=? OR b.head_revision_id=?)""", (revision_id, revision_id, revision_id)).fetchone()[0]
-        if pending:
-            report("pending", f"有 {pending} 条高风险 AI 提案待处理")
+            AND (p.revision_id=? OR b.head_revision_id=?) GROUP BY p.request_id ORDER BY min(p.created),p.request_id""",
+            (revision_id, revision_id, revision_id))
+        for request in pending:
+            report("pending", f"此审阅有 {request['amount']} 条高风险 AI 提案待处理", request_id=request["request_id"])
         notes = db.execute(LINEAGE + """, branch_history(branch_id,id) AS (
             SELECT id,head_revision_id FROM branches WHERE book_id=?
             UNION ALL SELECT h.branch_id,r.parent_id FROM branch_history h JOIN revisions r
             ON r.id=h.id WHERE r.parent_id IS NOT NULL)
-            SELECT n.body FROM reading_notes n JOIN lineage l ON l.id=n.revision_id
+            SELECT n.body,n.block_id,n.start,n.end,n.revision_id FROM reading_notes n JOIN lineage l ON l.id=n.revision_id
             WHERE n.state='open' AND (n.revision_id=? OR n.branch_id IN
             (SELECT branch_id FROM branch_history WHERE id=?)) ORDER BY n.created,n.id""",
             (revision_id, revision["book_id"], revision_id, revision_id))
         for note in notes:
-            report("note", "未解决批注：" + note["body"][:120])
+            report("note", "未解决批注：" + note["body"][:120], block_id=note["block_id"],
+                   target_revision_id=note["revision_id"], start=note["start"], end=note["end"])
         terms = db.execute("SELECT * FROM book_terms WHERE book_id=?", (revision["book_id"],))
         for number, start, term in terminology_hits(blocks, terms):
-            report("term", f'“{term["spelling"]}”的本书推荐写法为“{term["preferred"]}”', number, start=start)
+            report("term", f'“{term["spelling"]}”的本书推荐写法为“{term["preferred"]}”', number, start=start, end=start + len(term["spelling"]))
     return {"revision_id": revision_id, "format": format, "items": items, "counts": dict(counts),
             "total": total, "offset": offset}

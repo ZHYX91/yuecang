@@ -34,6 +34,7 @@ export interface WorkbenchState {
   jobs: RecordData[];
   exports: RecordData[];
   review_requests?: RecordData[];
+  term_generation: number;
   assignment_generation: number;
   disposition_generation: number;
   settings: RecordData;
@@ -61,6 +62,7 @@ export const emptyState: WorkbenchState = {
   settings: {},
   storage: {},
   review_requests: [],
+  term_generation: 0,
   assignment_generation: 0,
   disposition_generation: 0,
 };

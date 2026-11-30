@@ -112,3 +112,34 @@ def test_restored_block_keeps_old_notes_source_evidence_and_export(library):
     wb.finalize(restored_id)
     exported = wb.export(restored_id, "txt")["report"]["output_path"]
     assert Path(exported).read_bytes() == "\n\n".join(b["text"] for b in draft["revision"]["blocks"]).encode()
+
+
+def test_document_change_inventory_uses_lineage_and_paginates_structural_changes(library):
+    from yuecang.application.history import changed_blocks
+    wb, _, _, draft = library
+    branch, base = draft["branch_id"], draft["revision_id"]
+    blocks = draft["revision"]["blocks"]
+    assert changed_blocks(wb, base, base)["total"] == 0
+    # An insertion changes absolute positions but preserves relative order.
+    inserted = wb.edit_structure(branch, base, {"type":"insert_block","before_block_id":blocks[0]["id"],"text":"相同字形"})
+    new = inserted["revision"]["blocks"][0]
+    only, = changed_blocks(wb, inserted["revision_id"], base)["items"]
+    assert (only["kind"], only["block_id"], only["old_id"]) == ("current_only", new["id"], None)
+    edited = wb.edit(branch, inserted["revision_id"], [{"block_id":blocks[-1]["id"],"text":"相同字形"}])
+    edited_block = edited["revision"]["blocks"][-1]
+    rows = changed_blocks(wb, edited["revision_id"], base, offset=1, limit=1)
+    assert rows["total"] == 2
+    row, = rows["items"]
+    assert (row["kind"],row["old_id"],row["block_id"]) == ("changed",blocks[-1]["id"],edited_block["id"])
+    moved = wb.edit_structure(branch, edited["revision_id"], {"type":"move_block","block_id":edited_block["id"],"before_block_id":blocks[0]["id"]})
+    moved_rows = changed_blocks(wb, moved["revision_id"], base)["items"]
+    assert any(row["kind"] == "changed" and row["reordered"] for row in moved_rows)
+    assert any(row["kind"] == "reordered" for row in moved_rows)
+    split = wb.edit_structure(branch, moved["revision_id"], {"type":"split_block","block_id":edited_block["id"],"offset":2})
+    rows = changed_blocks(wb, split["revision_id"], moved["revision_id"])["items"]
+    assert [r["kind"] for r in rows] == ["current_only", "current_only", "historical_only"]
+    assert rows[-1]["old_id"] == edited_block["id"]
+    fork = fork_revision(wb, base, "旁支")
+    sibling = wb.edit(fork["id"], base, [{"block_id":blocks[-1]["id"],"text":"相同字形"}])
+    with pytest.raises(DomainError, match="祖先链"):
+        changed_blocks(wb, split["revision_id"], sibling["revision_id"])

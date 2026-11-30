@@ -2,7 +2,7 @@ from fastapi.testclient import TestClient
 
 from yuecang.api import create_app
 from yuecang.application.service import Workbench
-from yuecang.application.source_witnesses import source_witnesses
+from yuecang.application.source_witnesses import manuscript_locations, source_witnesses
 
 
 def test_compared_selection_tracks_join_replacement_and_authored_text(tmp_path):
@@ -73,3 +73,49 @@ def test_image_only_block_has_original_image_without_an_invented_page(tmp_path):
     witness, = source_witnesses(wb, draft["revision_id"], figure["id"])["items"]
     assert witness["image_asset"] == source["asset_sha"]
     assert witness["page"] is None and not witness["page_preview"] and witness["text"] == ""
+
+
+def test_reverse_copy_split_crop_rewrite_and_multiple_occurrences(tmp_path):
+    wb = Workbench(tmp_path / "p")
+    path = tmp_path / "底本.txt"
+    path.write_text("前😀天地后", encoding="utf-8")
+    sid = wb.import_file(path)["source_id"]
+    bid = wb.source(sid)["blocks"][0]["id"]
+    refs = [{"source_id": sid, "block_id": bid, "start": 1, "end": 4},
+            {"source_id": sid, "block_id": bid, "start": 2, "end": 5}]
+    draft = wb.assemble(wb.create_book("出处")["id"], refs)
+    bid0, bid1 = [b["id"] for b in draft["revision"]["blocks"]]
+    def hits(doc, a, z):
+        rows = manuscript_locations(wb, doc["revision_id"], sid, bid, a, z)
+        return [(r["number"], r["start"], r["end"], r["role"], r["text"]) for r in rows["items"]]
+    assert hits(draft, 2, 3) == [(1, 1, 2, "copy", "天"), (2, 0, 1, "copy", "天")]
+    assert hits(draft, 0, 1) == []
+    rewritten = wb.edit(draft["branch_id"], draft["revision_id"], [
+        {"block_id": bid0, "start": 1, "end": 3, "text": "改过的正文"}])
+    assert hits(rewritten, 2, 3) == [(1, 1, 6, "original", "改过的正文"), (2, 0, 1, "copy", "天")]
+    joined = wb.edit_structure(draft["branch_id"], rewritten["revision_id"], {"type": "join_blocks",
+        "block_id": rewritten["revision"]["blocks"][0]["id"], "next_block_id": bid1, "separator": " "})
+    assert hits(joined, 2, 3) == [(1, 1, 6, "original", "改过的正文"), (1, 7, 8, "copy", "天")]
+    split = wb.edit_structure(draft["branch_id"], joined["revision_id"], {"type": "split_block",
+        "block_id": joined["revision"]["blocks"][0]["id"], "offset": 3})
+    assert hits(split, 2, 3) == [(1, 1, 3, "original", "改过"), (2, 0, 3, "original", "的正文"), (2, 4, 5, "copy", "天")]
+
+
+def test_reverse_pagination_and_api_validate_source_boundaries(tmp_path):
+    root = tmp_path / "book"
+    wb = Workbench(root)
+    path = tmp_path / "复制.txt"
+    path.write_text("词" * 31, encoding="utf-8")
+    sid = wb.import_file(path)["source_id"]
+    bid = wb.source(sid)["blocks"][0]["id"]
+    draft = wb.assemble(wb.create_book("多处")["id"], [{"source_id":sid, "block_id":bid, "start":0, "end":i} for i in range(1, 32)])
+    client = TestClient(create_app(root, start_worker=False))
+    client.get("/api/session")
+    route = f"/api/revisions/{draft['revision_id']}/source-locations/{sid}/{bid}"
+    page = client.get(route).json()
+    more = client.get(route, params=page["next"]).json()
+    assert [r["number"] for r in page["items"] + more["items"]] == list(range(1,32))
+    assert more["next"] is None
+    assert client.get(route, params={"end":38, "start":1}).status_code == 400
+    assert client.get(route, params={"page":"true"}).status_code == 400
+    assert client.get(route + "bad").status_code == 404

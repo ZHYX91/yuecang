@@ -37,13 +37,9 @@ def create_checkpoint(wb, branch_id, expected_revision_id, name):
     return item
 
 
-def _block_pair(wb, current, block_id, ancestor_revision_id):
-    if not isinstance(block_id, str) or not isinstance(ancestor_revision_id, str):
-        raise DomainError("history_block", "请提供有效的块和历史修订编号")
-    block = next((b for b in current["blocks"] if b["id"] == block_id), None)
-    if not block:
-        raise DomainError("history_block", "当前修订中没有这个块", 404)
-    historical_id = block_id
+def _original_ids(wb, current_id, block_ids, ancestor_revision_id):
+    # Walk the revision path once for the selected identities.
+    tracked = {bid: bid for bid in block_ids}
     # Read only immutable relation/operation identifiers, without loading each
     # intermediate document or relying on the position or wording of a block.
     with wb.project.connect() as db:
@@ -56,16 +52,29 @@ def _block_pair(wb, current, block_id, ancestor_revision_id):
                 json_extract(o.payload,'$.output_block') AS output_block FROM path
                 LEFT JOIN operations o ON o.output_revision=path.id AND path.id<>?
                     AND json_extract(o.payload,'$.type') IN ('replace','delete','replace_match','restore_block')
-                ORDER BY path.depth""", (current["id"], ancestor_revision_id, ancestor_revision_id))
+                ORDER BY path.depth""", (current_id, ancestor_revision_id, ancestor_revision_id))
         reached = False
         for revision_id, input_id, output_id in rows:
             if revision_id == ancestor_revision_id:
                 reached = True
                 break
-            if output_id == historical_id:
-                historical_id = input_id
+            if output_id in tracked and input_id != output_id:
+                descendant = tracked.pop(output_id)
+                # A shared predecessor has no unambiguous one-to-one match.
+                tracked[input_id] = None if input_id in tracked else descendant
     if not reached:
         raise DomainError("history_ancestor", "所选修订不在当前修订的祖先链上", 409)
+    return {descendant: original for original, descendant in tracked.items() if descendant is not None}
+
+
+def _block_pair(wb, current, block_id, ancestor_revision_id):
+    if not isinstance(block_id, str) or not isinstance(ancestor_revision_id, str):
+        raise DomainError("history_block", "请提供有效的块和历史修订编号")
+    block = next((b for b in current["blocks"] if b["id"] == block_id), None)
+    if not block:
+        raise DomainError("history_block", "当前修订中没有这个块", 404)
+    origins = _original_ids(wb, current["id"], (b["id"] for b in current["blocks"]), ancestor_revision_id)
+    historical_id = origins.get(block_id)
     old_revision = wb.revision(ancestor_revision_id)
     historical = next((b for b in old_revision["blocks"] if b["id"] == historical_id), None)
     if not historical:
@@ -76,6 +85,48 @@ def _block_pair(wb, current, block_id, ancestor_revision_id):
 def _snapshot(block):
     # Source and content remain significant even when the displayed text matches.
     return {key: value for key, value in block.items() if key != "id"}
+
+
+def changed_blocks(wb, revision_id, ancestor_revision_id, offset=0, limit=20):
+    if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
+        raise DomainError("pagination", "差异清单分页参数无效")
+    current = wb.revision(revision_id)["blocks"]
+    origins = _original_ids(wb, revision_id, (b["id"] for b in current), ancestor_revision_id)
+    historical = wb.revision(ancestor_revision_id)["blocks"]
+    old = {b["id"]: (number, b) for number, b in enumerate(historical, 1)}
+    paired = {bid: origin for bid, origin in origins.items() if origin in old}
+    # Compare ranks among matched blocks only. An insertion does not move
+    # every later paragraph; a move alters the relative order of matched IDs.
+    matched = set(paired.values())
+    historical_order = (b["id"] for b in historical if b["id"] in matched)
+    old_ranks = {bid: rank for rank, bid in enumerate(historical_order, 1)}
+    rank = total = 0
+    items = []
+
+    def append(kind, number, block, old_number=None, old_id=None, reordered=False):
+        nonlocal total
+        if offset <= total < offset + limit:
+            items.append({"kind": kind, "number": number, "block_id": block["id"] if number else None,
+                          "old_number": old_number, "old_id": old_id, "reordered": reordered,
+                          "excerpt": block["text"][:100]})
+        total += 1
+
+    for number, block in enumerate(current, 1):
+        origin = paired.get(block["id"])
+        if origin is None:
+            append("current_only", number, block)
+            continue
+        rank += 1
+        old_number, prior = old[origin]
+        reordered = old_ranks[origin] != rank
+        if block != prior and _snapshot(block) != _snapshot(prior):
+            append("changed", number, block, old_number, origin, reordered)
+        elif reordered:
+            append("reordered", number, block, old_number, origin, True)
+    for number, block in enumerate(historical, 1):
+        if block["id"] not in matched:
+            append("historical_only", None, block, number, block["id"])
+    return {"items": items, "total": total}
 
 
 def compare_block(wb, revision_id, block_id, ancestor_revision_id):

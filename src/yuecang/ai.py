@@ -586,7 +586,11 @@ class ReviewService:
                     applied["separator"] = change["separator"]
                 elif kind != "split_block":
                     applied.update(text=change["text"], start=change["start"], end=change["start"] + len(change["text"]))
-        return {"proposal": proposal, "applied": applied, "mode": request["payload"].get("mode", "proofread"), "creative": bool(op.get("creative")),
+        retained = []
+        if kind not in ("split_block", "join_blocks"):
+            from yuecang.application.editorial_checks import protected_spellings
+            retained = protected_spellings(self.project, revision["book_id"], block, a, old, new)
+        return {"proposal": proposal, "applied": applied, "protected_spellings": retained, "mode": request["payload"].get("mode", "proofread"), "creative": bool(op.get("creative")),
                 "stale": stale, "context": {"block_id": block["id"], "block_ids": ids, "start": a, "end": b,
                     "before": before, "old_text": old, "new_text": new, "after": after, **join_preview}, "evidence": evidence}
 

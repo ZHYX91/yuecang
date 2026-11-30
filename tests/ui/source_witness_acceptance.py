@@ -50,6 +50,7 @@ def run(page, url):
     pdf = upload(title + ".pdf", sample_pdf())
     spans = [{"source_id": s["id"], "block_id": b["id"]} for s in (text, pdf) for b in s["blocks"]
              if b["text"].strip() and (s is text or b["text"].startswith("Page"))]
+    spans.append({**spans[1], "start": 1, "end": 6})  # One immutable source span is used again on the last editor page.
     book = post("/api/books", data={"title": title})
     draft = post(f"/api/books/{book['id']}/assemble", data={"selections": spans})
     blocks = draft["revision"]["blocks"]
@@ -63,8 +64,46 @@ def run(page, url):
     nav.get_by_role("button", name="对照原件", exact=True).click()
     pane = page.get_by_role("complementary", name="原件对照")
     expect(pane.locator("mark")).to_contain_text("第一章 原件")
+    nav.get_by_text("阅读快捷键", exact=True).click()
+    key_select = nav.get_by_label("下一块快捷键", exact=True)
+    expect(key_select.locator('option[value="k"]')).to_have_js_property("disabled", True)
+    key_select.select_option("n")
+    toggle = nav.get_by_role("button", name="收起原件对照", exact=True)
+    toggle.focus()
+    page.keyboard.press("j")
+    expect(pane.locator("mark")).to_contain_text("第一章 原件")
+    page.keyboard.press("n")
+    expect(pane.locator("mark")).to_contain_text("第0段😀甲乙")
+    nav.get_by_label("启用阅读快捷键").uncheck()
+    toggle.focus()
+    page.keyboard.press("k")
+    expect(pane.locator("mark")).to_contain_text("第0段😀甲乙")
+    nav.get_by_role("button", name="恢复默认按键").click()
+    expect(key_select).to_have_value("j")
+    expect(nav.get_by_label("启用阅读快捷键")).not_to_be_checked()
+    nav.get_by_label("启用阅读快捷键").check()
+    nav.get_by_role("button", name="上一块").click()
+    expect(pane.locator("mark")).to_contain_text("第一章 原件")
+    nav.get_by_text("阅读快捷键", exact=True).click()
     nav.get_by_role("button", name="下一块").click()
     expect(pane.locator("mark")).to_contain_text("第0段😀甲乙")
+    # Select an astral character and a neighbor in the original, including a
+    # backwards DOM selection. Both real uses must be offered, across editor pages.
+    pane.locator("mark").evaluate("""el => {
+        const s = window.getSelection();
+        s.setBaseAndExtent(el.firstChild, 6, el.firstChild, 3);
+    }""")
+    pane.get_by_role("button", name="在整理稿定位原文").click()
+    results = pane.locator(".witness-results")
+    expect(results.get_by_role("button")).to_have_count(2)
+    results.get_by_role("button").last.click()
+    target = page.get_by_label(f"编辑第 {len(blocks)} 块", exact=True)
+    expect(target).to_be_focused()
+    assert target.evaluate("e => e.value.slice(e.selectionStart,e.selectionEnd)") == "😀甲"
+    expect(pane.locator("h3 small")).to_contain_text(f"第 {len(blocks)} 块")
+    expect(pane.locator("mark")).to_have_text("😀甲")
+    pane.get_by_role("button", name="在整理稿定位原文").click()
+    results.get_by_role("button").first.click()
     field = page.get_by_label("编辑第 2 块", exact=True)
     field.focus()
     field.press("Control+Home")
@@ -85,8 +124,11 @@ def run(page, url):
     expect(image).to_be_visible()
     page.wait_for_function("document.querySelector('.source-witness img')?.naturalWidth > 0")
     expect(image).to_have_attribute("alt", title + ".pdf 原件第 1 页")
-    page.keyboard.press("j")
+    pane.get_by_role("button", name="原件第 2 页", exact=True).click()
     expect(image).to_have_attribute("alt", title + ".pdf 原件第 2 页")
+    expect(page.get_by_label(f"编辑第 {second_title + 1} 块", exact=True)).to_be_visible()
+    pane.get_by_role("button", name="定位第 2 页对应的整理稿").click()
+    expect(page.get_by_label(f"编辑第 {second_title + 2} 块", exact=True)).to_be_focused()
     expect(pane.locator("mark")).to_have_text("PageTwo")
     page.wait_for_function("document.querySelector('.source-witness img')?.naturalWidth > 0")
     field = page.locator(".editable-blocks article")
@@ -95,6 +137,7 @@ def run(page, url):
     page.set_viewport_size({"width": 390, "height": 844})
     left, right = field.bounding_box(), pane.bounding_box()
     assert right["y"] >= left["y"] + left["height"] - 1 and right["width"] <= 390
+    nav.get_by_role("button", name="收起原件对照").focus()
     page.keyboard.press("s")
     expect(pane).not_to_be_visible()
     print("Passed synchronized Unicode selection, chapter/page navigation, PDF page images and mobile layout.")

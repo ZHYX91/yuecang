@@ -102,6 +102,11 @@ export default function App() {
         notify(error instanceof Error ? error.message : '无法打开整理稿。', 'error');
     }
   };
+  const openReviewRequest = (id: string) => {
+    setRequestId(id);
+    setReviewVisit((n) => n + 1);
+    navigate('review');
+  };
   const pending = state.state_counts?.proposals?.pending ?? 0;
   const running =
     (state.state_counts?.jobs?.queued ?? 0) + (state.state_counts?.jobs?.running ?? 0);
@@ -259,11 +264,7 @@ export default function App() {
                     reorder={reorder}
                     clear={() => setSelections([])}
                     openBooks={() => navigate('books')}
-                    onReviewRequest={(id) => {
-                      setRequestId(id);
-                      setReviewVisit((n) => n + 1);
-                      navigate('review');
-                    }}
+                    onReviewRequest={openReviewRequest}
                   />
                 </div>
               )}
@@ -289,7 +290,7 @@ export default function App() {
               )}
               {visited.has('exports') && (
                 <div hidden={page !== 'exports'}>
-                  <Exports preferredRevision={revisionId} openRevision={openRevision} />
+                  <Exports preferredRevision={revisionId} openRevision={openRevision} openReview={openReviewRequest} />
                 </div>
               )}
               {visited.has('settings') && (

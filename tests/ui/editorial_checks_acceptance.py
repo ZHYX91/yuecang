@@ -43,7 +43,7 @@ def verify(page, base_url):
     field.press("Shift+ArrowRight")
     records = page.locator(".editorial-records")
     expect(records).to_contain_text("选区 · 字符 1–3")
-    records.get_by_label("批注内容").fill("此字待核")
+    records.get_by_label("批注内容", exact=True).fill("此字待核")
     def save(button, endpoint):
         with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(endpoint)) as saved:
             button.click()
@@ -76,6 +76,10 @@ def verify(page, base_url):
     records.get_by_label("批注状态").select_option("resolved")
     expect(records).to_contain_text("此字待核")
     panel = check_export(1)
+    panel.get_by_label("检查项目").select_option("term")
+    panel.get_by_role("button",name="定位正文").click()
+    expect(field).to_be_focused()
+    assert field.evaluate("(el) => el.value.slice(el.selectionStart, el.selectionEnd)") == "旧塟"
     expect(panel).not_to_contain_text("此字待核")
     revision = client.get(base_url + "/api/revisions/" + draft["revision_id"]).json()
     assert revision["blocks"][0]["text"] == body
@@ -95,6 +99,36 @@ def verify(page, base_url):
     expect(page.get_by_label("查看修订", exact=True)).to_have_value(draft["revision_id"])
     expect(field).to_be_focused()
     assert field.evaluate("el => el.value.slice(el.selectionStart, el.selectionEnd)") == "旧塟"
+
+
+    # Queue filters and pagination apply across the full manuscript, including
+    # notes on an earlier revision whose block has been edited since.
+    open_draft()
+    records.get_by_label("批注范围").select_option("historical")
+    records.get_by_label("批注状态").select_option("all")
+    records.get_by_label("查找批注内容").fill("此字")
+    records.get_by_role("button", name="查找批注", exact=True).click()
+    expect(records).to_contain_text("当前结果 1 条")
+    expect(records.locator(".editorial-notes blockquote")).to_have_text("旧塟")
+    chapter = records.get_by_label("批注范围").locator("option").nth(1).get_attribute("value")
+    records.get_by_label("批注范围").select_option(chapter)
+    expect(records).to_contain_text("当前结果 0 条")
+    for i in range(21):
+        post(f"/api/branches/{draft['branch_id']}/reading-notes", data={
+            "expected_revision_id":updated["revision_id"], "block_id":updated["revision"]["blocks"][0]["id"],
+            "start":1, "end":2, "body":f"页验收{i:02}"})
+    records.get_by_label("查找批注内容").fill("页验收")
+    records.get_by_role("button", name="查找批注", exact=True).click()
+    expect(records.locator(".editorial-notes > li")).to_have_count(20)
+    expect(records).to_contain_text("本范围待核 21 条")
+    records.get_by_role("button", name="下一页").click()
+    expect(records.locator(".editorial-notes > li")).to_have_count(1)
+    expect(records.locator(".editorial-notes")).to_contain_text("页验收20")
+    records.get_by_label("批注状态").select_option("open")
+    records.get_by_role("button", name="下一页").click()
+    records.get_by_role("button", name="标为已解决", exact=True).click()
+    expect(records).to_contain_text("当前结果 20 条")
+    expect(records.locator(".editorial-notes > li")).to_have_count(20)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,13 @@ import { useEffect, useMemo, useState } from 'react';
 import { post } from './api';
 import { Issues } from './components';
 import { useWorkbench } from './store';
-import { hitsPerPage, type SearchHit, type SearchOptions, type SearchPage } from './textSearch';
+import {
+  expandReplacement,
+  hitsPerPage,
+  type SearchHit,
+  type SearchOptions,
+  type SearchPage,
+} from './textSearch';
 import { textOf, type Revision } from './types';
 
 interface Props {
@@ -43,6 +49,7 @@ export default function RevisionSearch({
     error?: string;
   } | null>(null);
   const [replacement, setReplacement] = useState('');
+  const [useCaptures, setUseCaptures] = useState(false);
   const [checked, setChecked] = useState<Map<string, SearchHit>>(new Map());
   const chapters = useMemo(
     () =>
@@ -132,17 +139,40 @@ export default function RevisionSearch({
       }
       return next;
     });
-  const changes = Array.from(checked.values()).filter((hit) => hit.old_text !== replacement);
+  const expand = !!search?.regex && useCaptures;
+  const preview = useMemo(() => {
+    const values = new Map<string, string>();
+    let budget = 8_000_000; // bounded UTF-16 units across checked hits and visible previews
+    try {
+      for (const hit of [...checked.values(), ...(result?.matches || [])]) {
+        const key = matchKey(hit);
+        if (values.has(key)) continue;
+        const value = expand ? expandReplacement(replacement, hit, budget) : replacement;
+        if (expand) budget -= value.length;
+        values.set(key, value);
+      }
+      return { values, error: '' };
+    } catch (e) {
+      return { values, error: e instanceof Error ? e.message : '无法预览替换结果' };
+    }
+  }, [checked, result, replacement, expand]);
+  const changes = preview.error
+    ? []
+    : Array.from(checked.values()).filter(
+        (hit) => hit.old_text !== preview.values.get(matchKey(hit)),
+      );
   const apply = async () => {
+    if (preview.error || !changes.length) return;
     const updated = await run('已将勾选的替换保存为一次新修订。', () =>
       post(`/api/branches/${branchId}/replace-matches`, {
         expected_revision_id: revision.id,
-        replacement,
-        matches: changes.map(({ block_id, start, end, old_text }) => ({
-          block_id,
-          start,
-          end,
-          old_text,
+        ...(expand ? {} : { replacement }),
+        matches: changes.map((hit) => ({
+          block_id: hit.block_id,
+          start: hit.start,
+          end: hit.end,
+          old_text: hit.old_text,
+          ...(expand && { replacement: preview.values.get(matchKey(hit)) }),
         })),
       }),
     );
@@ -233,8 +263,23 @@ export default function RevisionSearch({
                 <input value={replacement} onChange={(e) => setReplacement(e.target.value)} />
               </label>
               {search.regex && (
-                <p className="field-help">替换文字按原样写入，$1 等字符也按原样保留。</p>
+                <label className="inline-check">
+                  <input
+                    type="checkbox"
+                    checked={useCaptures}
+                    onChange={(e) => setUseCaptures(e.target.checked)}
+                  />
+                  在替换中使用捕获组
+                </label>
               )}
+              {search.regex && (
+                <p className="field-help">
+                  {expand
+                    ? '用 $1 至 $99 或 $<名称> 引用捕获组，$& 表示整处命中，$$ 表示一个美元符号。'
+                    : '替换文字按原样写入，$1 等字符也按原样保留。'}
+                </p>
+              )}
+              {preview.error && <Issues issues={[preview.error]} />}
               <label className="inline-check">
                 <input
                   type="checkbox"
@@ -264,8 +309,12 @@ export default function RevisionSearch({
                       <div>
                         <small>替换后　</small>
                         {m.before}
-                        <ins>{replacement}</ins>
-                        {!replacement && <small>〔删除〕</small>}
+                        <ins>
+                          {preview.error ? '〔无法预览〕' : preview.values.get(matchKey(m))}
+                        </ins>
+                        {!preview.error && !preview.values.get(matchKey(m)) && (
+                          <small>〔删除〕</small>
+                        )}
                         {m.after}
                       </div>
                     </div>
@@ -304,7 +353,7 @@ export default function RevisionSearch({
                   替换已勾选的 {changes.length} 处
                 </button>
               </div>
-              {checked.size > changes.length && (
+              {!preview.error && checked.size > changes.length && (
                 <p>其中 {checked.size - changes.length} 处文字相同，保存时会跳过。</p>
               )}
               {changes.length > 2000 && <p>请分批替换，每次最多 2000 处。</p>}

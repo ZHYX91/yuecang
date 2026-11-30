@@ -15,14 +15,16 @@ import {
   shortId,
 } from './components';
 import { useWorkbench } from './store';
-import type { Revision } from './types';
+import type { Revision, RevisionFocus } from './types';
 
 export default function Exports({
   preferredRevision,
   openRevision,
+  openReview,
 }: {
   preferredRevision: string;
-  openRevision: (id: string) => void;
+  openRevision: (id: string, focus?: RevisionFocus) => void;
+  openReview: (id: string) => void;
 }) {
   const { state, run, busy, remember } = useWorkbench();
   const [revisionId, setRevisionId] = useState(preferredRevision);
@@ -138,7 +140,15 @@ export default function Exports({
               </button>
             ))}
           </div>
-          {revision && <ExportChecks key={revisionId + format} revision={revisionId} format={format} />}
+          {revision && (
+            <ExportChecks
+              key={revisionId + format}
+              revision={revisionId}
+              format={format}
+              openRevision={openRevision}
+              openReview={openReview}
+            />
+          )}
           {isDraft && (
             <label className="checkbox-label">
               <input

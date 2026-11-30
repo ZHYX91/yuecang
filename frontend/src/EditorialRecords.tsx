@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, post } from './api';
-import { Issues, shortId } from './components';
+import { Issues, Pager, shortId } from './components';
 import { useWorkbench } from './store';
 import { characterLength, textOf, type Revision, type RevisionFocus } from './types';
 
@@ -11,6 +11,9 @@ interface Note {
   start: number;
   end: number;
   state: 'open' | 'resolved';
+  number: number | null;
+  chapter: string | null;
+  excerpt: string;
   body: string;
   anchors: { source_id: string; block_id: string; start: number; end: number; role: string }[];
 }
@@ -19,6 +22,17 @@ interface Term {
   spelling: string;
   preferred: string;
 }
+
+interface RecordsPage {
+  notes: Note[];
+  terms: Term[];
+  total: number;
+  open_count: number;
+  chapters: { id: string; title: string }[];
+  offset: number;
+}
+
+const notePageSize = 20;
 
 export default function EditorialRecords({
   revision,
@@ -39,28 +53,43 @@ export default function EditorialRecords({
 }) {
   const { run, state } = useWorkbench();
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState<{ notes: Note[]; terms: Term[] } | null>(null);
+  const [loaded, setLoaded] = useState<{ url: string; page: RecordsPage } | null>(null);
   const [error, setError] = useState('');
   const [body, setBody] = useState('');
   const [spelling, setSpelling] = useState('');
   const [preferred, setPreferred] = useState('');
   const [filter, setFilter] = useState('open');
+  const [scope, setScope] = useState('all');
+  const [draftSearch, setDraftSearch] = useState('');
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const params = new URLSearchParams({
+    branch_id: branch,
+    note_state: filter,
+    scope,
+    search,
+    offset: String(page * notePageSize),
+    limit: String(notePageSize),
+  });
+  const url = `/api/revisions/${revision.id}/editorial-records?${params}`;
+  const data = loaded?.url === url ? loaded.page : undefined;
+  const chapterTitles = new Map(loaded?.page.chapters.map((c) => [c.id, c.title]));
   useEffect(() => {
     if (!open || !branch) return;
     const controller = new AbortController();
     setError('');
-    void api<{ notes: Note[]; terms: Term[] }>(
-      `/api/revisions/${revision.id}/editorial-records?branch_id=${encodeURIComponent(branch)}`,
-      { signal: controller.signal },
-    )
+    void api<RecordsPage>(url, { signal: controller.signal })
       .then((result) => {
-        if (!controller.signal.aborted) setData(result);
+        if (!controller.signal.aborted) {
+          setLoaded({ url, page: result });
+          setPage(Math.floor(result.offset / notePageSize));
+        }
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message);
       });
     return () => controller.abort();
-  }, [revision.id, branch, open, state.event_id]);
+  }, [url, branch, open, state.event_id]);
   const blockNumber = (revision.blocks || []).findIndex((b) => b.id === range?.blockId) + 1;
   const selection = (range?.end ?? 0) > (range?.start ?? 0);
   const start = selection ? range!.start! : 0;
@@ -100,82 +129,152 @@ export default function EditorialRecords({
           >
             添加批注
           </button>
+          <h3>批注待核队列</h3>
+          <label>
+            批注范围
+            <select
+              value={scope}
+              onChange={(e) => {
+                setScope(e.target.value);
+                setPage(0);
+              }}
+            >
+              <option value="all">各章及历史位置</option>
+              {loaded?.page.chapters.map((ch) => (
+                <option key={ch.id} value={ch.id}>
+                  {ch.title}
+                </option>
+              ))}
+              <option value="historical">仅原修订可定位</option>
+            </select>
+          </label>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setSearch(draftSearch.trim());
+              setPage(0);
+            }}
+          >
+            <label>
+              查找批注内容
+              <input value={draftSearch} onChange={(e) => setDraftSearch(e.target.value)} />
+            </label>
+            <button type="submit" className="button small">
+              查找批注
+            </button>
+            {search && (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => {
+                  setDraftSearch('');
+                  setSearch('');
+                  setPage(0);
+                }}
+              >
+                清除查找
+              </button>
+            )}
+          </form>
           <label>
             批注状态
-            <select value={filter} onChange={(e) => setFilter(e.target.value)}>
+            <select
+              value={filter}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setPage(0);
+              }}
+            >
               <option value="open">待核</option>
               <option value="resolved">已解决</option>
               <option value="all">全部</option>
             </select>
           </label>
-          {data && !data.notes.some((note) => filter === 'all' || note.state === filter) && (
-            <p className="muted">此状态下没有批注。</p>
+          {data && (
+            <p role="status">
+              本范围待核 {data.open_count} 条 · 当前结果 {data.total} 条
+            </p>
           )}
+          {!data && !error && <p role="status">正在读取批注…</p>}
+          {data && !data.total && <p className="muted">此状态下没有批注。</p>}
           <ul className="editorial-notes">
-            {data?.notes
-              .filter((note) => filter === 'all' || note.state === filter)
-              .map((note) => {
-                const i = (revision.blocks || []).findIndex((b) => b.id === note.block_id);
-                return (
-                  <li key={note.id}>
-                    <p>{note.body}</p>
-                    <small>
-                      {note.state === 'open' ? '待核' : '已解决'} · 创建于修订{' '}
-                      {shortId(note.revision_id)} · 字符 {note.start}–{note.end}
-                    </small>
-                    {note.anchors.length > 0 && (
-                      <details>
-                        <summary>{note.anchors.length} 处来源范围</summary>
-                        <ul>
-                          {note.anchors.map((a, index) => (
-                            <li key={index}>
-                              来源 {shortId(a.source_id)} · 块 {shortId(a.block_id)} · {a.start}–
-                              {a.end}
-                            </li>
-                          ))}
-                        </ul>
-                      </details>
-                    )}
-                    <div className="button-group">
-                      {i >= 0 ? (
-                        <button
-                          type="button"
-                          className="text-button"
-                          onClick={() =>
-                            locate({ blockId: note.block_id, start: note.start, end: note.end })
-                          }
-                        >
-                          定位第 {i + 1} 块
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="text-button"
-                          disabled={!canNavigate}
-                          onClick={() => openRevision(note.revision_id, {
-                            blockId: note.block_id, start: note.start, end: note.end,
-                          })}
-                        >
-                          查看批注原修订
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="button small"
-                        disabled={disabled}
-                        onClick={() =>
-                          void write('reading-notes/' + note.id, {
-                            state: note.state === 'open' ? 'resolved' : 'open',
-                          })
-                        }
-                      >
-                        {note.state === 'open' ? '标为已解决' : '重新待核'}
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
+            {data?.notes.map((note) => (
+              <li key={note.id}>
+                <strong>
+                  {note.number
+                    ? `${chapterTitles.get(note.chapter!) || '正文'} · 第 ${note.number} 块`
+                    : '仅原修订可定位'}
+                </strong>
+                <p>{note.body}</p>
+                {note.excerpt && <blockquote>{note.excerpt}</blockquote>}
+                <small>
+                  {note.state === 'open' ? '待核' : '已解决'} · 创建于修订{' '}
+                  {shortId(note.revision_id)} · 字符 {note.start}–{note.end}
+                </small>
+                {note.anchors.length > 0 && (
+                  <details>
+                    <summary>{note.anchors.length} 处来源范围</summary>
+                    <ul>
+                      {note.anchors.map((a, index) => (
+                        <li key={index}>
+                          来源 {shortId(a.source_id)} · 块 {shortId(a.block_id)} · {a.start}–{a.end}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                <div className="button-group">
+                  {note.number ? (
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={!canNavigate}
+                      onClick={() =>
+                        locate({ blockId: note.block_id, start: note.start, end: note.end })
+                      }
+                    >
+                      定位第 {note.number} 块
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={!canNavigate}
+                      onClick={() =>
+                        openRevision(note.revision_id, {
+                          blockId: note.block_id,
+                          start: note.start,
+                          end: note.end,
+                        })
+                      }
+                    >
+                      查看批注原修订
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="button small"
+                    disabled={disabled}
+                    onClick={() =>
+                      void write('reading-notes/' + note.id, {
+                        state: note.state === 'open' ? 'resolved' : 'open',
+                      })
+                    }
+                  >
+                    {note.state === 'open' ? '标为已解决' : '重新待核'}
+                  </button>
+                </div>
+              </li>
+            ))}
           </ul>
+          {data && data.total > notePageSize && (
+            <Pager
+              page={Math.floor(data.offset / notePageSize)}
+              total={data.total}
+              size={notePageSize}
+              onChange={setPage}
+            />
+          )}
           <h3>本书术语表</h3>
           <p>收录要保留的专名、异体字，或指定推荐写法。导出检查会标出待核词形。</p>
           <label>
@@ -204,7 +303,7 @@ export default function EditorialRecords({
             添加词条
           </button>
           <ul>
-            {data?.terms.map((term) => (
+            {loaded?.page.terms.map((term) => (
               <li key={term.id}>
                 {term.spelling} · {term.preferred ? '推荐写作 ' + term.preferred : '保留原写法'}{' '}
                 <button

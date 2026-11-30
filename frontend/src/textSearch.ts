@@ -17,6 +17,9 @@ export interface SearchHit {
   start: number;
   end: number;
   old_text: string;
+  captures?: (string | undefined)[];
+  capturesOmitted?: boolean;
+  named?: Record<string, string | undefined>;
   before: string;
   after: string;
 }
@@ -56,6 +59,7 @@ export function findTextPage(
   const segmenter = wholeWord ? new Intl.Segmenter('zh', { granularity: 'word' }) : null;
   const matches: SearchHit[] = [];
   let count = 0;
+  let groupBudget = 4_000_000;
   for (const { id, number, text } of blocks) {
     let endOfPrevious = 0;
     let codepoints = 0;
@@ -69,12 +73,24 @@ export function findTextPage(
       if (count >= page * hitsPerPage && matches.length < hitsPerPage) {
         const start = codepoints + codepointCount(text.slice(endOfPrevious, at));
         codepoints = start + codepointCount(old);
+        let groups: Pick<SearchHit, 'captures' | 'capturesOmitted' | 'named'> = {};
+        if (regex && match.length > 1) {
+          const captures = match.slice(1);
+          const size = captures.reduce((length, value) => length + (value?.length ?? 0), 0);
+          if (size <= groupBudget) {
+            groups = { captures, named: match.groups };
+            groupBudget -= size;
+          } else {
+            groups = { capturesOmitted: true };
+          }
+        }
         matches.push({
           block_id: id,
           number,
           start,
           end: codepoints,
           old_text: old,
+          ...groups,
           before: Array.from(text.slice(Math.max(0, at - 50), at))
             .slice(-24)
             .join(''),
@@ -88,4 +104,34 @@ export function findTextPage(
     }
   }
   return { matches, count };
+}
+
+// Only expand explicitly supported group references. Exact text is sent to the server,
+// which validates each old span against the same frozen revision before committing.
+export function expandReplacement(template: string, hit: SearchHit, remaining: number): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  const append = (value: string) => {
+    remaining -= value.length;
+    if (remaining < 0) throw new Error('替换预览太大，请缩小范围或缩短替换文字。');
+    parts.push(value);
+  };
+  for (const token of template.matchAll(/\$(?:\$|&|[1-9]\d?|<([^<>]*)>)/g)) {
+    append(template.slice(cursor, token.index));
+    const ref = token[0].slice(1);
+    if (ref === '$') append('$');
+    else if (ref === '&') append(hit.old_text);
+    else if (hit.capturesOmitted) throw new Error('捕获内容过长，请缩小范围或简化表达式。');
+    else if (token[1] !== undefined) {
+      if (!hit.named || !Object.prototype.hasOwnProperty.call(hit.named, token[1]))
+        throw new Error('找不到捕获组 ' + token[0]);
+      append(hit.named![token[1]] ?? '');
+    } else {
+      if (Number(ref) > (hit.captures?.length || 0)) throw new Error('找不到捕获组 ' + token[0]);
+      append(hit.captures![Number(ref) - 1] ?? '');
+    }
+    cursor = token.index! + token[0].length;
+  }
+  append(template.slice(cursor));
+  return parts.join('');
 }

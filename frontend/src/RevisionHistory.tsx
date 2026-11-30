@@ -1,10 +1,10 @@
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import { Issues, Pager, shortId } from './components';
 import { visibleWhitespace } from './editorial';
 import { useWorkbench } from './store';
-import { textOf, type Block, type RecordData, type Revision } from './types';
+import { textOf, type Block, type RecordData, type Revision, type RevisionFocus } from './types';
 
 type Difference = { before: [number, number]; after: [number, number] };
 type Comparison = {
@@ -54,6 +54,8 @@ export default function RevisionHistory({
   visible,
   firstIndex,
   onNavigate,
+  onComparePage,
+  onLocate,
 }: {
   revision: Revision;
   branchId: string;
@@ -62,7 +64,9 @@ export default function RevisionHistory({
   history: RecordData[];
   visible: Block[];
   firstIndex: number;
-  onNavigate: (revisionId: string) => void;
+  onNavigate: (revisionId: string, target?: RevisionFocus) => void;
+  onComparePage: (number: number) => void;
+  onLocate: (target: RevisionFocus) => void;
 }) {
   const { run, busy } = useWorkbench();
   const [open, setOpen] = useState(false);
@@ -110,6 +114,17 @@ export default function RevisionHistory({
   }, [endpoint]);
   const result = loaded?.endpoint === endpoint ? loaded : undefined;
   const data = result?.data;
+  const focusDiff = useRef<{ blockId: string; trigger: Element | null } | null>(null);
+  const comparison = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusDiff.current || !data || focusDiff.current.blockId !== block?.id) return;
+    if (
+      document.activeElement === focusDiff.current.trigger ||
+      document.activeElement === document.body
+    )
+      comparison.current?.focus();
+    focusDiff.current = null;
+  }, [data, block?.id]);
   return (
     <details className="editorial-history" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>检查点与单块恢复</summary>
@@ -180,7 +195,7 @@ export default function RevisionHistory({
               onNavigate={onNavigate}
             />
           )}
-          {ancestorId && block && (
+          {ancestorId && (
             <>
               <div className="option-grid">
                 <label>
@@ -197,25 +212,46 @@ export default function RevisionHistory({
                     ))}
                   </select>
                 </label>
-                <label>
-                  对照本页内容块{' '}
-                  <select
-                    aria-label="对照本页内容块"
-                    value={block.id}
-                    onChange={(e) => setSelected(e.target.value)}
-                  >
-                    {visible.map((b, i) => (
-                      <option key={b.id} value={b.id}>
-                        第 {firstIndex + i + 1} 块 · {textOf(b).slice(0, 32)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {block && (
+                  <label>
+                    对照本页内容块{' '}
+                    <select
+                      aria-label="对照本页内容块"
+                      value={block.id}
+                      onChange={(e) => setSelected(e.target.value)}
+                    >
+                      {visible.map((b, i) => (
+                        <option key={b.id} value={b.id}>
+                          第 {firstIndex + i + 1} 块 · {textOf(b).slice(0, 32)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
+              <ChangeInventory
+                revision={revision.id}
+                ancestor={ancestorId}
+                disabled={dirty || !!busy}
+                compare={(id, number) => {
+                  if (block?.id === id && data) comparison.current?.focus();
+                  else focusDiff.current = { blockId: id, trigger: document.activeElement };
+                  setSelected(id);
+                  onComparePage(number);
+                }}
+                locate={onLocate}
+                openAncestor={(id) => onNavigate(ancestorId, { blockId: id })}
+              />
               {result?.error && <Issues issues={[result.error]} />}
-              {data && (
+              {block && data && (
                 <>
-                  <div className="option-grid">
+                  <div
+                    ref={comparison}
+                    tabIndex={-1}
+                    role="region"
+                    aria-label="所选块逐字对照"
+                    className="option-grid"
+                  >
                     <div>
                       <strong>历史块</strong>
                       <HighlightedText
@@ -262,6 +298,97 @@ export default function RevisionHistory({
                 </>
               )}
             </>
+          )}
+        </>
+      )}
+    </details>
+  );
+}
+
+function ChangeInventory({
+  revision,
+  ancestor,
+  disabled,
+  compare,
+  locate,
+  openAncestor,
+}: {
+  revision: string;
+  ancestor: string;
+  disabled: boolean;
+  compare: (id: string, number: number) => void;
+  locate: (target: RevisionFocus) => void;
+  openAncestor: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rows = useCollection(
+    `revisions/${revision}/changed-blocks`,
+    { ancestor_revision_id: ancestor },
+    20,
+    open,
+  );
+  return (
+    <details className="changed-blocks" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>全稿差异清单</summary>
+      {open && (
+        <>
+          <Issues issues={rows.error ? [rows.error] : []} />
+          {rows.loading && <p role="status">正在核对两次修订的内容块…</p>}
+          {!rows.loading && !rows.error && !rows.total && <p>两次修订的内容块与顺序一致。</p>}
+          {rows.items.length > 0 && (
+            <ol>
+              {rows.items.map((item) => (
+                <li key={item.kind + (item.block_id || item.old_id)}>
+                  <strong>
+                    {item.number ? `当前第 ${item.number} 块` : `历史第 ${item.old_number} 块`}
+                  </strong>
+                  {' · '}
+                  {item.kind === 'current_only'
+                    ? '仅当前稿可定位'
+                    : item.kind === 'historical_only'
+                      ? '仅对照稿可定位'
+                      : item.kind === 'changed'
+                        ? item.reordered
+                          ? '内容和相对顺序有变化'
+                          : '内容或来源有变化'
+                        : '相对顺序有变化'}
+                  <p>{item.excerpt || '（空块）'}</p>
+                  {item.old_id && item.block_id ? (
+                    <button
+                      className="text-button"
+                      type="button"
+                      onClick={() => compare(item.block_id, item.number)}
+                    >
+                      查看第 {item.number} 块差异
+                    </button>
+                  ) : item.block_id ? (
+                    <button
+                      className="text-button"
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => locate({ blockId: item.block_id })}
+                    >
+                      定位当前块
+                    </button>
+                  ) : (
+                    <button
+                      className="text-button"
+                      type="button"
+                      disabled={disabled}
+                      onClick={() => openAncestor(item.old_id)}
+                    >
+                      定位历史块
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+          {rows.items.some((item) => !item.old_id || !item.block_id) && (
+            <p className="muted">新增、删除或拆合后的块可能只在一侧有确切位置。</p>
+          )}
+          {rows.total > rows.size && (
+            <Pager page={rows.page} size={rows.size} total={rows.total} onChange={rows.setPage} />
           )}
         </>
       )}

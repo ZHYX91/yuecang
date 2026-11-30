@@ -322,3 +322,34 @@ test('search pages keep exact Unicode coordinates, case variants and literal met
   assert.throws(() => findTextPage(many, { ...options, regex: true, query: '^' }, 0), /空字符串/);
   assert.throws(() => findTextPage(many, { ...options, regex: true, query: '[' }, 0), SyntaxError);
 });
+
+test('shortcut preferences preserve scoped choices and reject conflicting or reserved keys', async () => {
+  const { readShortcuts, shortcutAction, defaultKeys } = await load('shortcuts.ts');
+  const saved = { enabled: true, keys: { ...defaultKeys.review, accept: 'v', reject: '' } };
+  const prefs = readShortcuts('review', JSON.stringify(saved));
+  assert.deepEqual(prefs, saved);
+  assert.equal(shortcutAction(prefs, { key: 'v' }), 'accept');
+  assert.equal(shortcutAction(prefs, { key: 'r' }), undefined);
+  assert.equal(shortcutAction({ ...prefs, enabled: false }, { key: 'v' }), undefined);
+  for (const guard of ['repeat', 'isComposing', 'defaultPrevented', 'altKey', 'ctrlKey', 'shiftKey', 'metaKey']) {
+    assert.equal(shortcutAction(prefs, { key: 'v', [guard]: true }), undefined);
+  }
+  assert.equal(shortcutAction(prefs, { key: 'v', keyCode: 229 }), undefined);
+  for (const invalid of ['v', 'Enter', 'Control+a']) {
+    const corrupt = { ...saved, keys: { ...saved.keys, reject: invalid } };
+    assert.deepEqual(readShortcuts('review', JSON.stringify(corrupt)).keys, defaultKeys.review);
+  }
+  assert.deepEqual(readShortcuts('reading', '{broken').keys, defaultKeys.reading);
+});
+
+test('numbered and named capture replacements expand against each exact hit', async () => {
+  const { findTextPage, expandReplacement } = await load('textSearch.ts');
+  const options = { query: '(?<name>甲|乙)([0-9]+)(丙)?', regex: true, caseSensitive: true, wholeWord: false };
+  const [first, second] = findTextPage([{id:'a',text:'😀甲12 乙3丙',number:1}], options, 0).matches;
+  assert.equal(first.start, 1);
+  assert.equal(expandReplacement('$2/$<name>/$3/$$/$&',first,100), '12/甲//$/' + first.old_text);
+  assert.equal(expandReplacement('$2/$<name>/$3',second,100), '3/乙/丙');
+  assert.throws(() => expandReplacement('$4',first,100), /找不到捕获组/);
+  assert.throws(() => expandReplacement('$<missing>',first,100), /找不到捕获组/);
+  assert.throws(() => expandReplacement('$&$&',first,3), /预览太大/);
+});

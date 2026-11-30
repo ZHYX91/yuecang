@@ -464,6 +464,18 @@ def create_app(project_root, *, start_worker=True):
         from yuecang.application.source_witnesses import source_witnesses
         return source_witnesses(wb, revision_id, block_id, start, end, offset=offset)
 
+    @app.get("/api/sources/{source_id}/blocks/{block_id}/excerpt")
+    def original_excerpt(source_id: str, block_id: str):
+        from yuecang.application.source_witnesses import original_excerpt
+        return original_excerpt(wb, source_id, block_id)
+
+    @app.get("/api/revisions/{revision_id}/source-locations/{source_id}/{block_id}")
+    def reverse_source_locations(revision_id: str, source_id: str, block_id: str, start: int | None = None,
+                                 end: int | None = None, page: bool = False, cursor: int = 0, skip: int = 0):
+        from yuecang.application.source_witnesses import manuscript_locations
+        return manuscript_locations(wb, revision_id, source_id, block_id, start, end,
+                                    page=page, cursor=cursor, skip=skip)
+
     @app.get("/api/branches/{branch_id}")
     def get_branch(branch_id: str):
         return project.row("branches", branch_id)
@@ -476,7 +488,10 @@ def create_app(project_root, *, start_worker=True):
     def checked_replacements(branch_id: str, payload: dict):
         from yuecang.application.find_replace import replace_matches
         keys = {"expected_revision_id", "query", "replacement", "matches"}
-        return replace_matches(wb, branch_id, **fields(payload, keys, keys - {"query"}))
+        fields(payload, keys, {"expected_revision_id", "matches"})
+        if "replacement" in payload and not isinstance(payload["replacement"], str):
+            raise DomainError("replace_text", "替换结果必须为文字")
+        return replace_matches(wb, branch_id, **payload)
 
     @app.post("/api/branches/{branch_id}/structure")
     def structure(branch_id: str, payload: dict):
@@ -513,6 +528,11 @@ def create_app(project_root, *, start_worker=True):
         from yuecang.application.history import reinsert_block
         keys = {"expected_revision_id", "removal_id", "before_block_id"}
         return reinsert_block(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.get("/api/revisions/{revision_id}/changed-blocks")
+    def changed_history_blocks(revision_id: str, ancestor_revision_id: str, offset: int = 0, limit: int = 20):
+        from yuecang.application.history import changed_blocks
+        return changed_blocks(wb, revision_id, ancestor_revision_id, offset, limit)
 
     @app.get("/api/revisions/{revision_id}/blocks/{block_id}/history")
     def history_block(revision_id: str, block_id: str, ancestor_revision_id: str):
@@ -582,9 +602,10 @@ def create_app(project_root, *, start_worker=True):
         return wb.compare(**fields(payload, {"left_source_id", "right_source_id"}, {"left_source_id", "right_source_id"}))
 
     @app.get("/api/revisions/{revision_id}/editorial-records")
-    def editorial_records(revision_id: str, branch_id: str):
+    def editorial_records(revision_id: str, branch_id: str, note_state: str | None = None, scope: str = "all",
+                          search: str = "", offset: int = 0, limit: int = 20):
         from yuecang.application.editorial_checks import editorial_records
-        return editorial_records(wb, revision_id, branch_id)
+        return editorial_records(wb, revision_id, branch_id, note_state, scope, search, offset, limit)
 
     @app.post("/api/branches/{branch_id}/reading-notes")
     def create_note(branch_id: str, payload: dict):
@@ -609,9 +630,9 @@ def create_app(project_root, *, start_worker=True):
         return remove_term(wb, branch_id, term_id=term_id, **fields(payload, {"expected_revision_id"}, {"expected_revision_id"}))
 
     @app.get("/api/revisions/{revision_id}/export-checks")
-    def export_checks(revision_id: str, format: str = "markdown", offset: int = 0):
+    def export_checks(revision_id: str, format: str = "markdown", offset: int = 0, category: str = ""):
         from yuecang.application.editorial_checks import quality_report
-        return quality_report(wb, revision_id, format, offset)
+        return quality_report(wb, revision_id, format, offset, category)
 
     @app.post("/api/exports")
     def export(payload: dict):
