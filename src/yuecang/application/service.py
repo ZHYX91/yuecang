@@ -24,7 +24,13 @@ def unpack(row):
 
 class Workbench:
     def __init__(self, project: Project | str | Path):
+        from .revision_pages import RevisionPages
+        from .editorial_checks import ExportChecks
+        from .source_index import SourceLocationIndex
         self.project = project if isinstance(project, Project) else Project(project)
+        self.export_checks = ExportChecks()
+        self.document_pages = RevisionPages(self)
+        self.source_locations = SourceLocationIndex()
 
     def state(self):
         out = {}
@@ -345,28 +351,17 @@ class Workbench:
         return ed
 
     def _selections(self, selections):
+        from .source_spans import selection_ids, selection_range
         if not isinstance(selections, list) or not selections:
             raise DomainError("selection", "请至少选择一个来源片段")
         sources, blocks_by_source, normalized = {}, {}, []
         for item in selections:
-            if not isinstance(item, dict) or any(not isinstance(item.get(key), str) or not item[key] for key in ("source_id", "block_id")):
-                raise DomainError("selection", "来源片段须包含有效来源和内容块标识")
-            sid = item.get("source_id")
+            sid, block_id = selection_ids(item)
             if sid not in sources:
                 sources[sid] = self.source(sid)
                 blocks_by_source[sid] = {b["id"]: b for b in sources[sid]["blocks"]}
-            block = blocks_by_source[sid].get(item["block_id"])
-            if block is None:
-                raise DomainError("source_block", "来源内容块不存在")
-            start, end = item.get("start", 0), item.get("end", len(block["text"]))
-            if start is None: start = 0
-            if end is None: end = len(block["text"])
-            if any(type(v) is not int for v in (start, end)) or not 0 <= start <= end <= len(block["text"]):
-                raise DomainError("span", "来源范围越界")
-            if start == end and block["type"] not in {"figure", "unknown", "formula", "table"}:
-                raise DomainError("span", "文本片段不能为空")
-            if block["type"] in {"figure", "unknown", "formula", "table"} and (start != 0 or end != len(block["text"])):
-                raise DomainError("structured_span", "图像、公式和表格须整块选入；不能用文字范围截断其结构")
+            block = blocks_by_source[sid].get(block_id)
+            start, end = selection_range(item, block)
             normalized.append({"source_id": sid, "block_id": block["id"], "start": start, "end": end, "block": block, "source": sources[sid]})
         return normalized
 
@@ -412,6 +407,7 @@ class Workbench:
         self._selections([{ "source_id": source_id, "block_id": block_id, "start": start, "end": end}])
         with self.project.transaction() as db:
             self._dispose(db, source_id, block_id, start, end, kind, reason)
+            self.project.event(db, "source.disposed", source_id)
         return {"ok": True}
 
     @staticmethod
@@ -507,7 +503,7 @@ class Workbench:
                 if resource.get("sha256"):
                     self.project.ref(db, "revision", revision_id, resource["sha256"], "resource")
 
-    def edit(self, branch_id, expected_revision_id, operations, *, actor="user", request_id=None, proposal_id=None):
+    def edit(self, branch_id, expected_revision_id, operations, *, actor="user", request_id=None, proposal_id=None, compact=False):
         branch = self.project.row("branches", branch_id)
         if branch["head_revision_id"] != expected_revision_id:
             raise DomainError("revision_conflict", "整理稿已变化，请刷新后比较再提交", 409)
@@ -549,15 +545,15 @@ class Workbench:
             block["provenance"] = sorted(provenance, key=lambda p: p["output_start"])
             block.pop("source_span", None)
             checked.append({"id": operation_id, "type": "delete" if not text else "replace", "input_block": prev_id, "output_block": block["id"], "start": start, "end": end, "old_text": old_text, "text": text, "expected_sha256": old_sha, "evidence": op.get("evidence", []), "proposal_id": proposal_id})
-        return self._commit_edits(branch, revision, blocks, checked, actor, request_id, proposal_id)
+        return self._commit_edits(branch, revision, blocks, checked, actor, request_id, proposal_id, compact=compact)
 
     def edit_structure(self, branch_id, expected_revision_id, operation, *, actor="user", request_id=None,
-                       proposal_id=None, evidence=None):
+                       proposal_id=None, evidence=None, compact=False):
         from .structure import apply_structure
         return apply_structure(self, branch_id, expected_revision_id, operation, actor=actor,
-                               request_id=request_id, proposal_id=proposal_id, evidence=evidence)
+                               request_id=request_id, proposal_id=proposal_id, evidence=evidence, compact=compact)
 
-    def _commit_edits(self, branch, revision, blocks, checked, actor, request_id, proposal_id, *, precondition=None):
+    def _commit_edits(self, branch, revision, blocks, checked, actor, request_id, proposal_id, *, precondition=None, compact=False):
         branch_id, expected_revision_id = branch["id"], revision["id"]
         new_id, sha = uid(), self.project.put_json(blocks, "revision")
         with self.project.transaction() as db:
@@ -580,7 +576,10 @@ class Workbench:
             if proposal_id:
                 db.execute("UPDATE proposals SET state='accepted' WHERE id=?", (proposal_id,))
             self.project.event(db, "revision.edited", new_id)
-        return {"revision_id": new_id, "branch_id": branch_id, "revision": self.revision(new_id)}
+        result = {"revision_id": new_id, "branch_id": branch_id}
+        if not compact:
+            result["revision"] = self.revision(new_id)
+        return result
 
     def select_revision(self, branch_id, expected_revision_id, revision_id):
         revision = self.project.row("revisions", revision_id)
@@ -612,91 +611,8 @@ class Workbench:
         return {"revision_id": revision_id, "status": "final"}
 
     def validate_revision(self, revision):
-        if not revision["blocks"]:
-            raise DomainError("empty_revision", "整理稿没有内容")
-        ids = [b.get("id") for b in revision["blocks"]]
-        if any(not isinstance(i, str) or not i for i in ids) or len(ids) != len(set(ids)):
-            raise DomainError("provenance", "整理稿块标识缺失或重复")
-        ancestry = {revision["id"]: revision}
-        parent_id = revision.get("parent_id")
-        while parent_id:
-            if parent_id in ancestry:
-                raise DomainError("provenance", "整理稿父修订关系存在循环")
-            parent = self.revision(parent_id)
-            if parent["book_id"] != revision["book_id"]:
-                raise DomainError("provenance", "父修订属于另一图书")
-            ancestry[parent_id] = parent
-            parent_id = parent.get("parent_id")
-        from .find_replace import validate_match_batches
-        verified_matches = validate_match_batches(ancestry)
-        for block in revision["blocks"]:
-            if not isinstance(block.get("text"), str) or not isinstance(block.get("provenance"), list):
-                raise DomainError("provenance", "整理稿正文或来源结构非法")
-            for p in block["provenance"]:
-                if not isinstance(p, dict) or any(type(p.get(k)) is not int for k in ("output_start", "output_end")):
-                    raise DomainError("provenance", "来源区间必须使用Unicode码点整数")
-            intervals = sorted((p["output_start"], p["output_end"]) for p in block.get("provenance", []))
-            cursor = 0
-            for start, end in intervals:
-                if start != cursor or end < start or end > len(block["text"]):
-                    raise DomainError("provenance", "整理稿存在缺失或重叠的来源区间")
-                cursor = end
-            if cursor != len(block["text"]):
-                raise DomainError("provenance", "整理稿来源没有覆盖全文")
-            for p in block.get("provenance", []):
-                output = block["text"][p["output_start"]:p["output_end"]]
-                if p.get("text_sha256") and p["text_sha256"] != hashlib.sha256(output.encode()).hexdigest():
-                    raise DomainError("source_drift", "来源片段哈希不匹配")
-                origins = sum(bool(p.get(key)) for key in ("source", "revision_id", "operation_id"))
-                if origins != 1:
-                    raise DomainError("provenance", "每个来源区间必须且只能有一个证据对象")
-                if p.get("source"):
-                    if p.get("kind") != "copy":
-                        raise DomainError("provenance", "来源复制类型非法")
-                    s = self._selections([p["source"]])[0]
-                    original = s["block"]["text"][s["start"]:s["end"]]
-                    if original != output:
-                        raise DomainError("source_drift", "复制内容与来源不一致")
-                elif p.get("revision_id"):
-                    if p.get("kind") != "copy" or p["revision_id"] == revision["id"] or p["revision_id"] not in ancestry:
-                        raise DomainError("provenance", "复制片段必须引用本书的祖先修订")
-                    parent = ancestry[p["revision_id"]]
-                    original = next((b for b in parent["blocks"] if b["id"] == p["block_id"]), None)
-                    a, b = p.get("start"), p.get("end")
-                    if original is None or type(a) is not int or type(b) is not int or not 0 <= a <= b <= len(original["text"]) or original["text"][a:b] != output:
-                        raise DomainError("source_drift", "父修订引用不一致")
-                elif p.get("kind") in {"edit", "authored"}:
-                    with self.project.connect() as db:
-                        operation_row = db.execute("SELECT * FROM operations WHERE id=?", (p.get("operation_id"),)).fetchone()
-                        if not operation_row:
-                            raise DomainError("provenance", "编辑操作记录缺失")
-                    operation = unpack(operation_row)
-                    change = json.loads(operation["payload"]) if isinstance(operation["payload"], str) else operation["payload"]
-                    if p["kind"] == "authored":
-                        from .structure import validate_authored
-                        validate_authored(operation, change, ancestry, block, p, output)
-                        continue
-                    if (operation["output_revision"] not in ancestry or operation["input_revision"] not in ancestry
-                            or change.get("output_block") != block["id"] or change.get("text") != output
-                            or change.get("output_start", change.get("start")) != p["output_start"] or operation["actor"] != p.get("actor")
-                            or change.get("evidence", []) != p.get("evidence", [])):
-                        raise DomainError("provenance", "编辑来源与操作记录不一致")
-                    if change.get("type") == "replace_match" and change["id"] in verified_matches:
-                        continue
-                    input_revision = ancestry[operation["input_revision"]]
-                    previous = next((b for b in input_revision["blocks"] if b["id"] == change.get("input_block")), None)
-                    a, b = change.get("start"), change.get("end")
-                    if previous is None or type(a) is not int or type(b) is not int or not 0 <= a <= b <= len(previous["text"]):
-                        raise DomainError("provenance", "编辑操作的原文范围不存在")
-                    if (previous["text"][a:b] != change.get("old_text")
-                            or hashlib.sha256(previous["text"][a:b].encode()).hexdigest() != change.get("expected_sha256")
-                            or previous["text"][:a] + change["text"] + previous["text"][b:] != block["text"]):
-                        raise DomainError("source_drift", "编辑内容不能由记录中的原文和替换重建")
-                else:
-                    raise DomainError("provenance", "未知来源类型")
-            for resource in block.get("resources", []):
-                if resource.get("sha256") and self.project.hash_file(self.project.object_path(resource["sha256"])) != resource["sha256"]:
-                    raise DomainError("resource_hash", "资源哈希不一致")
+        from .validation import validate_revision
+        validate_revision(self.project, revision)
 
     def analyze(self, source_id=None, book_id=None, job=None):
         source_ids = [source_id] if source_id else []
@@ -722,7 +638,9 @@ class Workbench:
                 candidate = {"id": digest([sid, row["source_id"], kind])[:32], "source_id": sid, "other_source_id": row["source_id"], "kind": kind, "evidence": evidence}
                 with self.project.transaction() as db:
                     self._job_guard(db, job)
-                    db.execute("INSERT OR IGNORE INTO candidates VALUES(?,?,?,?,?,?,?)", (candidate["id"], sid, row["source_id"], kind, canonical(evidence), "pending", time.time()))
+                    inserted = db.execute("INSERT OR IGNORE INTO candidates VALUES(?,?,?,?,?,?,?)", (candidate["id"], sid, row["source_id"], kind, canonical(evidence), "pending", time.time()))
+                    if inserted.rowcount:
+                        self.project.event(db, "source.analyzed", sid)
                 suggestions.append(candidate)
             suggestions.extend({"kind": "boundary", "source_id": sid, **s} for s in source["metadata"].get("suggested_segments", []))
         return {"suggestions": suggestions, "automatic_merge": False}

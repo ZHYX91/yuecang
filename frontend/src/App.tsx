@@ -1,3 +1,4 @@
+import { Screen } from './visibility';
 import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { Icon } from './components';
@@ -206,7 +207,7 @@ export default function App() {
           ) : (
             <>
               {visited.has('sources') && (
-                <div hidden={page !== 'sources'}>
+                <Screen active={page === 'sources'}>
                   <Sources
                     selected={sourceId}
                     focus={sourceFocus}
@@ -219,10 +220,10 @@ export default function App() {
                     remove={remove}
                     openWorkspace={() => navigate('workspace')}
                   />
-                </div>
+                </Screen>
               )}
               {visited.has('books') && (
-                <div hidden={page !== 'books'}>
+                <Screen active={page === 'books'}>
                   <Books
                     selected={browseBookId || bookId}
                     setSelected={setBrowseBookId}
@@ -244,10 +245,10 @@ export default function App() {
                       navigate('workspace');
                     }}
                   />
-                </div>
+                </Screen>
               )}
               {visited.has('workspace') && (
-                <div hidden={page !== 'workspace'}>
+                <Screen active={page === 'workspace'}>
                   <Workspace
                     bookId={bookId}
                     setBookId={setBookId}
@@ -266,10 +267,10 @@ export default function App() {
                     openBooks={() => navigate('books')}
                     onReviewRequest={openReviewRequest}
                   />
-                </div>
+                </Screen>
               )}
               {visited.has('review') && (
-                <div hidden={page !== 'review'}>
+                <Screen active={page === 'review'}>
                   <Review
                     key={reviewVisit}
                     requestId={requestId}
@@ -281,22 +282,22 @@ export default function App() {
                       navigate('sources');
                     }}
                   />
-                </div>
+                </Screen>
               )}
               {visited.has('jobs') && (
-                <div hidden={page !== 'jobs'}>
+                <Screen active={page === 'jobs'}>
                   <Jobs />
-                </div>
+                </Screen>
               )}
               {visited.has('exports') && (
-                <div hidden={page !== 'exports'}>
+                <Screen active={page === 'exports'}>
                   <Exports preferredRevision={revisionId} openRevision={openRevision} openReview={openReviewRequest} />
-                </div>
+                </Screen>
               )}
               {visited.has('settings') && (
-                <div hidden={page !== 'settings'}>
+                <Screen active={page === 'settings'}>
                   <Settings />
-                </div>
+                </Screen>
               )}
             </>
           )}

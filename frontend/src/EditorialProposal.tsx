@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api, post } from './api';
 import { Badge, Issues, shortId } from './components';
 import { reviewModes, visibleWhitespace, type ReviewMode } from './editorial';
@@ -25,7 +26,7 @@ export default function EditorialProposal({
     (branch) => branch.id === proposal.branch_id,
   )?.head_revision_id;
   const detailVersion =
-    proposal.status === 'pending' ? (branchHead ?? state.event_id) : proposal.status;
+    proposal.status === 'pending' ? (branchHead ?? state.versions.branches) : proposal.status;
   const [detail, setDetail] = useState<RecordData | null>(null);
   const [pagePreview, setPagePreview] = useState('');
   const [imageError, setImageError] = useState(false);
@@ -33,7 +34,7 @@ export default function EditorialProposal({
   const [retry, setRetry] = useState(0);
   const [separator, setSeparator] = useState<string | null>(null);
   const [replacement, setReplacement] = useState<string | null>(null);
-  useEffect(() => {
+  useVisibleEffect(() => {
     const controller = new AbortController();
     setFailure('');
     void api(`/api/proposals/${encodeURIComponent(proposal.id)}/detail`, {

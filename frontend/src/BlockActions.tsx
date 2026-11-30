@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { api } from './api';
+import { useVisibleEffect } from './visibility';
 import { joinPreview, splitEndpoints } from './editorial';
 import {
   payloadSpan,
@@ -13,17 +15,24 @@ function blockLabel(block: Block, index: number) {
   return `${index + 1} · ${textOf(block).trim().replace(/\s+/g, ' ').slice(0, 32) || block.type}`;
 }
 
+interface MoveTarget extends Block { number: number; next_id: string | null }
+
 type Action = 'join' | 'split' | 'move' | 'insert' | 'remove';
 
 export default function BlockActions({
-  blocks,
+  revisionId, block, previous, next, afterNext, total,
   index,
   cursor,
   selections,
   disabled,
   apply,
 }: {
-  blocks: Block[];
+  revisionId: string;
+  block: Block;
+  previous?: Block;
+  next?: Block;
+  afterNext?: Block;
+  total: number;
   index: number;
   cursor?: number;
   selections: SelectedSpan[];
@@ -39,8 +48,25 @@ export default function BlockActions({
   const [sourceKey, setSourceKey] = useState('');
   const [inputType, setInputType] = useState('text');
   const [text, setText] = useState('');
-  const block = blocks[index];
-  const next = blocks[index + 1];
+  const [targets, setTargets] = useState<{
+    endpoint: string; selected?: MoveTarget; matches?: MoveTarget[]; error?: string;
+  }>();
+  const query = targetQuery.trim();
+  const number = Number(targetNumber);
+  const endpoint = action === 'move' && moveSide !== 'end' && (query || (Number.isInteger(number) && number > 0 && number <= total))
+    ? '/api/revisions/' + encodeURIComponent(revisionId) + '/block-targets?' +
+      new URLSearchParams({ number: String(Number.isInteger(number) ? number : 0), query, exclude: block.id }) : '';
+  useVisibleEffect(() => {
+    if (!endpoint) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      api<{ selected?: MoveTarget; matches: MoveTarget[] }>(endpoint, { signal: controller.signal })
+        .then(result => { if (!controller.signal.aborted) setTargets({ endpoint, ...result }); })
+        .catch(e => { if (!controller.signal.aborted) setTargets({ endpoint, error: e.message }); });
+    }, 120);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [endpoint]);
+  const results = endpoint && targets?.endpoint === endpoint ? targets : undefined;
   const original = textOf(block);
   const joinable = (b?: Block) => b?.can_structure_edit === true;
   const split = cursor === undefined ? null : splitEndpoints(original, cursor);
@@ -54,20 +80,14 @@ export default function BlockActions({
   const insertionBefore = side === 'before' ? block.id : (next?.id ?? null);
   const source = selections.find((s) => spanKey(s) === sourceKey);
   const targetIndex = Number(targetNumber) - 1;
-  const target = Number.isInteger(targetIndex) ? blocks[targetIndex] : undefined;
+  const target = results?.selected;
   const beforeIndex =
-    moveSide === 'end' ? blocks.length : targetIndex + (moveSide === 'after' ? 1 : 0);
+    moveSide === 'end' ? total : targetIndex + (moveSide === 'after' ? 1 : 0);
   const validTarget =
     (moveSide === 'end' || (target && target.id !== block.id)) &&
     beforeIndex !== index &&
     beforeIndex !== index + 1;
-  const matching: number[] = [];
-  const query = targetQuery.trim().toLocaleLowerCase();
-  if (action === 'move' && query) {
-    for (let i = 0; i < blocks.length && matching.length < 12; i++) {
-      if (i !== index && textOf(blocks[i]).toLocaleLowerCase().includes(query)) matching.push(i);
-    }
-  }
+  const matching = results?.matches || [];
   return (
     <details
       className="editorial-actions"
@@ -96,20 +116,20 @@ export default function BlockActions({
           <button
             className="button small"
             disabled={!index}
-            onClick={() => void move(blocks[index - 1].id)}
+            onClick={() => void move(previous!.id)}
           >
             上移
           </button>
           <button
             className="button small"
             disabled={!next}
-            onClick={() => void move(blocks[index + 2]?.id ?? null)}
+            onClick={() => void move(afterNext?.id ?? null)}
           >
             下移
           </button>
           <button
             className="button small"
-            disabled={blocks.length < 2}
+            disabled={total < 2}
             onClick={() => setAction('move')}
           >
             移动到…
@@ -173,6 +193,8 @@ export default function BlockActions({
             )}
             {action === 'move' && (
               <>
+                {results?.error && <p role="alert">{results.error}</p>}
+                {endpoint && !results && <p role="status">正在读取目标块…</p>}
                 <label>
                   目标位置
                   <select
@@ -192,7 +214,7 @@ export default function BlockActions({
                       <input
                         type="number"
                         min={1}
-                        max={blocks.length}
+                        max={total}
                         value={targetNumber}
                         onChange={(e) => setTargetNumber(e.target.value)}
                       />
@@ -208,19 +230,19 @@ export default function BlockActions({
                     </label>
                     {!!query && (
                       <div className="editorial-targets">
-                        {matching.map((i) => (
+                        {matching.map((item) => (
                           <button
                             className="button small"
-                            key={blocks[i].id}
+                            key={item.id}
                             onClick={() => {
-                              setTargetNumber(String(i + 1));
+                              setTargetNumber(String(item.number));
                               setTargetQuery('');
                             }}
                           >
-                            {blockLabel(blocks[i], i)}
+                            {blockLabel(item, item.number - 1)}
                           </button>
                         ))}
-                        {!matching.length && <small>没有匹配的目标块。</small>}
+                        {results?.matches && !matching.length && <small>没有匹配的目标块。</small>}
                       </div>
                     )}
                     {target && <p className="muted">已选 {blockLabel(target, targetIndex)}</p>}
@@ -229,7 +251,7 @@ export default function BlockActions({
                 <button
                   className="button primary small"
                   disabled={!validTarget}
-                  onClick={() => void move(blocks[beforeIndex]?.id ?? null)}
+                  onClick={() => void move(moveSide === 'end' ? null : moveSide === 'before' ? target!.id : target!.next_id)}
                 >
                   确认移动
                 </button>

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useSearchText } from './revisionPages';
 import { post } from './api';
 import { Issues } from './components';
 import { useWorkbench } from './store';
@@ -12,6 +13,7 @@ import {
 import { textOf, type Revision } from './types';
 
 interface Props {
+  enabled: boolean;
   selectedBlockIds: string[];
   revision: Revision;
   branchId: string;
@@ -28,6 +30,7 @@ type Search = SearchOptions & { scope: string; blockIds?: string[]; page: number
 
 export default function RevisionSearch({
   revision,
+  enabled,
   selectedBlockIds,
   branchId,
   isHead,
@@ -36,6 +39,7 @@ export default function RevisionSearch({
   onLocate,
 }: Props) {
   const { run } = useWorkbench();
+  const manuscript = useSearchText(revision.id, enabled);
   const [options, setOptions] = useState(initial);
   const [scope, setScope] = useState('');
   const [submitted, setSearch] = useState<Search | null>(null);
@@ -53,7 +57,7 @@ export default function RevisionSearch({
   const [checked, setChecked] = useState<Map<string, SearchHit>>(new Map());
   const chapters = useMemo(
     () =>
-      (revision.blocks || []).flatMap((block, index) =>
+      (manuscript.blocks || []).flatMap((block, index) =>
         index === 0 || block.type === 'heading'
           ? [
               {
@@ -70,11 +74,11 @@ export default function RevisionSearch({
             ]
           : [],
       ),
-    [revision.blocks],
+    [manuscript.blocks],
   );
   useEffect(() => {
-    if (!search) return;
-    const all = revision.blocks || [];
+    if (!search || !manuscript.blocks) return;
+    const all = manuscript.blocks;
     let start = 0;
     let end = all.length;
     if (search.scope && search.scope !== checkedBlocks) {
@@ -122,7 +126,7 @@ export default function RevisionSearch({
       page: search.page,
     });
     return finish;
-  }, [search, revision.blocks, chapters]);
+  }, [search, manuscript.blocks, chapters]);
 
   const setOption = (patch: Partial<SearchOptions>) => {
     setOptions({ ...options, ...patch });
@@ -164,7 +168,7 @@ export default function RevisionSearch({
   const apply = async () => {
     if (preview.error || !changes.length) return;
     const updated = await run('已将勾选的替换保存为一次新修订。', () =>
-      post(`/api/branches/${branchId}/replace-matches`, {
+      post(`/api/branches/${branchId}/replace-matches?compact=true`, {
         expected_revision_id: revision.id,
         ...(expand ? {} : { replacement }),
         matches: changes.map((hit) => ({
@@ -181,6 +185,7 @@ export default function RevisionSearch({
 
   return (
     <>
+      {manuscript.error && <Issues issues={[manuscript.error]} />}
       <form
         className="find-form"
         onSubmit={(event) => {

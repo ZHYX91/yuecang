@@ -1,3 +1,4 @@
+import { VisiblePanel } from './visibility';
 import { useEffect, useRef, useState } from 'react';
 import { post } from './api';
 import { Empty, Icon, Issues, Pager, SectionHeading, shortId } from './components';
@@ -63,25 +64,21 @@ export default function Workspace({
     'books',
     `limit=30&search=${encodeURIComponent(bookQuery.trim())}`,
     true,
-    state.event_id,
   );
   const editions = useTargetRows(
     'editions',
     `limit=30&book_id=${bookId}&search=${encodeURIComponent(editionQuery.trim())}`,
     !!bookId,
-    state.event_id,
   );
   const leftSources = useTargetRows(
     'sources',
     `limit=30&search=${encodeURIComponent(leftQuery.trim())}`,
-    true,
-    state.event_id,
+    tab === 'compare',
   );
   const rightSources = useTargetRows(
     'sources',
     `limit=30&search=${encodeURIComponent(rightQuery.trim())}`,
-    true,
-    state.event_id,
+    tab === 'compare',
   );
   const revisions = useCollection('revisions', { book_id: bookId }, 20, !!bookId);
   useEffect(() => {
@@ -259,6 +256,7 @@ export default function Workspace({
         </div>
       </div>
       <Issues issues={[books.error, editions.error].filter(Boolean)} />
+      <VisiblePanel active={tab === 'compare'}>
       <div hidden={tab !== 'compare'}>
         <CurationPanel
           key={JSON.stringify([bookId, editionId])}
@@ -395,6 +393,8 @@ export default function Workspace({
         />
         <Comparison leftId={leftId} rightId={rightId} />
       </div>
+      </VisiblePanel>
+      <VisiblePanel active={tab === 'edit'}>
       <section hidden={tab !== 'edit'} className="card editor-card">
         {bookId && !revisionId && revisions.total > 0 && (
           <div className="editor-pick">
@@ -425,6 +425,7 @@ export default function Workspace({
           onReviewRequest={onReviewRequest}
         />
       </section>
+      </VisiblePanel>
     </>
   );
 }

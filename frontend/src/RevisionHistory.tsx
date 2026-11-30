@@ -1,3 +1,4 @@
+import { useVisibleEffect } from './visibility';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
@@ -100,7 +101,7 @@ export default function RevisionHistory({
       ? `/api/revisions/${revision.id}/blocks/${block.id}/history?ancestor_revision_id=${encodeURIComponent(ancestorId)}`
       : '';
   const [loaded, setLoaded] = useState<{ endpoint: string; data?: Comparison; error?: string }>();
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!endpoint) return;
     const controller = new AbortController();
     api<Comparison>(endpoint, { signal: controller.signal })
@@ -419,7 +420,7 @@ function RemovedBlocks({
   const removal = list.items.find((item) => item.id === selected) || list.items[0];
   const removalId: string = removal?.id || '';
   const [preview, setPreview] = useState<{ id: string; text?: string; error?: string }>();
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!open || !removalId) return;
     const controller = new AbortController();
     api(`/api/revisions/${revisionId}/removed-blocks/${removalId}`, { signal: controller.signal })

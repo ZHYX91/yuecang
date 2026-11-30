@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api } from './api';
 import { AssignmentTargetFields, type AssignmentTarget } from './AssignmentTarget';
 import { Issues, Pager, shortId } from './components';
@@ -21,7 +22,7 @@ export default function AssignmentEditor({ sourceId }: { sourceId: string }) {
   const [target, setTarget] = useState<AssignmentTarget>({ book_id: '', edition_id: '' });
   const [reload, setReload] = useState(0);
   const key = JSON.stringify([sourceId, page, state.assignment_generation, reload]);
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!expanded || !sourceId) return;
     const controller = new AbortController();
     void api<AssignmentPage>(
@@ -112,7 +113,6 @@ export default function AssignmentEditor({ sourceId }: { sourceId: string }) {
                 <AssignmentTargetFields
                   value={target}
                   onChange={setTarget}
-                  version={state.event_id}
                 />
               ) : (
                 <p>解除上述字符区间与该图书版本的关联。已生成的整理稿仍可对照原文。</p>

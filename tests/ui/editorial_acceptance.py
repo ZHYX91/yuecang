@@ -46,7 +46,7 @@ def run(page, base_url, output):
         page.locator(".branch-row").first.click()
 
     def click_commit(locator, suffix):
-        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(suffix)) as response:
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url.partition("?")[0].endswith(suffix)) as response:
             locator.click()
         result = response.value
         assert result.ok, result.text()
@@ -163,7 +163,8 @@ def run(page, base_url, output):
     actions.locator("summary").click()
     button(actions, "在光标处拆分").click()
     split = click_commit(button(actions, "确认拆分"), "/structure")
-    texts = [b["text"] for b in split["revision"]["blocks"]]
+    assert "revision" not in split
+    texts = [b["text"] for b in call("GET", f"/api/revisions/{split['revision_id']}/blocks")["blocks"]]
     assert texts == ["他😀来了。", "她望向窗外。", "夜深了。"], texts
     expect(page.get_by_label("编辑第 3 块", exact=True)).to_have_value("夜深了。")
     button(page, "定版").click()

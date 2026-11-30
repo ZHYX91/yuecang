@@ -272,7 +272,6 @@ export default function OrganizationPanel({
                     <AssignmentTargetFields
                       value={choice.existing || { book_id: '', edition_id: '' }}
                       onChange={(existing) => update(candidate.id, { existing })}
-                      version={state.event_id}
                     />
                   )}
                   {choice.action === 'confirm' && choice.target === 'new' && (

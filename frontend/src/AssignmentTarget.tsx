@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useWorkbench } from './store';
+import { useState } from 'react';
 import { api } from './api';
 import { Issues } from './components';
 import type { RecordData } from './types';
@@ -7,8 +9,9 @@ export type AssignmentTarget = { book_id: string; edition_id: string };
 
 export function useTargetRows(collection: string, query: string, enabled = true, version = 0) {
   const [result, setResult] = useState<{ key: string; items: RecordData[]; error?: string }>();
-  const key = JSON.stringify([collection, query, version]);
-  useEffect(() => {
+  const { state } = useWorkbench();
+  const key = JSON.stringify([collection, query, version, state.versions[collection]]);
+  useVisibleEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -33,11 +36,9 @@ export function useTargetRows(collection: string, query: string, enabled = true,
 export function AssignmentTargetFields({
   value,
   onChange,
-  version = 0,
 }: {
   value: AssignmentTarget;
   onChange: (value: AssignmentTarget) => void;
-  version?: number;
 }) {
   const [query, setQuery] = useState('');
   const [editionQuery, setEditionQuery] = useState('');
@@ -47,17 +48,15 @@ export function AssignmentTargetFields({
     'books',
     `limit=25&search=${encodeURIComponent(query.trim())}`,
     true,
-    version,
   );
   const editions = useTargetRows(
     'editions',
     `limit=25&book_id=${encodeURIComponent(value.book_id)}&search=${encodeURIComponent(editionQuery.trim())}`,
     !!value.book_id,
-    version,
   );
   const book = pickedBook?.id === value.book_id ? pickedBook : undefined;
   const edition = pickedEdition?.id === value.edition_id ? pickedEdition : undefined;
-  useEffect(() => {
+  useVisibleEffect(() => {
     const controller = new AbortController();
     const load = (collection: string, id: string, save: (row: RecordData) => void) =>
       api(`/api/${collection}/${id}`, { signal: controller.signal })

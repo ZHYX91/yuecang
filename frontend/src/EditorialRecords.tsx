@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api, post } from './api';
 import { Issues, Pager, shortId } from './components';
 import { useWorkbench } from './store';
-import { characterLength, textOf, type Revision, type RevisionFocus } from './types';
+import { characterLength, textOf, type Block, type Revision, type RevisionFocus } from './types';
 
 interface Note {
   id: string;
@@ -35,7 +36,7 @@ interface RecordsPage {
 const notePageSize = 20;
 
 export default function EditorialRecords({
-  revision,
+  revision, blocks, offset,
   branch,
   disabled,
   canNavigate,
@@ -44,6 +45,8 @@ export default function EditorialRecords({
   openRevision,
 }: {
   revision: Revision;
+  blocks: Block[];
+  offset: number;
   branch: string;
   disabled: boolean;
   canNavigate: boolean;
@@ -74,7 +77,7 @@ export default function EditorialRecords({
   const url = `/api/revisions/${revision.id}/editorial-records?${params}`;
   const data = loaded?.url === url ? loaded.page : undefined;
   const chapterTitles = new Map(loaded?.page.chapters.map((c) => [c.id, c.title]));
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!open || !branch) return;
     const controller = new AbortController();
     setError('');
@@ -89,14 +92,15 @@ export default function EditorialRecords({
         if (!controller.signal.aborted) setError(e.message);
       });
     return () => controller.abort();
-  }, [url, branch, open, state.event_id]);
-  const blockNumber = (revision.blocks || []).findIndex((b) => b.id === range?.blockId) + 1;
+  }, [url, branch, open, state.versions.notes, state.term_generation]);
+  const index = blocks.findIndex(b => b.id === range?.blockId);
+  const blockNumber = index < 0 ? 0 : offset + index + 1;
   const selection = (range?.end ?? 0) > (range?.start ?? 0);
   const start = selection ? range!.start! : 0;
   const end = selection
     ? range!.end!
     : blockNumber
-      ? characterLength(textOf(revision.blocks![blockNumber - 1]))
+      ? characterLength(textOf(blocks[index]))
       : 0;
   const write = (path: string, payload: object) =>
     run('', () =>

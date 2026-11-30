@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api } from './api';
 import type { RecordData } from './types';
 
@@ -15,7 +16,7 @@ export function usePlanJob(jobId: string, planPath: string, generation: number):
       generation: number;
     }
   >();
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!jobId) return;
     const controller = new AbortController();
     let timer: number | undefined;

@@ -353,3 +353,84 @@ test('numbered and named capture replacements expand against each exact hit', as
   assert.throws(() => expandReplacement('$<missing>',first,100), /找不到捕获组/);
   assert.throws(() => expandReplacement('$&$&',first,3), /预览太大/);
 });
+
+test('workspace GET renews a shared expired session once and writes are never replayed', async (t) => {
+  let sessions = 0;
+  let writes = 0;
+  let reads = 0;
+  let acceptFrom = 2;
+  let guard = 'session';
+  const json = (body, status = 200) => Response.json(body, { status });
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(init.credentials, 'same-origin');
+    if (path === '/api/session') return json({ csrf_token: String(++sessions) });
+    if (init.method === 'POST') {
+      writes++;
+      assert.equal(init.headers.get('X-Yuecang-CSRF'), String(sessions));
+      return json({ error: { code: 'session', message: 'expired' } }, 403);
+    }
+    reads++;
+    return sessions >= acceptFrom ? json({ event_id: 19 }) : json({ error: { code: guard } }, 403);
+  });
+  const { api, post } = await load('api.ts');
+  const path = '/api/workspace-state?after=8';
+  assert.deepEqual(await Promise.all([api(path), api(path)]), [{ event_id: 19 }, { event_id: 19 }]);
+  assert.equal(sessions, 2);
+  assert.equal(reads, 4);
+  await assert.rejects(post('/api/branches/b1/edits', {}), { code: 'session' });
+  assert.equal(writes, 1);
+  assert.equal(sessions, 2);
+
+  acceptFrom = Infinity;
+  reads = 0;
+  await assert.rejects(api(path), { code: 'session' });
+  assert.equal(reads, 2);
+  assert.equal(sessions, 4);
+  guard = 'origin';
+  reads = 0;
+  await assert.rejects(api(path), { code: 'origin' });
+  assert.equal(reads, 1);
+  assert.equal(sessions, 4);
+});
+
+test('permanently closed event feeds resume from the synced cursor; failures and disposal stay closed', async (t) => {
+  const streams = [];
+  class Stream {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 2;
+    constructor(url) { this.url = url; this.readyState = Stream.CONNECTING; streams.push(this); }
+    close() { this.readyState = Stream.CLOSED; }
+  }
+  const keys = ['EventSource', 'window', 'document'];
+  const originals = keys.map((k) => Object.getOwnPropertyDescriptor(globalThis, k));
+  t.after(() => keys.forEach((k, i) => {
+    if (originals[i]) Object.defineProperty(globalThis, k, originals[i]);
+    else delete globalThis[k];
+  }));
+  let poll, tick, ready;
+  globalThis.EventSource = Stream;
+  globalThis.window = {
+    setInterval(run) { poll = run; return 1; }, setTimeout(run) { tick = run; return 2; },
+    clearInterval() {}, clearTimeout() {},
+  };
+  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  const { watchWorkspace } = await load('api.ts');
+  const stop = watchWorkspace(12, () => new Promise((resolve) => { ready = resolve; }), () => false);
+  assert.equal(streams[0].url, '/api/events?after=12');
+  poll();
+  let pending = tick();
+  ready(15); await pending;
+  assert.equal(streams.length, 1);  // CONNECTING has its own native retry.
+  streams[0].close();
+  poll(); pending = tick();
+  ready(undefined); await pending;
+  assert.equal(streams.length, 1);
+  poll(); pending = tick();
+  ready(19); await pending;
+  assert.equal(streams[1].url, '/api/events?after=19');
+  streams[1].close();
+  poll(); pending = tick();
+  stop(); ready(21); await pending;
+  assert.equal(streams.length, 2);
+});

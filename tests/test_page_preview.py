@@ -38,6 +38,14 @@ def test_evidence_preview_uses_page_of_the_frozen_source_block(tmp_path):
             assert max(im.size) <= MAX_SIDE
             sizes.append(im.size)
     assert len(sizes) == 2 and sizes[0] != sizes[1]
+    draft = wb.assemble(wb.create_book("原页顺序")["id"], [
+        {"source_id": sid, "block_id": b["id"]} for b in reversed(blocks)])
+    for _ in range(2):
+        for number, b in enumerate(reversed(blocks), 1):
+            route = f"/api/revisions/{draft['revision_id']}/source-locations/{sid}/{b['id']}"
+            page = client.get(route, params={"page": "true"}).json()
+            assert [(r["number"], r["text"]) for r in page["items"]] == [(number, "Original")]
+            assert page["next"] is None
     assert client.get(f"/api/sources/{sid}/blocks/unrelated/page-preview").status_code == 404
     original = next(b for b in wb.source(sid)["blocks"] if not b.get("locator", {}).get("page"))
     assert client.get(f"/api/sources/{sid}/blocks/{original['id']}/page-preview").status_code == 404

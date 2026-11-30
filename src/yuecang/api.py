@@ -105,6 +105,11 @@ def create_app(project_root, *, start_worker=True):
     def state():
         return wb.state()
 
+    @app.get("/api/workspace-state")
+    def workspace_state(after: int | None = None):
+        from yuecang.application.workspace_state import workspace_state
+        return workspace_state(project, after)
+
     @app.get("/api/import-options")
     def import_options():
         from yuecang.core.encoding import ENCODINGS
@@ -116,12 +121,16 @@ def create_app(project_root, *, start_worker=True):
                                *[{**item, "label": labels[item["id"]]} for item in detected]]}
 
     @app.get("/api/events")
-    async def events(request: Request):
+    async def events(request: Request, after: int = 0):
+        try:
+            cursor = int(request.headers.get("last-event-id", after))
+        except ValueError:
+            cursor = after
+        if not 0 <= cursor < 2**63:
+            raise DomainError("event_cursor", "工作区事件游标无效")
+
         async def stream():
-            try:
-                after = int(request.headers.get("last-event-id", "0"))
-            except ValueError:
-                after = 0
+            after = cursor
             while not await request.is_disconnected():
                 with project.connect() as db:
                     rows = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,)).fetchall()
@@ -481,22 +490,22 @@ def create_app(project_root, *, start_worker=True):
         return project.row("branches", branch_id)
 
     @app.post("/api/branches/{branch_id}/edits")
-    def edit(branch_id: str, payload: dict):
-        return wb.edit(branch_id, **fields(payload, {"expected_revision_id", "operations"}, {"expected_revision_id", "operations"}))
+    def edit(branch_id: str, payload: dict, compact: bool = False):
+        return wb.edit(branch_id, compact=compact, **fields(payload, {"expected_revision_id", "operations"}, {"expected_revision_id", "operations"}))
 
     @app.post("/api/branches/{branch_id}/replace-matches")
-    def checked_replacements(branch_id: str, payload: dict):
+    def checked_replacements(branch_id: str, payload: dict, compact: bool = False):
         from yuecang.application.find_replace import replace_matches
         keys = {"expected_revision_id", "query", "replacement", "matches"}
         fields(payload, keys, {"expected_revision_id", "matches"})
         if "replacement" in payload and not isinstance(payload["replacement"], str):
             raise DomainError("replace_text", "替换结果必须为文字")
-        return replace_matches(wb, branch_id, **payload)
+        return replace_matches(wb, branch_id, compact=compact, **payload)
 
     @app.post("/api/branches/{branch_id}/structure")
-    def structure(branch_id: str, payload: dict):
+    def structure(branch_id: str, payload: dict, compact: bool = False):
         fields(payload, {"expected_revision_id", "operation"}, {"expected_revision_id", "operation"})
-        return wb.edit_structure(branch_id, payload["expected_revision_id"], payload["operation"])
+        return wb.edit_structure(branch_id, payload["expected_revision_id"], payload["operation"], compact=compact)
 
     @app.post("/api/branches/{branch_id}/select")
     def select(branch_id: str, payload: dict):
@@ -702,6 +711,9 @@ def create_app(project_root, *, start_worker=True):
                    request_id: str | None = None):
         return wb.list_page(collection, offset=offset, limit=limit, search=search, source_id=source_id,
                             book_id=book_id, edition_id=edition_id, kind=kind, state=state, request_id=request_id)
+
+    from yuecang.application.revision_pages import revision_pages_router
+    app.include_router(revision_pages_router(wb))
 
     dist = Path(__file__).parent / "web" / "dist"
     if dist.is_dir():

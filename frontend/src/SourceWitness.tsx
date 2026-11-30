@@ -1,6 +1,7 @@
+import { useVisibleEffect } from './visibility';
 import ShortcutPreferences, { useShortcuts } from './ShortcutPreferences';
 import { shortcutAction } from './shortcuts';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { api } from './api';
 import { Issues } from './components';
 import type { RevisionFocus } from './types';
@@ -37,7 +38,7 @@ export default function SourceWitness({
     params.set('end', String(selection.end));
   }
   const path = `/api/revisions/${encodeURIComponent(revisionId)}/blocks/${encodeURIComponent(blockId)}/sources?${params}`;
-  useEffect(() => {
+  useVisibleEffect(() => {
     const controller = new AbortController();
     // Coalesce drag-selection changes before reading revision ancestry.
     const timer = window.setTimeout(() => {

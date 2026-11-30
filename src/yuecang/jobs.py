@@ -176,6 +176,8 @@ class JobQueue:
             saved.update(checkpoint or {})
             db.execute("UPDATE jobs SET lease_until=?,progress=?,checkpoint=?,updated=? WHERE id=?",
                        (now + lease_seconds, row["progress"] if progress is None else progress, canonical(saved), now, job_id))
+            if progress is not None and progress != row["progress"]:
+                self.project.event(db, "job.progress", job_id)
             return _unpack(self.project.row("jobs", job_id, db))
 
     def mark_external_started(self, job_id, token):

@@ -1,7 +1,8 @@
 """Book terminology, branch-bound reading notes and read-only export checks."""
 import json
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
+from threading import Lock
 
 from .review_scope import chapters
 
@@ -205,25 +206,7 @@ QUALITY_CATEGORIES = ("empty", "empty_chapter", "empty_heading", "duplicate", "s
                       "resource", "revision_issue", "pending", "note", "term")
 
 
-def quality_report(wb, revision_id, format, offset=0, category=""):
-    if format not in ("markdown", "txt", "epub") or offset < 0 or (category and category not in QUALITY_CATEGORIES):
-        raise DomainError("check_options", "导出格式或页码有误")
-    revision = wb.revision(revision_id)
-    counts, items = Counter(), []
-    total = 0
-
-    def report(code, message, number=None, **location):
-        nonlocal total
-        counts[code] += 1
-        if category and category != code:
-            return
-        if offset <= total < offset + 50:
-            if number:
-                location["block_id"] = blocks[number - 1]["id"]
-            items.append({"code": code, "message": message, "number": number, **location})
-        total += 1
-
-    blocks = revision["blocks"]
+def _scan_blocks(blocks, format, report):
     if not blocks:
         report("empty", "整理稿没有内容")
     headings = []  # (level, block number, had body)
@@ -261,32 +244,102 @@ def quality_report(wb, revision_id, format, offset=0, category=""):
             report("format", "此块的排版或结构将在所选格式中简化", number)
         for resource in resources:
             sha = resource.get("sha256")
-            if not sha or not wb.project.object_path(sha).is_file():
-                report("resource", "找不到此块关联的资源文件", number)
+            report("resource", "找不到此块关联的资源文件", number, resource_sha=sha)
     while headings:
         close_heading()
-    for issue in revision.get("issues", []):
-        report("revision_issue", issue.get("message") or issue.get("code") or "修订有待核事项")
-    with wb.project.connect() as db:
-        pending = db.execute(LINEAGE + """SELECT p.request_id,count(*) AS amount FROM proposals p JOIN branches b ON b.id=p.branch_id
-            WHERE p.risk='high' AND p.state='pending' AND p.revision_id IN (SELECT id FROM lineage)
-            AND (p.revision_id=? OR b.head_revision_id=?) GROUP BY p.request_id ORDER BY min(p.created),p.request_id""",
-            (revision_id, revision_id, revision_id))
-        for request in pending:
-            report("pending", f"此审阅有 {request['amount']} 条高风险 AI 提案待处理", request_id=request["request_id"])
-        notes = db.execute(LINEAGE + """, branch_history(branch_id,id) AS (
-            SELECT id,head_revision_id FROM branches WHERE book_id=?
-            UNION ALL SELECT h.branch_id,r.parent_id FROM branch_history h JOIN revisions r
-            ON r.id=h.id WHERE r.parent_id IS NOT NULL)
-            SELECT n.body,n.block_id,n.start,n.end,n.revision_id FROM reading_notes n JOIN lineage l ON l.id=n.revision_id
-            WHERE n.state='open' AND (n.revision_id=? OR n.branch_id IN
-            (SELECT branch_id FROM branch_history WHERE id=?)) ORDER BY n.created,n.id""",
-            (revision_id, revision["book_id"], revision_id, revision_id))
-        for note in notes:
-            report("note", "未解决批注：" + note["body"][:120], block_id=note["block_id"],
-                   target_revision_id=note["revision_id"], start=note["start"], end=note["end"])
-        terms = db.execute("SELECT * FROM book_terms WHERE book_id=?", (revision["book_id"],))
-        for number, start, term in terminology_hits(blocks, terms):
-            report("term", f'“{term["spelling"]}”的本书推荐写法为“{term["preferred"]}”', number, start=start, end=start + len(term["spelling"]))
-    return {"revision_id": revision_id, "format": format, "items": items, "counts": dict(counts),
-            "total": total, "offset": offset}
+
+
+def _live_checks(db, revision, report):
+    revision_id = revision["id"]
+    pending = db.execute(LINEAGE + """SELECT p.request_id,count(*) AS amount FROM proposals p JOIN branches b ON b.id=p.branch_id
+        WHERE p.risk='high' AND p.state='pending' AND p.revision_id IN (SELECT id FROM lineage)
+        AND (p.revision_id=? OR b.head_revision_id=?) GROUP BY p.request_id ORDER BY min(p.created),p.request_id""",
+        (revision_id, revision_id, revision_id))
+    for request in pending:
+        report("pending", f"此审阅有 {request['amount']} 条高风险 AI 提案待处理", request_id=request["request_id"])
+    notes = db.execute(LINEAGE + """, branch_history(branch_id,id) AS (
+        SELECT id,head_revision_id FROM branches WHERE book_id=?
+        UNION ALL SELECT h.branch_id,r.parent_id FROM branch_history h JOIN revisions r
+        ON r.id=h.id WHERE r.parent_id IS NOT NULL)
+        SELECT n.body,n.block_id,n.start,n.end,n.revision_id FROM reading_notes n JOIN lineage l ON l.id=n.revision_id
+        WHERE n.state='open' AND (n.revision_id=? OR n.branch_id IN
+        (SELECT branch_id FROM branch_history WHERE id=?)) ORDER BY n.created,n.id""",
+        (revision_id, revision["book_id"], revision_id, revision_id))
+    for note in notes:
+        report("note", "未解决批注：" + note["body"][:120], block_id=note["block_id"],
+               target_revision_id=note["revision_id"], start=note["start"], end=note["end"])
+
+
+class ExportChecks:
+    """Cache bounded findings about immutable text. Notes, proposals and file presence stay live."""
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.lock = Lock()
+
+    def report(self, wb, revision_id, format, offset, category):
+        if format not in ("markdown", "txt", "epub") or offset < 0 or (category and category not in QUALITY_CATEGORIES):
+            raise DomainError("check_options", "导出格式或页码有误")
+        revision = wb.revision(revision_id, summary=True)
+        sha = revision["document_sha"]
+        stat = wb.project.object_path(sha).stat()
+        counts, items = Counter(), []
+        total = 0
+
+        def report(code, message, number=None, **location):
+            nonlocal total
+            if code == "resource":
+                resource = location.pop("resource_sha")
+                if resource and wb.project.object_path(resource).is_file():
+                    return
+            counts[code] += 1
+            if category and category != code:
+                return
+            if offset <= total < offset + 50:
+                items.append({"code": code, "message": message, "number": number, **location})
+            total += 1
+
+        with wb.project.connect() as db:
+            db.execute("BEGIN")
+            generation = db.execute("SELECT value FROM meta WHERE key='term_generation'").fetchone()[0]
+            key = (sha, revision["book_id"], format, generation, stat.st_dev, stat.st_ino, stat.st_size,
+                   stat.st_mtime_ns, stat.st_ctime_ns)
+            with self.lock:
+                cached = self.entries.get(key)
+                if cached is not None:
+                    self.entries.move_to_end(key)
+            if cached is None:
+                blocks = wb.project.read_json(sha)
+                findings, words = [], []
+                def collect(bucket, code, message, number=None, **location):
+                    if number:
+                        location["block_id"] = blocks[number - 1]["id"]
+                    if len(bucket) <= 4096:
+                        bucket.append((code, message, number, location))
+                    report(code, message, number, **location)
+                _scan_blocks(blocks, format, lambda *args, **kwargs: collect(findings, *args, **kwargs))
+            else:
+                for code, message, number, location in cached[0]:
+                    report(code, message, number, **location)
+            for issue in revision.get("issues", []):
+                report("revision_issue", issue.get("message") or issue.get("code") or "修订有待核事项")
+            _live_checks(db, revision, report)
+            if cached is None:
+                terms = db.execute("SELECT * FROM book_terms WHERE book_id=?", (revision["book_id"],))
+                for number, start, term in terminology_hits(blocks, terms):
+                    collect(words, "term", f'“{term["spelling"]}”的本书推荐写法为“{term["preferred"]}”',
+                            number, start=start, end=start + len(term["spelling"]))
+                if len(findings) + len(words) <= 4096:
+                    with self.lock:
+                        self.entries[key] = findings, words
+                        self.entries.move_to_end(key)
+                        while len(self.entries) > 4:
+                            self.entries.popitem(last=False)
+            else:
+                for code, message, number, location in cached[1]:
+                    report(code, message, number, **location)
+        return {"revision_id": revision_id, "format": format, "items": items, "counts": dict(counts),
+                "total": total, "offset": offset}
+
+
+def quality_report(wb, revision_id, format, offset=0, category=""):
+    return wb.export_checks.report(wb, revision_id, format, offset, category)
