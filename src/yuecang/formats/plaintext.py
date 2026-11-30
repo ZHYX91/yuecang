@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import re
+from functools import cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .common import ExtractionError, ExtractionResult, MAX_MEMBER_BYTES, resource_bytes
 from yuecang.core.encoding import decode, repair_text, text_issues
+
+
+@cache
+def markdown_parser():
+    from markdown_it import MarkdownIt
+    return MarkdownIt("commonmark").enable("table")
 
 
 def decode_text(raw: bytes) -> tuple[str, str, bool]:
@@ -40,7 +47,7 @@ def _local_images(path: Path, tokens, directory: Path | None, result: Extraction
     return images
 
 
-def extract_plain(path: Path, *, markdown: bool, resource_dir: Path | None, encoding="auto", repair="none") -> ExtractionResult:
+def extract_plain(path: Path, *, markdown: bool, resource_dir: Path | None, encoding="auto", repair="none", txt_layout="paragraphs") -> ExtractionResult:
     try:
         text, encoding, ambiguous = decode(path.read_bytes(), encoding)
         text, changes = repair_text(text, repair)
@@ -57,44 +64,26 @@ def extract_plain(path: Path, *, markdown: bool, resource_dir: Path | None, enco
     if not text:
         result.issue("empty_document", "文件没有文本", severity="error")
         return result
+    if not markdown:
+        from .txt_layout import blocks, suspect_breaks
+        if txt_layout != "paragraphs":
+            result.metadata["txt_layout"] = txt_layout
+        for kind, start, end in blocks(text, txt_layout):
+            value = text[start:end]
+            suspects = suspect_breaks(value) if kind == "paragraph" and txt_layout == "inspect_breaks" else []
+            result.add(kind, value, {"start": start, "end": end, "offset_space": "decoded_codepoints"},
+                       attributes={"suspect_breaks": suspects} if suspects else None)
+        return result
     # markdown-it normalizes CRLF/CR to LF, but does not split on Python's
     # additional Unicode line separators. Keep its line maps in the original
     # codepoint space, including the original CRLF widths.
-    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", text) if markdown else text.splitlines(keepends=True)
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", text)
     if lines and not lines[-1]:
         lines.pop()
     offsets = [0]
     for line in lines:
         offsets.append(offsets[-1] + len(line))
-    if not markdown:
-        from yuecang.core.parsing import chapter_heading_ordinal
-        def emit(start, end, kind="paragraph"):
-            # Bound matching units even when an entire book has no blank lines.
-            while start < end:
-                stop = min(end, start + 4096)
-                result.add(kind, text[start:stop], {"start": start, "end": stop, "offset_space": "decoded_codepoints"})
-                start = stop
-
-        start = 0
-        for index, line in enumerate(lines):
-            stripped = line.strip()
-            heading = bool(stripped and len(stripped) <= 120 and (
-                re.fullmatch(r"《[^》\r\n]+》", stripped) or
-                chapter_heading_ordinal(stripped) is not None or
-                re.match(r"^(?:chapter|part|book)\s+(?:\d+|[IVXLCDM]+)\b", stripped, re.I)))
-            if heading:
-                emit(start, offsets[index])
-                emit(offsets[index], offsets[index + 1], "heading")
-                start = offsets[index + 1]
-                continue
-            if not line.strip() or index == len(lines) - 1:
-                end = offsets[index + 1]
-                emit(start, end)
-                start = end
-        return result
-    from markdown_it import MarkdownIt
-    parser = MarkdownIt("commonmark").enable("table")
-    tokens = parser.parse(text)
+    tokens = markdown_parser().parse(text)
     spans = []
     for token in tokens:
         if token.level == 0 and token.map and token.nesting >= 0:
@@ -102,21 +91,21 @@ def extract_plain(path: Path, *, markdown: bool, resource_dir: Path | None, enco
             if spans and a < spans[-1][1]:
                 continue
             kind = {"heading_open": "heading", "table_open": "table", "fence": "code", "code_block": "code"}.get(token.type, "paragraph")
-            spans.append((a, b, kind, int(token.tag[1:]) if kind == "heading" else None))
+            spans.append((a, b, kind, int(token.tag[1:]) if kind == "heading" else None, token.type))
     if not spans:
-        spans = [(0, len(lines), "paragraph", None)]
+        spans = [(0, len(lines), "paragraph", None, "unmapped")]
     cursor = 0
-    for a, b, kind, level in spans:
+    for a, b, kind, level, token_type in spans:
         start, end = offsets[a], offsets[b]
         if start > cursor:
-            result.add("paragraph", text[cursor:start], {"start": cursor, "end": start, "offset_space": "decoded_codepoints"}, attributes={"raw_markdown": True})
+            result.add("paragraph", text[cursor:start], {"start": cursor, "end": start, "offset_space": "decoded_codepoints"}, attributes={"raw_markdown": True, "markdown_block_type": "unmapped"})
         selected = [t for t in tokens if t.map and a <= t.map[0] < b]
         resources = _local_images(path, selected, resource_dir, result)
         result.add(kind, text[start:end], {"start": start, "end": end, "offset_space": "decoded_codepoints"},
-                   level=level, attributes={"raw_markdown": True}, resources=resources)
+                   level=level, attributes={"raw_markdown": True, "markdown_block_type": token_type}, resources=resources)
         cursor = end
     if cursor < len(text):
-        result.add("paragraph", text[cursor:], {"start": cursor, "end": len(text), "offset_space": "decoded_codepoints"}, attributes={"raw_markdown": True})
+        result.add("paragraph", text[cursor:], {"start": cursor, "end": len(text), "offset_space": "decoded_codepoints"}, attributes={"raw_markdown": True, "markdown_block_type": "unmapped"})
     if re.search(r"^\[\^[^\]]+\]:", text, re.M):
         result.issue("markdown_extension_preserved", "脚注扩展以原始 Markdown 保留，导出 EPUB 时按文本保留")
     if any(t.type in {"html_block", "html_inline"} for t in tokens):

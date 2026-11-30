@@ -7,10 +7,10 @@ from difflib import SequenceMatcher
 from itertools import chain
 import json
 
-from .source_analysis import identifier
+from .source_analysis import PARSER_HINTS, identifier
 
 
-_EXTRACTION_ATTRIBUTES = {"ocr", "confidence", "language", "page_text", "layout_unverified"}
+_EXTRACTION_ATTRIBUTES = {"ocr", "confidence", "language", "page_text", "layout_unverified"} | PARSER_HINTS
 _NEAR_SCORE = .86
 _MARGIN = .04
 

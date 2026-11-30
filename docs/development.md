@@ -35,6 +35,10 @@ cd ..
 
 `tests/test_guided_quality.py` 检查独立合成样例中的归属匹配、待核范围、异文、来源可追溯性、历史目录访问和长文本预算。`tests/quality_scenarios.py` 可在新建的临时目录生成同类测试材料并写出 JSON 指标。评估记录应分别说明命中、错配、待核和预算截断，标注所用样本及实测规模。
 
+新增的段落修订和 AI 选区审阅可用 `tests/test_structure.py`、`test_editorial_review.py`、`test_editorial_tools.py` 与 `test_page_preview.py` 验证。在一次性书库启动本机服务并构建前端后，运行 `tests/ui/editorial_acceptance.py` 可核查 AI 断行提案、合拆段及下载 TXT 的实际内容；`tests/ui/editorial_tools_acceptance.py` 覆盖 TXT 预览、勾选替换和按章送审。两个脚本均使用合成输入，参数见各自的 `--help`。
+
+批注、术语与导出预检可用 `tests/test_editorial_checks.py` 验证，`tests/ui/editorial_checks_acceptance.py` 在真实浏览器核对同一选区的字符位置、批注待核状态与导出前提示。原件对照的浏览器流程见 `tests/ui/source_witness_acceptance.py`，包括 PDF 原页与窄屏阅读。
+
 ## 打包
 
 `tools/build_portable.py` 使用显式指定的已有 Windows CPython 运行时，按锁文件构建自包含目录。输出必须为新的目录；不复用维护者私有环境，不自动下载 Python，不从源码目录外寻找用户资料。打包前先构建前端，详见脚本 `--help`。

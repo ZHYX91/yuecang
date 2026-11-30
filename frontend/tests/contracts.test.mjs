@@ -261,3 +261,64 @@ test('unstructured server errors ask to inspect existing results before retrying
     globalThis.fetch = previous;
   }
 });
+
+test('editorial ranges round trip through textarea-normalized CRLF and supplementary characters', async () => {
+  const { frozenOffset, browserOffset, textareaEdit, splitEndpoints, joinPreview, changedRange } =
+    await load('editorial.ts');
+  const frozen = '甲😀\r\n乙\r丙';
+  assert.equal(frozenOffset(frozen, 4), 4);
+  assert.equal(browserOffset(frozen, 4), 4);
+  assert.equal(frozenOffset(frozen, 6), 6);
+  assert.equal(textareaEdit(frozen, '甲😀\n改\n丙'), '甲😀\r\n改\r丙');
+  assert.equal(textareaEdit('甲😀\r\n', '甲😁\n'), '甲😁\r\n');
+  assert.deepEqual(splitEndpoints(frozen, 2), { left: 2, right: 4 });
+  assert.equal(splitEndpoints(frozen, 3), null);
+  assert.deepEqual(splitEndpoints(frozen, 4), { left: 2, right: 4 });
+  assert.deepEqual(splitEndpoints('A\n\nB', 2), { left: 1, right: 2 });
+  assert.equal(splitEndpoints('\nA', 1), null);
+  assert.deepEqual(changedRange('甲😀乙\r\n丙', '甲😀乙丙'), {
+    start: 3,
+    end: 5,
+    text: '',
+    old_text: '\r\n',
+  });
+  assert.equal(joinPreview('打开\r\n', '\n房门。', ''), '打开房门。');
+});
+
+
+test('chapter board progress and filters stay bounded and searchable', async () => {
+  const { chapterProgress, chapterMatches } = await load('editorial.ts');
+  const chapters = [
+    { id: 'a', title: '第一章 开篇', status: 'complete', reviewed_blocks: 8, block_ids: Array(8).fill({}) },
+    { id: 'b', title: '第二章 风景', status: 'stale', reviewed_blocks: 2, block_ids: Array(5).fill({}) },
+    { id: 'c', title: '第三章 结尾', status: 'waiting', reviewed_blocks: 0, block_ids: [] },
+    { id: 'd', title: '第四章 附录', status: 'unreviewed', reviewed_blocks: 99, block_ids: Array(4).fill({}) },
+  ];
+  assert.deepEqual(chapterProgress(chapters[0]), { total: 8, reviewed: 8, percent: 100 });
+  assert.deepEqual(chapterProgress(chapters[1]), { total: 5, reviewed: 2, percent: 40 });
+  assert.deepEqual(chapterProgress(chapters[2]), { total: 0, reviewed: 0, percent: 0 });
+  assert.deepEqual(chapterProgress(chapters[3]), { total: 4, reviewed: 4, percent: 100 });
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'attention')).map((item) => item.id), ['b']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'waiting')).map((item) => item.id), ['c']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'unreviewed', '附录')).map((item) => item.id), ['d']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'complete', '风景')), []);
+});
+
+test('search pages keep exact Unicode coordinates, case variants and literal metacharacters', async () => {
+  const { findTextPage } = await load('textSearch.ts');
+  const options = { query: 'cat', regex: false, caseSensitive: false, wholeWord: true };
+  const blocks = [{ id: 'b', number: 2, text: '😀cat CAT catfish c.t / 北京，上海。' }];
+  const hits = findTextPage(blocks, options, 0).matches;
+  assert.deepEqual(hits.map(({ start, end, old_text }) => [start, end, old_text]),
+    [[1, 4, 'cat'], [5, 8, 'CAT']]);
+  assert.equal(findTextPage(blocks, { ...options, query: '北京' }, 0).count, 1);
+  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', wholeWord: false }, 0).count, 1);
+  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', regex: true }, 0).count, 3);
+  assert.equal(findTextPage(blocks, { ...options, caseSensitive: true }, 0).count, 1);
+  const many = [{ id: 'b', number: 2, text: '😀ab'.repeat(45) }];
+  const next = findTextPage(many, { ...options, query: 'ab', wholeWord: false }, 1);
+  assert.equal(next.count, 45);
+  assert.deepEqual(next.matches.map(h => h.start), [121, 124, 127, 130, 133]);
+  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '^' }, 0), /空字符串/);
+  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '[' }, 0), SyntaxError);
+});

@@ -64,6 +64,8 @@ def create_app(project_root, *, start_worker=True):
 
     app = FastAPI(title="阅藏", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.workbench = wb
+    from yuecang.application.txt_preview import TxtPreviews
+    txt_previews = TxtPreviews()
 
     @app.exception_handler(DomainError)
     async def domain_error(request, exc):
@@ -131,6 +133,13 @@ def create_app(project_root, *, start_worker=True):
                 await asyncio.sleep(1)
         return StreamingResponse(stream(), media_type="text/event-stream")
 
+    @app.post("/api/imports/txt-preview/{token}")
+    def preview_section(token: str, payload: dict, request: Request):
+        fields(payload, {"txt_layout", "block_index"}, {"txt_layout", "block_index"})
+        return txt_previews.section(request.cookies.get("yuecang-session"), payload["txt_layout"],
+                                    payload["block_index"], token=token)
+
+    @app.post("/api/imports/txt-preview")
     @app.post("/api/imports")
     async def imports(request: Request):
         from yuecang.formats.common import MAX_INPUT_BYTES
@@ -169,6 +178,10 @@ def create_app(project_root, *, start_worker=True):
 
             def on_part_data(self, data, start, end):
                 self.part_bytes += end - start
+                if request.url.path.endswith("/txt-preview") and self._current_part.file is not None:
+                    from yuecang.core.encoding import MAX_RECOVERY_BYTES
+                    if self.part_bytes > MAX_RECOVERY_BYTES:
+                        raise DomainError("txt_preview_limit", "分段预览上限为 16 MiB，较大 TXT 请在导入选项选择分段方式。", 413)
                 if self._current_part.file is not None and self.part_bytes > MAX_INPUT_BYTES:
                     raise DomainError("input_size", "单个来源超过格式处理上限", 413)
                 super().on_part_data(data, start, end)
@@ -208,6 +221,20 @@ def create_app(project_root, *, start_worker=True):
                 raise DomainError("text_options", str(exc)) from exc
             if doc_converter not in {"auto", "libreoffice", "word", "wps"}:
                 raise DomainError("doc_converter", "未知 DOC 转换器")
+            from yuecang.formats.txt_layout import MODES
+            layout = str(form.get("txt_layout", "paragraphs"))
+            if layout not in MODES:
+                raise DomainError("txt_layout", "未知的 TXT 分段方式")
+            if request.url.path.endswith("/txt-preview"):
+                files = [v for _, v in form.multi_items() if hasattr(v, "file")]
+                if len(files) != 1 or Path(files[0].filename or "").suffix.lower() != ".txt":
+                    raise DomainError("txt_preview", "请选择一份 TXT 预览")
+                try:
+                    index = int(form.get("block_index", 0))
+                except ValueError:
+                    raise DomainError("txt_preview", "预览位置必须是块编号") from None
+                return await to_thread.run_sync(partial(txt_previews.section, request.cookies.get("yuecang-session"),
+                                                        layout, index, stream=files[0].file, encoding=encoding))
             for _, value in form.multi_items():
                 if hasattr(value, "file"):
                     name = Path(value.filename or "source.txt").name
@@ -217,6 +244,8 @@ def create_app(project_root, *, start_worker=True):
                                                           max_bytes=min(length, MAX_INPUT_BYTES), reservation=reservation))
                     selected_encoding = encoding if Path(name).suffix.lower() in {".txt", ".md", ".markdown"} else "auto"
                     payload = {"asset_sha": sha, "name": name, "ocr": ocr, "encoding": selected_encoding, "doc_converter": doc_converter}
+                    if layout != "paragraphs" and Path(name).suffix.lower() == ".txt":
+                        payload["txt_layout"] = layout
                     job = JobQueue(project).enqueue("import", payload, input_key=digest(["import-v2", payload]))
                     with project.connect() as db:
                         latest = db.execute("SELECT id FROM jobs WHERE kind='import' AND payload=? ORDER BY created DESC,rowid DESC LIMIT 1", (canonical(payload),)).fetchone()
@@ -253,6 +282,8 @@ def create_app(project_root, *, start_worker=True):
         source = wb.source(source_id)
         parameters = {"asset_sha": source["asset_sha"], "name": source["name"], "encoding": preview["encoding"],
                       "repair": payload["repair"], "derived_from": source_id, "expected_blocks_sha": preview["expected_blocks_sha"]}
+        if source["metadata"].get("txt_layout"):
+            parameters["txt_layout"] = source["metadata"]["txt_layout"]
         return {"job": JobQueue(project).enqueue("import", parameters, input_key=digest(["text-recovery", parameters]))}
 
     @app.post("/api/sources/{source_id}/inspect")
@@ -294,6 +325,12 @@ def create_app(project_root, *, start_worker=True):
         from yuecang.application.source_analysis import SourceAnalysis
         return SourceAnalysis(wb).align(**fields(payload, {"book_id", "edition_id", "left_source_id", "right_source_id"},
                                                 {"book_id", "edition_id", "left_source_id", "right_source_id"}))
+
+    @app.get("/api/sources/{source_id}/blocks/{block_id}/page-preview")
+    def source_page_preview(source_id: str, block_id: str):
+        from fastapi.responses import Response
+        from yuecang.formats.page_preview import source_page_png
+        return Response(source_page_png(wb, source_id, block_id), media_type="image/png")
 
     @app.get("/api/sources/{source_id}/resources/{sha}")
     def source_resource(source_id: str, sha: str):
@@ -414,8 +451,18 @@ def create_app(project_root, *, start_worker=True):
         return wb.assemble(book_id, **fields(payload, {"selections", "edition_id", "title", "allow_composite"}, {"selections"}))
 
     @app.get("/api/revisions/{revision_id}")
-    def revision(revision_id: str, summary: bool = False):
-        return wb.revision(revision_id, summary=summary)
+    def revision(revision_id: str, summary: bool = False, capabilities: bool = False):
+        result = wb.revision(revision_id, summary=summary)
+        if capabilities and not summary:
+            from yuecang.application.structure import with_structure_capabilities
+            return with_structure_capabilities(result)
+        return result
+
+    @app.get("/api/revisions/{revision_id}/blocks/{block_id}/sources")
+    def revision_block_sources(revision_id: str, block_id: str, start: int | None = None,
+                               end: int | None = None, offset: int = 0):
+        from yuecang.application.source_witnesses import source_witnesses
+        return source_witnesses(wb, revision_id, block_id, start, end, offset=offset)
 
     @app.get("/api/branches/{branch_id}")
     def get_branch(branch_id: str):
@@ -425,9 +472,58 @@ def create_app(project_root, *, start_worker=True):
     def edit(branch_id: str, payload: dict):
         return wb.edit(branch_id, **fields(payload, {"expected_revision_id", "operations"}, {"expected_revision_id", "operations"}))
 
+    @app.post("/api/branches/{branch_id}/replace-matches")
+    def checked_replacements(branch_id: str, payload: dict):
+        from yuecang.application.find_replace import replace_matches
+        keys = {"expected_revision_id", "query", "replacement", "matches"}
+        return replace_matches(wb, branch_id, **fields(payload, keys, keys - {"query"}))
+
+    @app.post("/api/branches/{branch_id}/structure")
+    def structure(branch_id: str, payload: dict):
+        fields(payload, {"expected_revision_id", "operation"}, {"expected_revision_id", "operation"})
+        return wb.edit_structure(branch_id, payload["expected_revision_id"], payload["operation"])
+
     @app.post("/api/branches/{branch_id}/select")
     def select(branch_id: str, payload: dict):
         return wb.select_revision(branch_id, **fields(payload, {"expected_revision_id", "revision_id"}, {"expected_revision_id", "revision_id"}))
+
+    @app.get("/api/branches/{branch_id}/checkpoints")
+    def checkpoints(branch_id: str, offset: int = 0, limit: int = 30):
+        from yuecang.application.history import list_checkpoints
+        return list_checkpoints(wb, branch_id, offset, limit)
+
+    @app.post("/api/branches/{branch_id}/checkpoints")
+    def save_checkpoint(branch_id: str, payload: dict):
+        from yuecang.application.history import create_checkpoint
+        keys = {"expected_revision_id", "name"}
+        return create_checkpoint(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.get("/api/revisions/{revision_id}/removed-blocks")
+    def removed_history_blocks(revision_id: str, offset: int = 0, limit: int = 20):
+        from yuecang.application.history import removed_blocks
+        return removed_blocks(wb, revision_id, offset, limit)
+
+    @app.get("/api/revisions/{revision_id}/removed-blocks/{removal_id}")
+    def preview_removed_history_block(revision_id: str, removal_id: str):
+        from yuecang.application.history import removed_block_preview
+        return removed_block_preview(wb, revision_id, removal_id)
+
+    @app.post("/api/branches/{branch_id}/reinsert-block")
+    def reinsert_removed_block(branch_id: str, payload: dict):
+        from yuecang.application.history import reinsert_block
+        keys = {"expected_revision_id", "removal_id", "before_block_id"}
+        return reinsert_block(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.get("/api/revisions/{revision_id}/blocks/{block_id}/history")
+    def history_block(revision_id: str, block_id: str, ancestor_revision_id: str):
+        from yuecang.application.history import compare_block
+        return compare_block(wb, revision_id, block_id, ancestor_revision_id)
+
+    @app.post("/api/branches/{branch_id}/restore-block")
+    def restore_history_block(branch_id: str, payload: dict):
+        from yuecang.application.history import restore_block
+        keys = {"expected_revision_id", "block_id", "ancestor_revision_id"}
+        return restore_block(wb, branch_id, **fields(payload, keys, keys))
 
     @app.post("/api/revisions/{revision_id}/finalize")
     def finalize(revision_id: str):
@@ -453,12 +549,21 @@ def create_app(project_root, *, start_worker=True):
     @app.post("/api/revisions/{revision_id}/review")
     def review_create(revision_id: str, payload: dict):
         from yuecang.jobs import JobQueue
-        result = review.create(revision_id, **fields(payload, {"provider", "instruction", "branch_id"}))
+        result = review.create(revision_id, **fields(payload, {"provider", "instruction", "branch_id", "mode", "ranges", "chapter_id"}))
         if result["provider"] == "http":
             result["jobs"] = [JobQueue(project).enqueue("review", {"request_id": request_id}, input_key="review:" + request_id)
                               for request_id in result["request_ids"]]
             result["job"] = result["jobs"][0]
         return result
+
+    @app.get("/api/revisions/{revision_id}/review-progress")
+    def editorial_progress(revision_id: str, branch_id: str | None = None, mode: str | None = None):
+        from yuecang.application.review_progress import review_progress
+        return review_progress(wb, revision_id, branch_id, mode)
+
+    @app.get("/api/proposals/{proposal_id}/detail")
+    def proposal_detail(proposal_id: str):
+        return review.detail(proposal_id)
 
     @app.get("/api/review-requests/{request_id}")
     def review_get(request_id: str):
@@ -470,11 +575,43 @@ def create_app(project_root, *, start_worker=True):
 
     @app.post("/api/proposals/{proposal_id}/decide")
     def decide(proposal_id: str, payload: dict):
-        return review.decide(proposal_id, payload.get("decision"))
+        return review.decide(proposal_id, **fields(payload, {"decision", "replacement", "separator"}, {"decision"}))
 
     @app.post("/api/compare")
     def compare(payload: dict):
         return wb.compare(**fields(payload, {"left_source_id", "right_source_id"}, {"left_source_id", "right_source_id"}))
+
+    @app.get("/api/revisions/{revision_id}/editorial-records")
+    def editorial_records(revision_id: str, branch_id: str):
+        from yuecang.application.editorial_checks import editorial_records
+        return editorial_records(wb, revision_id, branch_id)
+
+    @app.post("/api/branches/{branch_id}/reading-notes")
+    def create_note(branch_id: str, payload: dict):
+        from yuecang.application.editorial_checks import add_note
+        keys = {"expected_revision_id", "block_id", "start", "end", "body"}
+        return add_note(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.post("/api/branches/{branch_id}/reading-notes/{note_id}")
+    def update_note(branch_id: str, note_id: str, payload: dict):
+        from yuecang.application.editorial_checks import set_note_state
+        keys = {"expected_revision_id", "state"}
+        return set_note_state(wb, branch_id, note_id=note_id, **fields(payload, keys, keys))
+
+    @app.post("/api/branches/{branch_id}/terms")
+    def create_term(branch_id: str, payload: dict):
+        from yuecang.application.editorial_checks import add_term
+        return add_term(wb, branch_id, **fields(payload, {"expected_revision_id", "spelling", "preferred"}, {"expected_revision_id", "spelling"}))
+
+    @app.post("/api/branches/{branch_id}/terms/{term_id}/remove")
+    def remove_term(branch_id: str, term_id: str, payload: dict):
+        from yuecang.application.editorial_checks import remove_term
+        return remove_term(wb, branch_id, term_id=term_id, **fields(payload, {"expected_revision_id"}, {"expected_revision_id"}))
+
+    @app.get("/api/revisions/{revision_id}/export-checks")
+    def export_checks(revision_id: str, format: str = "markdown", offset: int = 0):
+        from yuecang.application.editorial_checks import quality_report
+        return quality_report(wb, revision_id, format, offset)
 
     @app.post("/api/exports")
     def export(payload: dict):
@@ -540,9 +677,10 @@ def create_app(project_root, *, start_worker=True):
 
     @app.get("/api/{collection}")
     def collection(collection: str, offset: int = 0, limit: int = 100, search: str = "", source_id: str | None = None,
-                   book_id: str | None = None, edition_id: str | None = None, kind: str | None = None, state: str | None = None):
+                   book_id: str | None = None, edition_id: str | None = None, kind: str | None = None, state: str | None = None,
+                   request_id: str | None = None):
         return wb.list_page(collection, offset=offset, limit=limit, search=search, source_id=source_id,
-                            book_id=book_id, edition_id=edition_id, kind=kind, state=state)
+                            book_id=book_id, edition_id=edition_id, kind=kind, state=state, request_id=request_id)
 
     dist = Path(__file__).parent / "web" / "dist"
     if dist.is_dir():

@@ -1,0 +1,173 @@
+.revision-tools {
+  display: grid;
+  gap: 0.65rem;
+  margin-block: 1rem;
+}
+.revision-tools details,
+.txt-layout-preview {
+  border: 1px solid var(--line, #c8ccc6);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+}
+.revision-tools summary,
+.txt-layout-preview summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.revision-tools details[open] > summary {
+  margin-bottom: 0.8rem;
+}
+.find-form,
+.match-results li,
+.inline-check {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.find-form {
+  flex-wrap: wrap;
+  align-items: flex-end;
+}
+.match-results {
+  list-style: none;
+  padding: 0;
+  max-height: 27rem;
+  overflow: auto;
+}
+.match-results li {
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--line, #ddd);
+}
+.match-results .match-preview {
+  flex: 1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.txt-layout-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 1rem;
+}
+.txt-layout-columns pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 18rem;
+  overflow: auto;
+  font: inherit;
+}
+.txt-layout-columns ol {
+  max-height: 24rem;
+  overflow: auto;
+  padding-left: 2.4rem;
+}
+.txt-layout-columns mark {
+  padding: 0 0.15em;
+}
+
+
+.chapter-board-panel {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0.85rem 0 1rem;
+}
+.chapter-board-heading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 0.8rem;
+  flex-wrap: wrap;
+}
+.chapter-board-heading h3 {
+  margin: 0;
+}
+.chapter-board-heading p {
+  margin: 0.2rem 0 0;
+}
+.chapter-search input {
+  width: min(100%, 18rem);
+}
+.chapter-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.chapter-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: 0.6rem;
+  max-height: 28rem;
+  overflow: auto;
+  padding: 0.1rem;
+}
+.chapter-card {
+  min-width: 0;
+  display: grid;
+  gap: 0.55rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line, #c8ccc6);
+  border-radius: 8px;
+  background: var(--surface, transparent);
+}
+.chapter-card.is-selected {
+  border-color: var(--accent, #687d5d);
+  box-shadow: inset 0 0 0 1px var(--accent, #687d5d);
+}
+.chapter-card-main {
+  display: grid;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.chapter-card-title {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.chapter-card-title strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chapter-progress {
+  display: block;
+  height: 0.42rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line, #e1e3df);
+}
+.chapter-progress > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent, #687d5d);
+}
+.chapter-card-meta {
+  color: var(--muted, #68716a);
+  font-size: 0.85rem;
+}
+.chapter-card-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.chapter-board-empty {
+  grid-column: 1 / -1;
+  padding: 0.8rem;
+}
+
+.editorial-records, .export-checks {
+  margin: 0.7rem 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid var(--border, #c9ceca);
+  border-radius: 0.4rem;
+}
+.editorial-records > summary, .export-checks > summary { cursor: pointer; font-weight: 600; }
+.editorial-records .stack { display: grid; gap: 0.65rem; padding-top: 0.7rem; }
+.editorial-records .stack > button { justify-self: start; }
+.editorial-notes > li { margin-bottom: 0.8rem; }
+.editorial-notes p { white-space: pre-wrap; overflow-wrap: anywhere; }

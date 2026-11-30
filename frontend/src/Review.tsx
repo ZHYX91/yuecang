@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import {
@@ -12,21 +12,25 @@ import {
   shortId,
 } from './components';
 import { useWorkbench } from './store';
-import type { RecordData } from './types';
+import EditorialProposal from './EditorialProposal';
+import type { RecordData, RevisionFocus } from './types';
 
 export default function Review({
   requestId,
   setRequestId,
   openRevision,
+  openSource,
 }: {
   requestId: string;
   setRequestId: (id: string) => void;
-  openRevision: (id: string) => void;
+  openRevision: (id: string, focus?: RevisionFocus) => void;
+  openSource?: (id: string, focus?: RevisionFocus) => void;
 }) {
   const { state, run, busy, notify } = useWorkbench();
   const [request, setRequest] = useState<RecordData | null>(null);
   const [responseText, setResponseText] = useState('');
   const [requestError, setRequestError] = useState('');
+  const [allRequests, setAllRequests] = useState(false);
   const [filter, setFilter] = useState('pending');
   const [query, setQuery] = useState('');
   const [showRequest, setShowRequest] = useState(!!requestId);
@@ -40,6 +44,8 @@ export default function Review({
     setResponseText('');
     setRequestError('');
     setShowRequest(true);
+    setAllRequests(false);
+    setFilter('pending');
     const controller = new AbortController();
     void api(`/api/review-requests/${encodeURIComponent(requestId)}`, { signal: controller.signal })
       .then((data) => {
@@ -53,11 +59,25 @@ export default function Review({
   const pagination = useCollection(
     'proposals',
     {
+      request_id: !allRequests && requestId ? requestId : undefined,
       state: filter === 'all' ? undefined : filter,
       search: query.trim(),
     },
     12,
   );
+  const list = useRef<HTMLDivElement>(null);
+  const decidedCard = useRef<{ element: HTMLElement; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const decided = decidedCard.current;
+    if (!decided || !list.current || pagination.loading) return;
+    if (decided.element.isConnected && decided.element.dataset.pending === 'true') return;
+    decidedCard.current = null;
+    const active = document.activeElement;
+    if (active !== document.body && active !== decided.element) return;
+    const remaining = list.current.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]');
+    const next = remaining[Math.min(decided.index, remaining.length - 1)];
+    (next || list.current).focus();
+  }, [pagination.items, pagination.loading]);
   const requests = useCollection(
     'review_requests',
     { search: requestQuery.trim() },
@@ -244,6 +264,18 @@ export default function Review({
           }}
           placeholder="搜索修订或校订编号"
         />
+        {requestId && (
+          <label>
+            提案范围
+            <select
+              value={allRequests ? 'all' : 'request'}
+              onChange={(e) => setAllRequests(e.target.value === 'all')}
+            >
+              <option value="request">仅此请求</option>
+              <option value="all">全部请求</option>
+            </select>
+          </label>
+        )}
         <div className="filter-tabs">
           {[
             ['pending', '待审阅'],
@@ -260,97 +292,74 @@ export default function Review({
               }}
             >
               {label}
-              {value === 'pending' && <span>{state.state_counts?.proposals?.pending ?? 0}</span>}
+              {value === 'pending' && (!requestId || allRequests) && (
+                <span>{state.state_counts?.proposals?.pending ?? 0}</span>
+              )}
             </button>
           ))}
         </div>
         <span className="muted">{pagination.total} 条校订</span>
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
-      <div className="proposal-list">
+      <p className="field-help review-shortcuts">
+        用 Tab 进入建议列表，按 J / K 切换本页待审建议。建议卡片有焦点时，按 A 接受，按 R 拒绝。
+      </p>
+      <div
+        ref={list}
+        className="proposal-list"
+        role="list"
+        aria-label="校订建议列表"
+        aria-keyshortcuts="J K A R"
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (
+            event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+            event.shiftKey || event.repeat || event.nativeEvent.isComposing
+          ) return;
+          const target = event.target;
+          if (!(target instanceof HTMLElement)) return;
+          if (target !== event.currentTarget && !target.matches('.proposal-card')) return;
+          const key = event.key.toLowerCase();
+          if (!['j', 'k', 'a', 'r'].includes(key)) return;
+          const cards = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]'),
+          );
+          if (!cards.length) return;
+          const current = cards.indexOf(target);
+          if (key === 'j' || key === 'k') {
+            const next =
+              current < 0
+                ? (key === 'j' ? 0 : cards.length - 1)
+                : (current + (key === 'j' ? 1 : -1) + cards.length) % cards.length;
+            event.preventDefault();
+            cards[next].focus();
+            cards[next].scrollIntoView({ block: 'nearest' });
+          } else if ((key === 'a' || key === 'r') && current >= 0) {
+            const action = cards[current].querySelector<HTMLButtonElement>(
+              `[data-review-action="${key === 'a' ? 'accept' : 'reject'}"]`,
+            );
+            if (action && !action.disabled) {
+              event.preventDefault();
+              decidedCard.current = { element: cards[current], index: current };
+              action.click();
+            }
+          }
+        }}
+      >
         {pagination.items.map((proposal) => {
           const revisionId = proposal.revision_id || proposal.base_revision_id;
           const revision = state.revisions.find((item) => item.id === revisionId);
           const book = state.books.find(
             (item) => item.id === (proposal.book_id || revision?.book_id),
           );
-          const detail =
-            proposal.correction || proposal.operation || proposal.operations?.[0] || proposal;
           return (
-            <article className="card proposal-card" key={proposal.id}>
-              <div className="proposal-heading">
-                <div>
-                  <span className="eyebrow">
-                    {book?.title || '整理稿校订'} ·{' '}
-                    {proposal.category || proposal.kind || '文字校订'}
-                  </span>
-                  <h3>{detail.reason || proposal.reason || '检查并确认这处修改'}</h3>
-                </div>
-                <Badge status={proposal.status || 'pending'} />
-              </div>
-              <div className="diff-grid">
-                <div className="diff-before">
-                  <span>原文</span>
-                  <p>
-                    {detail.old_text ??
-                      detail.before ??
-                      proposal.original_text ??
-                      '请查看关联修订中的原文范围'}
-                  </p>
-                </div>
-                <div className="diff-after">
-                  <span>建议</span>
-                  <p>
-                    {detail.new_text ?? detail.text ?? detail.replacement ?? detail.after ?? ''}
-                  </p>
-                </div>
-              </div>
-              <div className="proposal-footer">
-                <div className="muted">
-                  块 {shortId(detail.block_id)}
-                  {detail.start !== undefined ? ` · 字符 ${detail.start}–${detail.end}` : ''}
-                  {proposal.risk
-                    ? ` · 风险：${({ high: '较高', normal: '一般', low: '较低' } as RecordData)[proposal.risk] || proposal.risk}`
-                    : ''}
-                </div>
-                <div className="button-group">
-                  {revisionId && (
-                    <button className="button small" onClick={() => openRevision(revisionId)}>
-                      查看整理稿
-                    </button>
-                  )}
-                  {proposal.status === 'pending' && (
-                    <>
-                      <button
-                        className="button small"
-                        disabled={busy > 0}
-                        onClick={() =>
-                          void run('已拒绝这条建议。', () =>
-                            post(`/api/proposals/${proposal.id}/decide`, { decision: 'reject' }),
-                          )
-                        }
-                      >
-                        拒绝
-                      </button>
-                      <button
-                        className="button small primary"
-                        disabled={busy > 0}
-                        onClick={() =>
-                          void run('建议已接受并生成新修订。', () =>
-                            post(`/api/proposals/${proposal.id}/decide`, { decision: 'accept' }),
-                          )
-                        }
-                      >
-                        接受修改
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-              {(detail.evidence || proposal.evidence) && (
-                <JsonDetails title="查看来源依据" value={detail.evidence || proposal.evidence} />
-              )}
-            </article>
+            <EditorialProposal
+              key={proposal.id}
+              proposal={proposal}
+              bookTitle={book?.title}
+              openRevision={openRevision}
+              openSource={openSource}
+            />
           );
         })}
       </div>

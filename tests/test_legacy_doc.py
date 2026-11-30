@@ -387,3 +387,18 @@ def test_real_libreoffice_doc_conversion_and_cleanup(tmp_path):
     artifact = result.blocks[-1]["resources"][0]
     assert Path(artifact["path"]).read_bytes().startswith(b"PK")
     assert doc._hash_file(Path(artifact["path"])) == result.metadata["conversion"]["converted_sha256"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX converter isolation")
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_supervisor_without_process_table_refuses_before_converter_launch(tmp_path, monkeypatch, capsys, platform):
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps({"work": str(tmp_path)}), encoding="utf-8")
+    monkeypatch.setattr(doc.sys, "platform", platform)
+    monkeypatch.setattr(doc.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(doc.threading.Thread, "start", lambda self: None)
+    monkeypatch.setattr(doc, "_linux_identity", lambda pid: None)
+    monkeypatch.setattr(doc, "_stop_linux_children", lambda: pytest.fail("no converter was launched"))
+    monkeypatch.setattr(doc.subprocess, "Popen", lambda *a, **kw: pytest.fail("isolation unavailable"))
+    assert doc._supervise(spec_path) == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "isolation"}

@@ -177,3 +177,9 @@ export const normalizeRecord = (item: RecordData): RecordData => ({
   status: item.status ?? item.state,
   created_at: item.created_at ?? item.created,
 });
+
+export interface RevisionFocus {
+  blockId: string;
+  start?: number;
+  end?: number;
+}

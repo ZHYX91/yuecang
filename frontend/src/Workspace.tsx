@@ -15,6 +15,7 @@ import {
   payloadSpan,
   spanKey,
   type RecordData,
+  type RevisionFocus,
   type SelectedSpan,
 } from './types';
 
@@ -23,6 +24,7 @@ export default function Workspace({
   setBookId,
   sourceId,
   revisionId,
+  focus,
   setRevisionId,
   selections,
   add,
@@ -36,7 +38,8 @@ export default function Workspace({
   setBookId: (id: string) => void;
   sourceId: string;
   revisionId: string;
-  setRevisionId: (id: string) => void;
+  focus?: RevisionFocus;
+  setRevisionId: (id: string, focus?: RevisionFocus) => void;
   selections: SelectedSpan[];
   add: (spans: SelectedSpan[]) => void;
   remove: (key: string) => void;
@@ -96,7 +99,7 @@ export default function Workspace({
   }, [bookId, editionId]);
   useEffect(() => {
     if (revisionId) setTab('edit');
-  }, [revisionId]);
+  }, [revisionId, focus]);
   useEffect(() => {
     unsavedRef.current = hasUnsavedEdits;
   }, [hasUnsavedEdits]);
@@ -417,6 +420,8 @@ export default function Workspace({
         <RevisionEditor
           revisionId={revisionId}
           selectRevision={setRevisionId}
+          focus={focus}
+          selections={selections}
           onReviewRequest={onReviewRequest}
         />
       </section>
