@@ -174,7 +174,7 @@ def _insert_source(wb, revision, source):
 
 
 def apply_structure(wb, branch_id, expected_revision_id, operation, *, actor="user", request_id=None,
-                    proposal_id=None, evidence=None):
+                    proposal_id=None, evidence=None, compact=False):
     branch = wb.project.row("branches", branch_id)
     if branch["head_revision_id"] != expected_revision_id:
         raise DomainError("revision_conflict", "整理稿已变化，请刷新后重做结构编辑", 409)
@@ -233,23 +233,18 @@ def apply_structure(wb, branch_id, expected_revision_id, operation, *, actor="us
             block = _paragraph(text, [_authored(record, actor, 0, len(text))])
         record["output_block"] = block["id"]
         blocks.insert(before, block)
-    return wb._commit_edits(branch, revision, blocks, [record], actor, request_id, proposal_id, precondition=check)
+    return wb._commit_edits(branch, revision, blocks, [record], actor, request_id, proposal_id, precondition=check, compact=compact)
 
 
-def validate_authored(operation, change, ancestry, block, edge, output):
+def validate_authored(change, originals, positions, block, edge, output):
     """Authenticate a whole new paragraph or the explicit space between two copies."""
-    original = ancestry.get(operation["input_revision"])
-    created = ancestry.get(operation["output_revision"])
-    if (original is None or created is None or created["parent_id"] != original["id"]
-            or change.get("output_block") != block["id"] or operation["actor"] != edge.get("actor")):
-        raise DomainError("provenance", "新增文字的操作与修订不一致")
     if change.get("type") == "insert_block":
         if edge["output_start"] == 0 and block["text"] == output == change.get("text"):
             return
     elif change.get("type") == "join_blocks":
-        pair = [b for b in original["blocks"] if b["id"] in (change.get("block_id"), change.get("next_block_id"))]
-        if len(pair) == 2 and pair[0]["id"] == change["block_id"]:
-            left, _, text = join_parts(pair[0]["text"], pair[1]["text"], change.get("separator", ""))
+        first, second = change.get("block_id"), change.get("next_block_id")
+        if first in positions and second in positions and positions[first] + 1 == positions[second]:
+            left, _, text = join_parts(originals[first], originals[second], change.get("separator", ""))
             if edge["output_start"] == len(left) and text == block["text"] and output == change.get("separator") == " ":
                 return
     raise DomainError("provenance", "新增文字不能从已确认的操作重建")

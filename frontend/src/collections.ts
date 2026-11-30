@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api } from './api';
 import { useWorkbench } from './store';
 import { normalizeRecord, type RecordData } from './types';
@@ -22,7 +23,8 @@ export function useCollection(
   const [position, setPosition] = useState({ scope, offset: 0 });
   const offset = position.scope === scope ? position.offset : 0;
   const url = `${scope}&offset=${offset}`;
-  const eventId = state.event_id;
+  const resource = collection.split('/').pop() || collection;
+  const eventId = state.versions[resource] ?? 0;
   const [result, setResult] = useState<{
     scope: string;
     url: string;
@@ -30,7 +32,7 @@ export function useCollection(
     data: CollectionPage;
     error: string;
   } | null>(null);
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
     void api<CollectionPage>(url, { signal: controller.signal })

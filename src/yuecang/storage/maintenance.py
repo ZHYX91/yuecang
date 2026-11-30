@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -13,7 +14,8 @@ import sqlite3
 import stat
 import time
 
-from .project import DomainError, Project, SCHEMA_VERSION, canonical, digest, uid
+from .project import DomainError, Project, canonical, digest, uid
+from .schema import SUPPORTED_VERSIONS
 
 SNAPSHOT_KIND = "yuecang-project-snapshot"
 TMP_PREFIX = "maintenance_tmp:"
@@ -70,6 +72,42 @@ def _json(path):
     return value
 
 
+def _is_staging_root(root):
+    return re.fullmatch(r"\.yuecang-(restore|snapshot)-[a-f0-9]{32}", root.name) is not None
+
+
+def _require_live_root(root):
+    manifest = root / "manifest.json"
+    if not manifest.is_file():
+        return
+    try:
+        marker = _json(manifest)
+    except DomainError as exc:
+        if exc.code != "maintenance_json":
+            raise
+        return  # An unrelated manifest is not the library's project marker.
+    if marker.get("kind") == SNAPSHOT_KIND:
+        raise DomainError("snapshot_directory", "这是书库备份，请用 restore 恢复到新的书库目录")
+
+
+def _sync_directory(path):
+    # Python cannot open a directory handle suitable for fsync on Windows.
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.ENOTSUP}:
+                raise
+        finally:
+            os.close(fd)
+
+
+def _sync_directories(root):
+    for current, _, _ in os.walk(root, topdown=False):
+        _sync_directory(current)
+
+
 def _write_json(path, value):
     path = _plain(path)
     with path.open("x", encoding="utf-8") as output:
@@ -122,8 +160,10 @@ def _db_identity(db, marker):
     try:
         version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         identity = db.execute("SELECT value FROM meta WHERE key='project_id'").fetchone()
-        if (not version or int(version[0]) != SCHEMA_VERSION or not identity
-                or marker != {"kind": "yuecang-project", "schema_version": SCHEMA_VERSION, "id": identity[0]}):
+        marked = marker.get("schema_version")
+        if (type(marked) is not int or marked not in SUPPORTED_VERSIONS or not identity
+                or not version or version[0] != str(marked)
+                or marker != {"kind": "yuecang-project", "schema_version": marked, "id": identity[0]}):
             raise DomainError("snapshot_identity", "数据库版本或项目身份不匹配")
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise DomainError("database_integrity", "SQLite 完整性检查失败")
@@ -260,13 +300,17 @@ def _exports(db, root):
     return result
 
 
-def verify_project(project: Project):
-    with _maintenance_lock(project.root), closing(_readonly_db(project.db_path)) as db:
+def verify_project(project):
+    root = _plain(project.root if isinstance(project, Project) else project)
+    _require_live_root(root)
+    if not (root / "library.sqlite3").is_file():
+        raise DomainError("unknown_database", "未找到现有书库数据库")
+    with _maintenance_lock(root), closing(_readonly_db(root / "library.sqlite3")) as db:
         db.execute("BEGIN")
-        project_id = _db_identity(db, _json(project.root / "project.json"))
+        project_id = _db_identity(db, _json(root / "project.json"))
         objects = _required_objects(db)
-        total = _verify_objects(project.root, objects)
-        exports = _exports(db, project.root)
+        total = _verify_objects(root, objects)
+        exports = _exports(db, root)
         return {"ok": True, "project_id": project_id, "objects": len(objects), "object_bytes": total,
                 "export_files": len(exports), "unreferenced_objects": db.execute("SELECT count(*) FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)").fetchone()[0],
                 "scope": "database, retained object hashes/resource closure and registered export presence"}
@@ -312,62 +356,71 @@ def _fresh_directory(destination):
         raise
 
 
+def _snapshot_contents(project, target, marker):
+    snapshot_db = target / "library.sqlite3"
+    with closing(_readonly_db(project.db_path)) as source, closing(sqlite3.connect(snapshot_db)) as copied:
+        source.backup(copied)
+        copied.execute("PRAGMA foreign_keys=ON")
+        copied.row_factory = sqlite3.Row
+        project_id = _db_identity(copied, marker)
+        objects = _required_objects(copied)
+        _verify_objects(project.root, objects)
+        exported_files = _exports(copied, project.root)
+        # Do not retain metadata for in-flight/unreferenced physical objects.
+        copied.execute("DELETE FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)")
+        copied.execute("DELETE FROM reservations")
+        copied.execute("DELETE FROM meta WHERE key LIKE ? OR key=?", (TMP_PREFIX + "%", PENDING_GC))
+        settings = copied.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
+        if settings:
+            config = json.loads(settings[0])
+            config.get("ai", {}).pop("api_key", None)
+            copied.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(config),))
+        copied.commit()
+        copied.execute("PRAGMA journal_mode=DELETE")
+    _write_json(target / "project.json", marker)
+    files = {"library.sqlite3": _file_hash(snapshot_db), "project.json": _file_hash(target / "project.json")}
+    for sha, row in objects.items():
+        relative = "objects/" + sha[:2] + "/" + sha
+        files[relative] = _copy_verified(_object_path(project.root, sha), target / relative,
+                                         expected={"sha256": sha, "bytes": row["size"]})
+    for source in exported_files:
+        relative = source.relative_to(project.root).as_posix()
+        files[relative] = _copy_verified(source, target / relative)
+    manifest = {"kind": SNAPSHOT_KIND, "schema_version": marker["schema_version"], "project_id": project_id,
+                "created_at": time.time(), "files": files, "objects": len(objects),
+                "object_bytes": sum(row["size"] for row in objects.values()),
+                "excluded": ["provider-key", "tmp", "logs", "other backups", "unreferenced objects"]}
+    manifest["manifest_sha256"] = digest(manifest)
+    return manifest
+
+
 def backup_project(project: Project, destination=None, *, job=None):
     destination = _plain(destination or (project.root / "backups" / uid()))
     if destination == project.root or project.root.is_relative_to(destination):
         raise DomainError("snapshot_destination", "备份目标不能覆盖项目或其父目录")
     if destination.is_relative_to(project.root) and destination.parent != project.root / "backups":
         raise DomainError("snapshot_destination", "项目内部备份只能写入 backups 的新子目录")
-    with _maintenance_lock(project.root), _fresh_directory(destination) as target:
-        snapshot_db = target / "library.sqlite3"
-        with closing(project.connect()) as source, closing(sqlite3.connect(snapshot_db)) as copied:
-            source.backup(copied)
-            copied.execute("PRAGMA foreign_keys=ON")
-            copied.row_factory = sqlite3.Row
-            marker = _json(project.root / "project.json")
-            project_id = _db_identity(copied, marker)
-            objects = _required_objects(copied)
-            _verify_objects(project.root, objects)
-            exported_files = _exports(copied, project.root)
-            # Do not retain metadata for in-flight/unreferenced physical objects.
-            copied.execute("DELETE FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)")
-            copied.execute("DELETE FROM reservations")
-            copied.execute("DELETE FROM meta WHERE key LIKE ? OR key=?", (TMP_PREFIX + "%", PENDING_GC))
-            settings = copied.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
-            if settings:
-                config = json.loads(settings[0])
-                config.get("ai", {}).pop("api_key", None)
-                copied.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(config),))
-            copied.commit()
-            copied.execute("PRAGMA journal_mode=DELETE")
-        _write_json(target / "project.json", marker)
-        files = {"library.sqlite3": _file_hash(snapshot_db), "project.json": _file_hash(target / "project.json")}
-        for sha, row in objects.items():
-            relative = "objects/" + sha[:2] + "/" + sha
-            files[relative] = _copy_verified(_object_path(project.root, sha), target / relative,
-                                             expected={"sha256": sha, "bytes": row["size"]})
-        for source in exported_files:
-            relative = source.relative_to(project.root).as_posix()
-            files[relative] = _copy_verified(source, target / relative)
-        manifest = {"kind": SNAPSHOT_KIND, "schema_version": SCHEMA_VERSION, "project_id": project_id,
-                    "created_at": time.time(), "files": files, "objects": len(objects),
-                    "object_bytes": sum(row["size"] for row in objects.values()),
-                    "excluded": ["provider-key", "tmp", "logs", "other backups", "unreferenced objects"]}
-        manifest["manifest_sha256"] = digest(manifest)
+    with _maintenance_lock(project.root), _staging_directory(destination, "snapshot") as target:
+        marker = _json(project.root / "project.json")
+        manifest = _snapshot_contents(project, target, marker)
+        _write_json(target / "manifest.json", manifest)
+        _sync_directories(target)
+        project_id = manifest["project_id"]
         with project.transaction() as db:
             from ..application.service import Workbench
             Workbench(project)._job_guard(db, job)
-            _write_json(target / "manifest.json", manifest)
-            project.event(db, "project.backup", project_id, {"manifest_sha256": manifest["manifest_sha256"], "objects": len(objects)})
-        return {"path": str(target), "project_id": project_id, "objects": len(objects),
-                "bytes": sum(item["bytes"] for item in files.values()), "manifest_sha256": manifest["manifest_sha256"]}
+            _publish_directory(target, destination)
+            project.event(db, "project.backup", project_id, {"manifest_sha256": manifest["manifest_sha256"], "objects": manifest["objects"]})
+        return {"path": str(destination), "project_id": project_id, "objects": manifest["objects"],
+                "bytes": sum(item["bytes"] for item in manifest["files"].values()), "manifest_sha256": manifest["manifest_sha256"]}
 
 
 def verify_snapshot(snapshot):
     root = _plain(snapshot)
     manifest = _json(root / "manifest.json")
     supplied = manifest.get("manifest_sha256")
-    if (manifest.get("kind") != SNAPSHOT_KIND or manifest.get("schema_version") != SCHEMA_VERSION
+    if (manifest.get("kind") != SNAPSHOT_KIND or type(manifest.get("schema_version")) is not int
+            or manifest["schema_version"] not in SUPPORTED_VERSIONS
             or supplied != digest({key: value for key, value in manifest.items() if key != "manifest_sha256"})
             or not isinstance(manifest.get("files"), dict)):
         raise DomainError("snapshot_manifest", "备份清单身份或哈希不符")
@@ -386,8 +439,9 @@ def verify_snapshot(snapshot):
     if actual != expected | {"manifest.json"}:
         raise DomainError("snapshot_files", "备份文件集合与清单不一致")
     with closing(_readonly_db(root / "library.sqlite3")) as db:
-        identity = _db_identity(db, _json(root / "project.json"))
-        if identity != manifest["project_id"]:
+        marker = _json(root / "project.json")
+        identity = _db_identity(db, marker)
+        if identity != manifest["project_id"] or marker["schema_version"] != manifest["schema_version"]:
             raise DomainError("snapshot_identity", "备份项目身份不符")
         objects = _required_objects(db)
         expected_objects = {"objects/" + sha[:2] + "/" + sha for sha in objects}
@@ -400,18 +454,46 @@ def verify_snapshot(snapshot):
     return manifest
 
 
+@contextmanager
+def _staging_directory(destination, kind):
+    if os.path.lexists(destination):
+        raise DomainError("destination_exists", "目标必须是尚不存在的新目录", 409)
+    with _fresh_directory(destination.parent / (".yuecang-" + kind + "-" + uid())) as staged:
+        yield staged
+
+
+def _publish_directory(staged, destination):
+    # On POSIX rename can replace an existing empty directory. Reserve the
+    # final name exclusively; if another opener writes there, rename fails and
+    # its directory and data are left untouched. Windows rename is exclusive.
+    try:
+        if os.name != "nt":
+            destination.mkdir()
+        staged.rename(destination)
+    except OSError as exc:
+        if exc.errno in {errno.EEXIST, errno.ENOTEMPTY} or os.path.lexists(destination) and os.name == "nt":
+            raise DomainError("destination_exists", "目标目录已被其他进程创建", 409) from exc
+        raise
+    _sync_directory(destination.parent)
+
+
 def restore_project(snapshot, destination):
     snapshot, destination = _plain(snapshot), _plain(destination)
     if destination == snapshot or destination.is_relative_to(snapshot) or snapshot.is_relative_to(destination):
         raise DomainError("restore_destination", "恢复目标必须独立于备份目录")
+    if os.path.lexists(destination):
+        raise DomainError("destination_exists", "目标必须是尚不存在的新目录", 409)
     manifest = verify_snapshot(snapshot)
-    with _fresh_directory(destination) as target:
+    # The requested path becomes readable only after the copy, job pausing and
+    # verification finish. A failure may remove only our private staging tree.
+    with _staging_directory(destination, "restore") as target:
         for name, expected in manifest["files"].items():
             _copy_verified(snapshot / name, target / name, expected=expected)
         with closing(sqlite3.connect(target / "library.sqlite3")) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
-            _db_identity(db, _json(target / "project.json"))
+            marker = _json(target / "project.json")
+            _db_identity(db, marker)
             # Restored work must not auto-execute paths or reuse leases from another process.
             paused = db.execute("UPDATE jobs SET state='paused',token=NULL,lease_until=NULL,updated=? WHERE state IN ('queued','running')", (time.time(),)).rowcount
             db.execute("DELETE FROM reservations")
@@ -420,19 +502,28 @@ def restore_project(snapshot, destination):
                 for field in ("destination", "output_path", "manifest_path"):
                     if report.get(field):
                         if field == "destination":
-                            report[field] = str(target / row["path"])
+                            report[field] = str(destination / row["path"])
                         else:
                             # Only the leaf is needed; old snapshots may come
                             # from either Windows or POSIX hosts.
                             leaf = report[field].replace("\\", "/").rsplit("/", 1)[-1]
-                            report[field] = str(target / row["path"] / leaf)
+                            report[field] = str(destination / row["path"] / leaf)
                 db.execute("UPDATE exports SET report=? WHERE id=?", (canonical(report), row["id"]))
+            if marker["schema_version"] == 1:
+                # The independent, verified source snapshot is the pre-upgrade backup.
+                from .schema import upgrade_database
+                upgrade_database(db, marker)
             db.commit()
-        restored = Project(target)
-        result = verify_project(restored)
-        result.update(path=str(target), backup_manifest_sha256=manifest["manifest_sha256"], paused_jobs=paused,
+        from .schema import _ensure_directories, _replace_marker, SCHEMA_VERSION
+        if marker["schema_version"] != SCHEMA_VERSION:
+            _replace_marker(target, dict(marker, schema_version=SCHEMA_VERSION))
+        _ensure_directories(target)
+        result = verify_project(target)
+        result.update(path=str(destination), backup_manifest_sha256=manifest["manifest_sha256"], paused_jobs=paused,
                       provider_key_restored=False)
         _write_json(target / "restore-receipt.json", result)
+        _sync_directories(target)
+        _publish_directory(target, destination)
         return result
 
 

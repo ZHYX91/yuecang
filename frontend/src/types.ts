@@ -25,6 +25,7 @@ export interface Revision extends RecordData {
   metadata?: RecordData;
 }
 export interface WorkbenchState {
+  versions: Record<string, number>;
   sources: Source[];
   books: Book[];
   editions: RecordData[];
@@ -51,6 +52,7 @@ export interface SelectedSpan {
   type: string;
 }
 export const emptyState: WorkbenchState = {
+  versions: {},
   sources: [],
   books: [],
   editions: [],

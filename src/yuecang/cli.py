@@ -44,10 +44,11 @@ def main(argv=None):
         from yuecang.storage import maintenance
         if args.command == "restore":
             result = maintenance.restore_project(args.snapshot, args.project)
+        elif args.command == "verify":
+            result = maintenance.verify_project(args.project)
         else:
             project = Project(args.project)
             result = {"project": str(project.root)} if args.command == "init" else {
-                "verify": maintenance.verify_project,
                 "backup": maintenance.backup_project,
                 "cache": lambda p: maintenance.cleanup_cache(p, apply=True),
             }[args.command](project)

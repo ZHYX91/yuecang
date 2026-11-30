@@ -11,9 +11,6 @@ import uuid
 from pathlib import Path
 
 
-SCHEMA_VERSION = 1
-
-
 def uid() -> str:
     return uuid.uuid4().hex
 
@@ -44,49 +41,6 @@ def linked(path):
     return path.is_symlink() or path.exists() and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
 
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS objects(sha TEXT PRIMARY KEY,size INTEGER NOT NULL,kind TEXT NOT NULL,created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS object_refs(owner TEXT NOT NULL,owner_id TEXT NOT NULL,sha TEXT NOT NULL REFERENCES objects(sha),role TEXT NOT NULL,PRIMARY KEY(owner,owner_id,sha,role));
-CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,asset_sha TEXT NOT NULL REFERENCES objects(sha),name TEXT NOT NULL,status TEXT NOT NULL,blocks_sha TEXT REFERENCES objects(sha),block_count INTEGER NOT NULL DEFAULT 0,metadata TEXT NOT NULL DEFAULT '{}',issues TEXT NOT NULL DEFAULT '[]',parser TEXT NOT NULL DEFAULT '',created REAL NOT NULL,UNIQUE(asset_sha,parser));
-CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES sources(id),name TEXT NOT NULL,created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS fingerprints(source_id TEXT NOT NULL REFERENCES sources(id),token TEXT NOT NULL,PRIMARY KEY(source_id,token));
-CREATE INDEX IF NOT EXISTS fingerprints_token ON fingerprints(token);
-CREATE TABLE IF NOT EXISTS books(id TEXT PRIMARY KEY,title TEXT NOT NULL,author TEXT NOT NULL,language TEXT NOT NULL DEFAULT 'zh',default_revision_id TEXT,version INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS editions(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES books(id),label TEXT NOT NULL,language TEXT NOT NULL,translator TEXT NOT NULL DEFAULT '',metadata TEXT NOT NULL DEFAULT '{}');
-CREATE TABLE IF NOT EXISTS assignments(id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES sources(id),block_id TEXT NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,book_id TEXT NOT NULL REFERENCES books(id),edition_id TEXT NOT NULL REFERENCES editions(id),created REAL NOT NULL,UNIQUE(source_id,block_id,start,end,book_id,edition_id));
-CREATE TABLE IF NOT EXISTS dispositions(id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES sources(id),block_id TEXT NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,kind TEXT NOT NULL,reason TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES books(id),edition_id TEXT NOT NULL REFERENCES editions(id),parent_id TEXT REFERENCES revisions(id),document_sha TEXT NOT NULL REFERENCES objects(sha),metadata TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'draft',issues TEXT NOT NULL DEFAULT '[]',created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS branches(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES books(id),name TEXT NOT NULL,head_revision_id TEXT REFERENCES revisions(id),version INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY,input_revision TEXT REFERENCES revisions(id),output_revision TEXT NOT NULL REFERENCES revisions(id),actor TEXT NOT NULL,request_id TEXT,payload TEXT NOT NULL,created REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS operations_output_revision ON operations(output_revision);
-CREATE TABLE IF NOT EXISTS revision_checkpoints(id TEXT PRIMARY KEY,branch_id TEXT NOT NULL REFERENCES branches(id),revision_id TEXT NOT NULL REFERENCES revisions(id),name TEXT NOT NULL,created REAL NOT NULL,UNIQUE(branch_id,name));
-CREATE INDEX IF NOT EXISTS checkpoints_branch_created ON revision_checkpoints(branch_id,created DESC,id);
-CREATE TABLE IF NOT EXISTS review_requests(id TEXT PRIMARY KEY,revision_id TEXT NOT NULL REFERENCES revisions(id),branch_id TEXT NOT NULL REFERENCES branches(id),payload_sha TEXT NOT NULL REFERENCES objects(sha),response_sha TEXT REFERENCES objects(sha),status TEXT NOT NULL,provider TEXT NOT NULL,created REAL NOT NULL,UNIQUE(revision_id,branch_id,payload_sha,provider));
-CREATE TABLE IF NOT EXISTS proposals(id TEXT PRIMARY KEY,request_id TEXT NOT NULL REFERENCES review_requests(id),revision_id TEXT NOT NULL REFERENCES revisions(id),branch_id TEXT NOT NULL REFERENCES branches(id),operations TEXT NOT NULL,reason TEXT NOT NULL,risk TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',progress REAL NOT NULL DEFAULT 0,attempt INTEGER NOT NULL DEFAULT 0,token TEXT,lease_until REAL,checkpoint TEXT NOT NULL DEFAULT '{}',result TEXT,error TEXT,input_key TEXT NOT NULL,created REAL NOT NULL,updated REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state,created);
-CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY,revision_id TEXT NOT NULL REFERENCES revisions(id),format TEXT NOT NULL,path TEXT NOT NULL,report TEXT NOT NULL,created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS candidates(id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES sources(id),other_source_id TEXT,kind TEXT NOT NULL,evidence TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS reading_notes(id TEXT PRIMARY KEY,branch_id TEXT NOT NULL REFERENCES branches(id),revision_id TEXT NOT NULL REFERENCES revisions(id),block_id TEXT NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,body TEXT NOT NULL,anchors TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('open','resolved')),created REAL NOT NULL);
-CREATE INDEX IF NOT EXISTS reading_notes_origin ON reading_notes(branch_id,revision_id);
-CREATE TABLE IF NOT EXISTS book_terms(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES books(id),spelling TEXT NOT NULL,preferred TEXT NOT NULL,UNIQUE(book_id,spelling));
-CREATE TABLE IF NOT EXISTS reservations(id TEXT PRIMARY KEY,kind TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>=0),owner TEXT NOT NULL,created REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,object_id TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL);
-INSERT OR IGNORE INTO meta VALUES('term_generation','0');
-CREATE TRIGGER IF NOT EXISTS book_terms_insert_generation AFTER INSERT ON book_terms BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='term_generation'; END;
-CREATE TRIGGER IF NOT EXISTS book_terms_delete_generation AFTER DELETE ON book_terms BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='term_generation'; END;
-INSERT OR IGNORE INTO meta VALUES('assignment_generation','0');
-INSERT OR IGNORE INTO meta VALUES('disposition_generation','0');
-CREATE TRIGGER IF NOT EXISTS assignments_insert_generation AFTER INSERT ON assignments BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='assignment_generation'; END;
-CREATE TRIGGER IF NOT EXISTS assignments_update_generation AFTER UPDATE ON assignments BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='assignment_generation'; END;
-CREATE TRIGGER IF NOT EXISTS assignments_delete_generation AFTER DELETE ON assignments BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='assignment_generation'; END;
-CREATE TRIGGER IF NOT EXISTS dispositions_insert_generation AFTER INSERT ON dispositions BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='disposition_generation'; END;
-CREATE TRIGGER IF NOT EXISTS dispositions_update_generation AFTER UPDATE ON dispositions BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='disposition_generation'; END;
-CREATE TRIGGER IF NOT EXISTS dispositions_delete_generation AFTER DELETE ON dispositions BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='disposition_generation'; END;
-"""
-
-
 class Project:
     def __init__(self, root: str | Path):
         raw = Path(root).expanduser().absolute()
@@ -95,40 +49,9 @@ class Project:
                 raise DomainError("linked_project", "项目路径不能经过链接或重解析点")
         self.root = raw.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        manifest = self.root / "project.json"
         self.db_path = self.root / "library.sqlite3"
-        if linked(self.db_path) or linked(manifest):
-            raise DomainError("linked_database", "数据库路径不能是链接")
-        if self.db_path.exists():
-            if not manifest.is_file():
-                raise DomainError("unknown_database", "目录已有未识别的数据库；请选择新的书库目录")
-            marker = json.loads(manifest.read_text(encoding="utf-8"))
-            if marker.get("kind") != "yuecang-project" or marker.get("schema_version") != SCHEMA_VERSION:
-                raise DomainError("schema_version", "不支持此项目格式或版本")
-            with contextlib.closing(sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True)) as check:
-                try:
-                    version = check.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-                    identity = check.execute("SELECT value FROM meta WHERE key='project_id'").fetchone()
-                except sqlite3.DatabaseError:
-                    raise DomainError("unknown_database", "数据库不是可识别的阅藏书库") from None
-                if not version or int(version[0]) != SCHEMA_VERSION or not identity or marker.get("id") != identity[0]:
-                    raise DomainError("schema_version", "数据库与项目标记不一致")
-        for name in ("objects", "tmp", "exports", "backups", "logs"):
-            target = self.root / name
-            if linked(target):
-                raise DomainError("linked_directory", "项目子目录不能是链接")
-            target.mkdir(exist_ok=True)
-        with self.connect() as db:
-            db.executescript(SCHEMA)
-            row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if row and int(row[0]) != SCHEMA_VERSION:
-                raise DomainError("schema_version", "不支持此项目格式或版本")
-            db.execute("INSERT OR IGNORE INTO meta VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
-            db.execute("INSERT OR IGNORE INTO meta VALUES('project_id',?)", (uid(),))
-            db.execute("INSERT OR IGNORE INTO meta VALUES('settings',?)", (canonical({"ai": {"endpoint": "", "model": "", "token_budget": 20000, "max_output_tokens": 3000}, "storage": {"temporary_bytes": 2 * 1024**3, "minimum_free_bytes": 256 * 1024**2}}),))
-        manifest = self.root / "project.json"
-        if not manifest.exists():
-            manifest.write_text(canonical({"kind": "yuecang-project", "schema_version": SCHEMA_VERSION, "id": self.meta("project_id")}), encoding="utf-8")
+        from .schema import open_schema
+        open_schema(self)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=5, isolation_level="DEFERRED", factory=Connection)
@@ -197,6 +120,7 @@ class Project:
                 f.write(str(key))
         with self.transaction() as db:
             db.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(current),))
+            self.event(db, "settings.updated", "project")
         return self.settings()
 
     def object_path(self, sha: str) -> Path:

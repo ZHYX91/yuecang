@@ -128,7 +128,7 @@ def exercise(page, base, library, output, checks):
     expect(editor).to_be_editable()
     expect(editor).to_have_value(TEXT)
     editor.fill(UPDATED)
-    with page.expect_response(lambda response: response.url.endswith(f"/branches/{branch_id}/edits")) as saved:
+    with page.expect_response(lambda response: response.url.partition("?")[0].endswith(f"/branches/{branch_id}/edits")) as saved:
         page.get_by_role("button", name=re.compile("^保存修改")).click()
     assert saved.value.ok, saved.value.text()
     new_id = saved.value.json()["revision_id"]

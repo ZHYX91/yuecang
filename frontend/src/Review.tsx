@@ -1,3 +1,4 @@
+import { useVisibleEffect } from './visibility';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
@@ -48,6 +49,9 @@ export default function Review({
     setShowRequest(true);
     setAllRequests(false);
     setFilter('pending');
+  }, [requestId]);
+  useVisibleEffect(() => {
+    if (!requestId) return;
     const controller = new AbortController();
     void api(`/api/review-requests/${encodeURIComponent(requestId)}`, { signal: controller.signal })
       .then((data) => {

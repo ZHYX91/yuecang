@@ -5,9 +5,10 @@ import copy
 import json
 import re
 import time
-from collections import Counter
 from urllib.parse import urlsplit
 
+from yuecang.application.ai_evidence import (MAX_EVIDENCE_CHARS, MAX_EVIDENCE_SPANS, MAX_TARGET_CHARS,
+                                              EditionEvidenceCache, EvidenceWindows, _merge_windows)
 from yuecang.application import review_scope
 from yuecang.application.review_progress import AI_ACTORS
 from yuecang.application.service import unpack
@@ -27,183 +28,10 @@ CREATIVE_SYSTEM = ("你正在协助创作。按要求扩写所选片段，新增
                    + RESPONSE_FORMAT)
 
 
-# Bounds are independent of provider context size: a large budget must not make
-# every target carry an entire book of evidence.
-MAX_TARGET_CHARS = 2400
-MAX_EVIDENCE_CHARS = 6000
-MAX_EVIDENCE_SPANS = 12
-EVIDENCE_CONTEXT = 64
-
-
-def _merge_windows(windows):
-    merged = []
-    for source, block, start, end in sorted(set(windows)):
-        if merged and merged[-1][:2] == (source, block) and start <= merged[-1][3]:
-            previous = merged.pop()
-            merged.append((source, block, previous[2], max(end, previous[3])))
-        else:
-            merged.append((source, block, start, end))
-    return merged
-
-
-class _EvidenceWindows:
-    """Resolve local provenance, then intersect with this edition's assignments.
-
-    No filename, unassigned text, other edition or arbitrary whole-book fallback
-    is exposed. Edited text can use its original range and explicit evidence.
-    """
-    def __init__(self, wb, revision):
-        self.wb = wb
-        self.revisions = {revision["id"]: {b["id"]: b for b in revision["blocks"]}}
-        self.operations = {}
-        self.allowed, self.blocks = {}, {}
-        with wb.project.connect() as db:
-            assigned = [dict(r) for r in db.execute(
-                "SELECT source_id,block_id,start,end FROM assignments WHERE book_id=? AND edition_id=?",
-                (revision["book_id"], revision["edition_id"]))]
-        for item in _merge_windows([(a["source_id"], a["block_id"], a["start"], a["end"]) for a in assigned]):
-            self.allowed.setdefault(item[:2], []).append(item[2:])
-        for source_id in sorted({key[0] for key in self.allowed}):
-            for block in wb.source(source_id)["blocks"]:
-                if (source_id, block["id"]) in self.allowed:
-                    self.blocks[source_id, block["id"]] = block
-        # Small overlapping source windows support B/C-version evidence without
-        # shipping those books in full. The index contains assigned text only.
-        self.index, self.segments = {}, []
-        for key, spans in sorted(self.allowed.items()):
-            text = self.blocks[key]["text"]
-            for start, end in spans:
-                for left in range(start, end, 720):
-                    right = min(end, left + 900)
-                    tokens = self.tokens(text[left:right])
-                    number = len(self.segments)
-                    self.segments.append(((*key, left, right), tokens))
-                    for token in tokens:
-                        self.index.setdefault(token, []).append(number)
-                    if right == end:
-                        break
-
-    @staticmethod
-    def tokens(text):
-        normalized = "".join(re.findall(r"\w", text.casefold()))
-        if len(normalized) < 3:
-            return {normalized} if normalized else set()
-        # Stable selection keeps index memory bounded per source window while
-        # retaining common shingles when the target/window boundaries differ.
-        return set(sorted({normalized[i:i+3] for i in range(len(normalized)-2)})[:256])
-
-    def similar(self, text, ancestors):
-        tokens = self.tokens(text)
-        counts = Counter()
-        informative = sorted((t for t in tokens if t in self.index), key=lambda t: (len(self.index[t]), t))[:32]
-        for token in informative:
-            # Repeated boilerplate alone should not flood a target with distant
-            # candidates. Ancestral evidence still works for repetitive books.
-            if len(self.index[token]) <= 512:
-                counts.update(self.index[token])
-        ranked = []
-        for number, count in counts.items():
-            window, other_tokens = self.segments[number]
-            overlap = len(tokens & other_tokens)
-            score = overlap / max(1, min(len(tokens), len(other_tokens)))
-            if window[:2] not in ancestors and overlap >= min(2, len(tokens)) and score >= 0.12:
-                ranked.append((-score, -count, window))
-        selected, seen = [], set()
-        for _, _, window in sorted(ranked):
-            if window[:2] not in seen:
-                selected.append(window)
-                seen.add(window[:2])
-                if len(selected) == 3:
-                    break
-        return selected
-
-    def for_slice(self, revision_id, block_id, start, end):
-        target_text = self.revisions[revision_id][block_id]["text"][start:end]
-        todo, visited, ranges = [(revision_id, block_id, start, end)], set(), []
-        while todo:
-            rev, block_id, start, end = todo.pop()
-            marker = (rev, block_id, start, end)
-            if marker in visited:
-                continue
-            visited.add(marker)
-            if len(visited) > 10000:
-                raise DomainError("ai_ancestry", "来源历史过深，无法安全准备本次审阅")
-            if rev not in self.revisions:
-                self.revisions[rev] = {b["id"]: b for b in self.wb.revision(rev)["blocks"]}
-            block = self.revisions[rev].get(block_id)
-            if not block:
-                continue
-            # Insertions retain adjacent ancestral context, never another book.
-            if start == end:
-                start, end = max(0, start - 1), min(len(block["text"]), end + 1)
-            for p in block.get("provenance", []):
-                left, right = max(start, p["output_start"]), min(end, p["output_end"])
-                if left >= right:
-                    continue
-                if p["kind"] == "copy":
-                    offset = left - p["output_start"]
-                    if "source" in p:
-                        source = p["source"]
-                        a = source["start"] + offset
-                        ranges.append((source["source_id"], source["block_id"], a, a + right - left))
-                    else:
-                        a = p["start"] + offset
-                        todo.append((p["revision_id"], p["block_id"], a, a + right - left))
-                elif p["kind"] == "edit":
-                    for e in p.get("evidence", []):
-                        if "source_id" in e:
-                            ranges.append((e["source_id"], e["block_id"], e["start"], e["end"]))
-                        elif e.get("kind") == "merge_input":
-                            todo.append((e["revision_id"], e["block_id"], e["start"], e["end"]))
-                    op_id = p["operation_id"]
-                    if op_id not in self.operations:
-                        with self.wb.project.connect() as db:
-                            row = db.execute("SELECT * FROM operations WHERE id=?", (op_id,)).fetchone()
-                        if row is None:
-                            raise DomainError("ai_ancestry", "来源编辑记录缺失，无法安全准备审阅")
-                        self.operations[op_id] = unpack(row)
-                    operation = self.operations[op_id]
-                    old = operation["payload"]
-                    width = p["output_end"] - p["output_start"]
-                    old_width = old["end"] - old["start"]
-                    a = old["start"] + (left - p["output_start"]) * old_width // width
-                    b = old["start"] + (right - p["output_start"]) * old_width // width
-                    todo.append((operation["input_revision"], old["input_block"], a, b))
-        windows, remaining = [], MAX_EVIDENCE_CHARS
-        for source, block, start, end in ranges:
-            for a, b in self.allowed.get((source, block), []):
-                # Center oversized ancestors on the corresponding local range.
-                left, right = max(a, start - EVIDENCE_CONTEXT), min(b, end + EVIDENCE_CONTEXT)
-                if left >= right:
-                    continue
-                right = min(right, left + MAX_TARGET_CHARS + 2 * EVIDENCE_CONTEXT, left + remaining)
-                windows.append((source, block, left, right))
-                remaining -= right - left
-                if len(windows) >= 4 or remaining <= 0:
-                    break
-            if len(windows) >= 4 or remaining <= 0:
-                break
-        for source, block, start, end in self.similar(target_text, {w[:2] for w in windows}):
-            if remaining <= 0:
-                break
-            end = min(end, start + remaining)
-            windows.append((source, block, start, end))
-            remaining -= end - start
-        return _merge_windows(windows)
-
-    def payload(self, windows):
-        sources = {}
-        for source_id, block_id, start, end in _merge_windows(windows):
-            source = sources.setdefault(source_id, {})
-            original = self.blocks[source_id, block_id]
-            block = source.setdefault(block_id, {"id": block_id, "type": original["type"], "spans": []})
-            block["spans"].append({"start": start, "end": end, "text": original["text"][start:end]})
-        return [{"id": source, "blocks": list(blocks.values())} for source, blocks in sources.items()]
-
-
 class ReviewService:
     def __init__(self, workbench):
         self.wb, self.project = workbench, workbench.project
+        self.evidence_cache = EditionEvidenceCache(self.project)
 
     def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None):
         if provider not in {"offline", "http"}:
@@ -217,7 +45,8 @@ class ReviewService:
         selection = review_scope.targets(revision["blocks"], ranges, chapter_id)
         scoped = ranges is not None or chapter_id is not None
         config = self.project.settings()["ai"]
-        evidence = _EvidenceWindows(self.wb, revision)
+        edition, generation = self.evidence_cache.get(revision)
+        evidence = EvidenceWindows(self.wb, revision, edition)
         system = CREATIVE_SYSTEM if mode == "expand" else SYSTEM
         if mode == "repair_breaks":
             system += review_scope.STRUCTURE_PROMPT
@@ -243,7 +72,7 @@ class ReviewService:
         payloads, targets, windows = [], [], []
 
         def build_payload(batch_targets, batch_windows):
-            payload = {**base, "blocks": batch_targets, "sources": evidence.payload(batch_windows)}
+            payload = {**base, "blocks": batch_targets, "sources": edition.payload(batch_windows)}
             if mode == "repair_breaks":
                 available = {t["id"]: t for t in batch_targets}
                 pairs = []
@@ -337,6 +166,8 @@ class ReviewService:
         with self.project.transaction() as db:
             if self.project.row("branches", branch_id, db)["head_revision_id"] != revision_id:
                 raise DomainError("revision_conflict", "整理稿已变化，请重新创建审阅", 409)
+            if db.execute("SELECT value FROM meta WHERE key='assignment_generation'").fetchone()[0] != generation:
+                raise DomainError("assignment_conflict", "来源归属已变化，请重新创建审阅", 409)
             for sha in shas:
                 existing = db.execute("SELECT id FROM review_requests WHERE revision_id=? AND branch_id=? AND payload_sha=? AND provider=?", (revision_id, branch_id, sha, provider)).fetchone()
                 request_id = existing[0] if existing else uid()
@@ -611,6 +442,7 @@ class ReviewService:
             if row["status"] not in {"ready", "failed"}:
                 raise DomainError("ai_unknown", "前次模型请求可能已计费，请先核实或导入结果，避免自动重复请求", 409)
             db.execute("UPDATE review_requests SET status='sending' WHERE id=?", (request_id,))
+            self.project.event(db, "review.status", request_id)
         try:
             if job:
                 from yuecang.jobs import JobQueue
@@ -632,6 +464,7 @@ class ReviewService:
         except Exception as exc:
             with self.project.transaction() as db:
                 db.execute("UPDATE review_requests SET status='needs_attention' WHERE id=? AND status='sending'", (request_id,))
+                self.project.event(db, "review.status", request_id)
             if isinstance(exc, DomainError):
                 raise
             # Never put credentials, provider URL query strings or book contents into logs/errors.

@@ -101,9 +101,11 @@ def main():
             open_book(short)
             page.locator(".revision-advanced > summary").click()
             page.get_by_label("新分支名称", exact=True).fill("UI 校订支线")
-            page.get_by_role("button", name="从当前稿创建分支", exact=True).click()
-            expect(page.get_by_label("整理分支", exact=True)).not_to_have_value(draft["branch_id"])
-            fork_id = page.get_by_label("整理分支", exact=True).input_value()
+            with page.expect_response(lambda r: r.url.endswith("/fork") and r.request.method == "POST") as forked:
+                page.get_by_role("button", name="从当前稿创建分支", exact=True).click()
+            fork_id = forked.value.json()["id"]
+            assert fork_id != draft["branch_id"]
+            expect(page.get_by_label("整理分支", exact=True)).to_have_value(fork_id)
             page.get_by_label("编辑第 1 块", exact=True).fill("清晨，右乙丙丁戊己庚辛壬癸。")
             page.get_by_role("button", name="保存修改（1）", exact=True).click()
             expect(page.get_by_label("查看修订", exact=True)).not_to_have_value(draft["revision_id"])

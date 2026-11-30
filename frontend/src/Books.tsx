@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import {
@@ -38,7 +39,7 @@ export default function Books({
   const branchPage = useCollection('branches', { book_id: selected }, 20, !!selected);
   const book = state.books.find((item) => item.id === selected);
   const missingBook = selected && !book ? selected : '';
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!missingBook) return;
     const controller = new AbortController();
     setBookError(null);

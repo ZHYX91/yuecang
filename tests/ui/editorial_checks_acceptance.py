@@ -88,7 +88,7 @@ def verify(page, base_url):
     # must reopen and select the frozen range even with a supplementary character.
     open_draft()
     field.fill(body.replace("与", "及"))
-    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/edits")) as saved:
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.partition("?")[0].endswith("/edits")) as saved:
         page.get_by_role("button", name="保存修改", exact=False).click()
     assert saved.value.ok, saved.value.text()
     updated = saved.value.json()
@@ -113,9 +113,10 @@ def verify(page, base_url):
     chapter = records.get_by_label("批注范围").locator("option").nth(1).get_attribute("value")
     records.get_by_label("批注范围").select_option(chapter)
     expect(records).to_contain_text("当前结果 0 条")
+    updated_block = client.get(base_url + "/api/revisions/" + updated["revision_id"] + "/blocks?limit=1").json()["blocks"][0]
     for i in range(21):
         post(f"/api/branches/{draft['branch_id']}/reading-notes", data={
-            "expected_revision_id":updated["revision_id"], "block_id":updated["revision"]["blocks"][0]["id"],
+            "expected_revision_id":updated["revision_id"], "block_id":updated_block["id"],
             "start":1, "end":2, "body":f"页验收{i:02}"})
     records.get_by_label("查找批注内容").fill("页验收")
     records.get_by_role("button", name="查找批注", exact=True).click()

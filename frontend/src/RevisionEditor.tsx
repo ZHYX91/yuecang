@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, post } from './api';
-import { Badge, Empty, Issues, Pager, Search, date, shortId, usePagination } from './components';
+import { Badge, Empty, Issues, Pager, Search, date, shortId } from './components';
+import { manuscriptPageSize, useRevisionPage } from './revisionPages';
+import { useVisibleEffect } from './visibility';
 import { useCollection } from './collections';
 import { useWorkbench } from './store';
 import {
@@ -44,11 +46,7 @@ export default function RevisionEditor({
   onReviewRequest: (id: string) => void;
 }) {
   const { state, run, busy, notify, remember, setHasUnsavedEdits } = useWorkbench();
-  const [loadedRevision, setRevision] = useState<Revision | null>(null);
-  const revision = loadedRevision?.id === revisionId ? loadedRevision : null;
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [edits, setEdits] = useState<Record<string, { original: string; text: string }>>({});
   const [provider, setProvider] = useState('offline');
   const [instruction, setInstruction] = useState(
     '检查错字、OCR 错误和标点。保留原意，不补写缺失内容。',
@@ -60,13 +58,14 @@ export default function RevisionEditor({
   const [remaining, setRemaining] = useState<{ block_id: string; start: number; end: number }[]>(
     [],
   );
-  const [chapter, setChapter] = useState('');
-  const [checked, setChecked] = useState<string[]>([]);
+  const [chapter, setChapter] = useState({ id: '', title: '' });
+  const [checked, setChecked] = useState<{ id: string; number: number; length: number }[]>([]);
+  const checkedIds = useMemo(() => checked.map(b => b.id), [checked]);
   const [emptyText, setEmptyText] = useState('');
   const [emptySource, setEmptySource] = useState('');
   const emptySelection = selections.find((s) => spanKey(s) === emptySource);
   const [range, setRange] = useState<RevisionFocus | null>(null);
-  const [jump, setJump] = useState<(RevisionFocus & { reading?: boolean }) | null>(null);
+  const [jump, setJump] = useState<(RevisionFocus & { reading?: boolean; index?: number }) | null>(null);
   const [compareSource, setCompareSource] = useState(false);
   const [readingId, setReadingId] = useState('');
   const fields = useRef<Record<string, HTMLTextAreaElement | null>>({});
@@ -82,8 +81,15 @@ export default function RevisionEditor({
     error?: string;
   } | null>(null);
   const [advancedDirty, setAdvancedDirty] = useState(false);
+  const rememberRevision = useCallback((rows: Revision[]) => remember('revisions', rows), [remember]);
+  const { data, loading, error, missing, locate, setPage } = useRevisionPage(revisionId, reloadKey, rememberRevision);
+  const revision = data?.revision;
+  const blocks = data?.blocks || [];
+  const total = data?.total || 0;
+  const offset = data?.offset || 0;
+  const page = Math.floor(offset / manuscriptPageSize);
+  const blockAt = (index: number) => blocks[index - offset] || data?.neighbors[index];
   useEffect(() => {
-    setRevision(null);
     setEdits({});
     setEmptyText('');
     setEmptySource('');
@@ -91,30 +97,10 @@ export default function RevisionEditor({
     setChecked([]);
     setRange(null);
     setScope('all');
-    setChapter('');
+    setChapter({ id: '', title: '' });
     setShowReview(false);
     setJump(null);
-    setError('');
-    if (!revisionId) return;
-    const controller = new AbortController();
-    setLoading(true);
-    void api<Revision>(`/api/revisions/${encodeURIComponent(revisionId)}?capabilities=true`, {
-      signal: controller.signal,
-    })
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        const { blocks, changes, ...summary } = data;
-        remember('revisions', [summary]);
-        setRevision(data);
-      })
-      .catch((error) => {
-        if (error.name !== 'AbortError') setError(error.message);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [revisionId, reloadKey, remember]);
+  }, [revisionId]);
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
       if (Object.keys(edits).length || advancedDirty) {
@@ -143,8 +129,9 @@ export default function RevisionEditor({
     ? branches.items.find((item) => item.id === branchId)
     : branches.items.find((item) => item.head_revision_id === revisionId) ||
       (!branchQuery.trim() && branches.total === 1 ? branches.items[0] : undefined);
-  const missingBranch = branchId && !pageBranch ? branchId : '';
-  useEffect(() => {
+  const recentBranch = branchId && state.branches.find((row) => row.id === branchId && row.book_id === bookId);
+  const missingBranch = branchId && !pageBranch && !recentBranch ? branchId : '';
+  useVisibleEffect(() => {
     if (!missingBranch) return;
     const controller = new AbortController();
     void api(`/api/branches/${encodeURIComponent(missingBranch)}`, { signal: controller.signal })
@@ -159,33 +146,27 @@ export default function RevisionEditor({
           });
       });
     return () => controller.abort();
-  }, [missingBranch, state.event_id]);
+  }, [missingBranch, state.versions.branches]);
   const detail = branchDetail?.id === branchId ? branchDetail : null;
-  const branch = pageBranch || (detail?.row?.book_id === bookId ? detail?.row : undefined);
+  const branch = pageBranch || recentBranch || (detail?.row?.book_id === bookId ? detail?.row : undefined);
   const bookBranches = branch && !pageBranch ? [branch, ...branches.items] : branches.items;
   const selectHistory = (id: string, target?: RevisionFocus) => {
     if (branch) setBranchChoice({ id: branch.id, revisionId: id });
     selectRevision(id, target);
   };
   const isHead = !!branch && branch.head_revision_id === revisionId;
-  const blocks = revision?.blocks || [];
-  const pagination = usePagination(blocks, 12);
-  const reading = pagination.visible.find(b => b.id === readingId) || pagination.visible[0];
-  const readingIndex = reading ? blocks.findIndex(b => b.id === reading.id) : -1;
+  const reading = blocks.find(b => b.id === readingId) || blocks[0];
+  const readingIndex = reading ? offset + blocks.indexOf(reading) : -1;
   const sourceRange = reading && edits[reading.id] === undefined && range?.blockId === reading.id
     && (range.end ?? 0) > (range.start ?? 0) ? range : undefined;
   const navigate = (index: number) => {
-    if (index >= 0 && index < blocks.length) {
+    if (index >= 0 && index < total) {
       setRange(null);
-      setJump({ blockId: blocks[index].id, reading: true });
+      setJump({ blockId: '', index, reading: true });
     }
   };
-  const chapterIndex = (direction: number) => {
-    for (let i = readingIndex + direction; i >= 0 && i < blocks.length; i += direction)
-      if (i === 0 || blocks[i].type === 'heading') return i;
-    return -1;
-  };
-  const previousChapter = chapterIndex(-1), nextChapter = chapterIndex(1);
+  const previousChapter = reading?.previous_chapter ?? -1;
+  const nextChapter = reading?.next_chapter ?? -1;
   const restored = useRef('');
   useEffect(() => {
     if (!revision || !branch?.id) return;
@@ -194,35 +175,41 @@ export default function RevisionEditor({
     restored.current = key;
     if (focus) return;
     const blockId = savedReading(branch.id);
-    if (blockId && revision.blocks?.some((b) => b.id === blockId)) setJump({ blockId });
+    if (blockId) setJump({ blockId });
   }, [revision, branch?.id, focus]);
   useEffect(() => {
-    if (focus && revision?.blocks?.some((block) => block.id === focus.blockId)) setJump(focus);
-  }, [focus, revision]);
+    if (focus && revision?.id) setJump(focus);
+  }, [focus, revision?.id]);
   useEffect(() => {
-    if (!jump || !revision?.blocks) return;
-    const index = revision.blocks.findIndex((block) => block.id === jump.blockId);
-    if (index < 0) return;
-    setReadingId(jump.blockId);
-    const targetPage = Math.floor(index / pagination.size);
-    if (pagination.page !== targetPage) {
-      pagination.setPage(targetPage);
+    if (!jump || !data) return;
+    const block = jump.index !== undefined ? data.blocks[jump.index - data.offset]
+      : data.blocks.find(b => b.id === jump.blockId);
+    if (!block) {
+      if (missing && !loading) {
+        setJump(null);
+        setPage(Math.floor(data.offset / manuscriptPageSize));
+      } else if (jump.index !== undefined) {
+        setPage(Math.floor(jump.index / manuscriptPageSize));
+      } else {
+        locate(jump.blockId);
+      }
       return;
     }
-    const field = fields.current[jump.blockId];
+    setReadingId(block.id);
+    const field = fields.current[block.id];
     if (!field) return; // The compared block may still be mounting after a page jump.
     if (jump.reading) {
       const article = field.closest('article');
       article?.focus({ preventScroll: true });
       article?.scrollIntoView({ block: 'center' });
-      rememberReading(branch?.id, jump.blockId);
+      rememberReading(branch?.id, block.id);
     } else {
-      focusText(field, textOf(revision.blocks[index]), jump);
+      focusText(field, textOf(block), jump);
       // A programmatic selection across editor pages need not fire React's onSelect.
       setRange(jump.start === undefined ? null : { blockId: jump.blockId, start: jump.start, end: jump.end ?? jump.start });
     }
     setJump(null);
-  }, [jump, revision, readingId, branch?.id, pagination.page, pagination.size, pagination.setPage]);
+  }, [jump, data, readingId, branch?.id, missing, loading, setPage, locate]);
   const beginReview = (next: typeof scope) => {
     setScope(next);
     setShowReview(true);
@@ -232,7 +219,7 @@ export default function RevisionEditor({
   const scopeValid =
     scope === 'all' ||
     (scope === 'remaining' && remaining.length > 0) ||
-    (scope === 'chapter' && !!chapter) ||
+    (scope === 'chapter' && !!chapter.id) ||
     (scope === 'selected' && selectionValid) ||
     (scope === 'blocks' && checked.length > 0);
   const dirty = Object.keys(edits).length;
@@ -242,14 +229,11 @@ export default function RevisionEditor({
   }, [dirty, advancedDirty, setHasUnsavedEdits]);
   const save = async () => {
     if (!revision || !branch) return;
-    const operations = blocks
-      .filter((block) => edits[block.id] !== undefined)
-      .map((block) => ({
-        block_id: block.id,
-        ...changedRange(textOf(block), edits[block.id]),
-      }));
+    const operations = Object.entries(edits).map(([id, edit]) => ({
+      block_id: id, ...changedRange(edit.original, edit.text),
+    }));
     const result = await run('修改已保存为新修订，原有版本仍可查看。', () =>
-      post(`/api/branches/${branch.id}/edits`, { expected_revision_id: revisionId, operations }),
+      post(`/api/branches/${branch.id}/edits?compact=true`, { expected_revision_id: revisionId, operations }),
     );
     if (result) {
       setEdits({});
@@ -261,7 +245,7 @@ export default function RevisionEditor({
   const applyStructure = async (operation: RecordData) => {
     if (!isHead || !branch || dirty || advancedDirty) return false;
     const result = await run('块结构已保存为新修订。', () =>
-      post(`/api/branches/${branch.id}/structure`, { expected_revision_id: revisionId, operation }),
+      post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation }),
     );
     if (result?.revision_id) selectRevision(result.revision_id);
     return !!result;
@@ -272,9 +256,8 @@ export default function RevisionEditor({
     if (scope === 'selected' && range)
       reviewRanges = [{ block_id: range.blockId, start: range.start!, end: range.end! }];
     if (scope === 'blocks')
-      reviewRanges = blocks
-        .filter((b) => checked.includes(b.id))
-        .map((b) => ({ block_id: b.id, start: 0, end: characterLength(textOf(b)) }));
+      reviewRanges = [...checked].sort((a, b) => a.number - b.number)
+        .map(b => ({ block_id: b.id, start: 0, end: b.length }));
     const result = await run(
       provider === 'offline' ? '离线审阅请求已准备。' : '模型审阅任务已提交。',
       () =>
@@ -283,7 +266,7 @@ export default function RevisionEditor({
           instruction,
           mode,
           ranges: reviewRanges,
-          chapter_id: scope === 'chapter' ? chapter : undefined,
+          chapter_id: scope === 'chapter' ? chapter.id : undefined,
           branch_id: branch?.id,
         }),
     );
@@ -302,7 +285,7 @@ export default function RevisionEditor({
         <p>从来源生成整理稿，或在上方选择已有修订。</p>
       </Empty>
     );
-  if (loading)
+  if (loading && !revision)
     return (
       <div className="loading-inline">
         <span className="spinner" />
@@ -324,7 +307,7 @@ export default function RevisionEditor({
               '未命名整理稿'}
           </h2>
           <p className="muted">
-            {revision.metadata?.author || '作者待确认'} · {blocks.length} 个内容块 ·{' '}
+            {revision.metadata?.author || '作者待确认'} · {total} 个内容块 ·{' '}
             {date(revision.created_at ?? revision.created)}
           </p>
         </div>
@@ -490,9 +473,9 @@ export default function RevisionEditor({
       <Issues issues={revision.issues} />
       {branch && <RevisionHistory
         key={'history/' + revision.id + '/' + branch.id} revision={revision} branchId={branch.id} isHead={isHead}
-        dirty={dirty > 0 || advancedDirty} history={history.items} visible={pagination.visible}
-        firstIndex={pagination.page * pagination.size} onNavigate={selectHistory}
-        onComparePage={number => pagination.setPage(Math.floor((number - 1) / pagination.size))} onLocate={setJump}
+        dirty={dirty > 0 || advancedDirty} history={history.items} visible={blocks}
+        firstIndex={offset} onNavigate={selectHistory}
+        onComparePage={number => setPage(Math.floor((number - 1) / manuscriptPageSize))} onLocate={setJump}
       />}
       <RevisionAdvanced
         revision={revision}
@@ -527,13 +510,9 @@ export default function RevisionEditor({
               <option value="blocks" disabled={!checked.length}>
                 勾选的块（{checked.length}）
               </option>
-              <option value="chapter" disabled={!chapter}>
+              <option value="chapter" disabled={!chapter.id}>
                 当前章
-                {chapter
-                  ? ' · ' +
-                    (textOf(blocks.find((b) => b.id === chapter) || blocks[0]).slice(0, 30) ||
-                      '开篇')
-                  : ''}
+                {chapter.id ? ' · ' + chapter.title : ''}
               </option>
             </select>
           </label>
@@ -598,7 +577,7 @@ export default function RevisionEditor({
         </div>
       )}
       <RevisionTools
-        selectedBlockIds={checked}
+        selectedBlockIds={checkedIds}
         revision={revision}
         branchId={branch?.id || ''}
         isHead={isHead}
@@ -610,13 +589,13 @@ export default function RevisionEditor({
           setRemaining(items);
           beginReview('remaining');
         }}
-        onChapterReview={(id) => {
-          setChapter(id);
+        onChapterReview={(id, title) => {
+          setChapter({ id, title });
           beginReview('chapter');
         }}
       />
       {branch && <EditorialRecords key={revision.id + branch.id} revision={revision} branch={branch.id}
-        disabled={!isHead || busy > 0 || !!dirty || advancedDirty} canNavigate={!dirty && !advancedDirty} range={range} locate={setJump} openRevision={selectHistory} />}
+        disabled={!isHead || busy > 0 || !!dirty || advancedDirty} canNavigate={!dirty && !advancedDirty} blocks={blocks} offset={offset} range={range} locate={setJump} openRevision={selectHistory} />}
       {!!checked.length && (
         <div className="inline-banner">
           <span>已选 {checked.length} 个块</span>
@@ -632,7 +611,7 @@ export default function RevisionEditor({
           </button>
         </div>
       )}
-      {!blocks.length && isHead && (
+      {!total && isHead && (
         <div className="editorial-operation">
           <label>
             第一个正文块
@@ -677,11 +656,11 @@ export default function RevisionEditor({
           )}
         </div>
       )}
-      <ReadingNavigation total={blocks.length} readingIndex={readingIndex} compareSource={compareSource}
+      <ReadingNavigation total={total} readingIndex={readingIndex} compareSource={compareSource}
         previousChapter={previousChapter} nextChapter={nextChapter} navigate={navigate}
         toggleSource={() => setCompareSource(v => !v)}>
       <div className="editable-blocks">
-        {pagination.visible.map((block, index) => (!compareSource || block.id === reading?.id) && (
+        {blocks.map((block, index) => (!compareSource || block.id === reading?.id) && (
           <article
             className={`edit-block ${edits[block.id] !== undefined ? 'dirty' : ''}`}
             key={block.id}
@@ -691,7 +670,7 @@ export default function RevisionEditor({
             <div className="block-heading">
               <span>
                 <span className="block-number">
-                  {String(pagination.page * pagination.size + index + 1).padStart(2, '0')}
+                  {String(offset + index + 1).padStart(2, '0')}
                 </span>
                 {block.type === 'heading'
                   ? '标题'
@@ -703,13 +682,13 @@ export default function RevisionEditor({
                 <label className="checkbox-label">
                   <input
                     type="checkbox"
-                    checked={checked.includes(block.id)}
-                    aria-label={`勾选第 ${pagination.page * pagination.size + index + 1} 块`}
+                    checked={checkedIds.includes(block.id)}
+                    aria-label={`勾选第 ${offset + index + 1} 块`}
                     onChange={(e) =>
                       setChecked((prev) =>
                         e.target.checked
-                          ? [...prev, block.id]
-                          : prev.filter((id) => id !== block.id),
+                          ? [...prev, { id: block.id, number: offset + index, length: characterLength(textOf(block)) }]
+                          : prev.filter((b) => b.id !== block.id),
                       )
                     }
                   />
@@ -719,7 +698,7 @@ export default function RevisionEditor({
               {edits[block.id] !== undefined && <span className="unsaved">未保存</span>}
             </div>
             <textarea
-              aria-label={`编辑第 ${pagination.page * pagination.size + index + 1} 块`}
+              aria-label={`编辑第 ${offset + index + 1} 块`}
               ref={(el) => {
                 fields.current[block.id] = el;
               }}
@@ -727,25 +706,25 @@ export default function RevisionEditor({
               readOnly={!isHead || advancedDirty}
               onSelect={(e) => {
                 const el = e.currentTarget,
-                  text = edits[block.id] ?? textOf(block);
+                  text = edits[block.id]?.text ?? textOf(block);
                 setRange({
                   blockId: block.id,
                   start: frozenOffset(text, el.selectionStart),
                   end: frozenOffset(text, el.selectionEnd),
                 });
               }}
-              value={edits[block.id] ?? textOf(block)}
+              value={edits[block.id]?.text ?? textOf(block)}
               rows={Math.max(
                 2,
-                Math.min(15, Math.ceil((edits[block.id] ?? textOf(block)).length / 65)),
+                Math.min(15, Math.ceil((edits[block.id]?.text ?? textOf(block)).length / 65)),
               )}
               onChange={(event) => {
                 const value = event.target.value;
                 setEdits((previous) => {
                   const next = { ...previous };
-                  const text = textareaEdit(previous[block.id] ?? textOf(block), value);
+                  const text = textareaEdit(previous[block.id]?.text ?? textOf(block), value);
                   if (text === textOf(block)) delete next[block.id];
-                  else next[block.id] = text;
+                  else next[block.id] = { original: textOf(block), text };
                   return next;
                 });
               }}
@@ -762,8 +741,10 @@ export default function RevisionEditor({
                   </button>
                 )}
                 <BlockActions
-                  blocks={blocks}
-                  index={pagination.page * pagination.size + index}
+                  revisionId={revisionId} block={block} total={total}
+                  previous={blockAt(offset + index - 1)} next={blockAt(offset + index + 1)}
+                  afterNext={blockAt(offset + index + 2)}
+                  index={offset + index}
                   cursor={
                     range?.blockId === block.id && range.start === range.end
                       ? range.start
@@ -775,7 +756,7 @@ export default function RevisionEditor({
                 />
               </div>
             )}
-            <BlockChanges changes={revision.changes || []} blockId={block.id} />
+            <BlockChanges changes={data?.changes || []} blockId={block.id} />
             <Provenance block={block} editions={revision.metadata?.source_editions} />
           </article>
         ))}
@@ -787,10 +768,10 @@ export default function RevisionEditor({
         canLocate={id => edits[id] === undefined} onLocate={setJump} />}
       </ReadingNavigation>
       <Pager
-        page={pagination.page}
-        total={blocks.length}
-        size={pagination.size}
-        onChange={pagination.setPage}
+        page={page}
+        total={total}
+        size={manuscriptPageSize}
+        onChange={setPage}
       />
     </div>
   );

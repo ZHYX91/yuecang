@@ -1,3 +1,4 @@
+import { useVisibleEffect } from './visibility';
 import { useEffect, useRef, useState } from 'react';
 import { focusText, frozenOffset } from './editorial';
 import { api, post } from './api';
@@ -56,7 +57,7 @@ export function SourcePanel({
   const [query, setQuery] = useState('');
   const [range, setRange] = useState<{ block: Block; start: number; end: number } | null>(null);
   const textareas = useRef<Record<string, HTMLTextAreaElement | null>>({});
-  useEffect(() => {
+  useVisibleEffect(() => {
     setError('');
     if (!sourceId) return;
     const controller = new AbortController();

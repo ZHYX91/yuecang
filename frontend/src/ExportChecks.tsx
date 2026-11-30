@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api } from './api';
 import { Issues, Pager } from './components';
 import { useWorkbench } from './store';
@@ -51,7 +52,7 @@ export default function ExportChecks({
   const [result, setResult] = useState<Report | null>(null);
   const [error, setError] = useState('');
   const { state } = useWorkbench();
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     setError('');
@@ -70,7 +71,7 @@ export default function ExportChecks({
         if (!controller.signal.aborted) setError(e.message);
       });
     return () => controller.abort();
-  }, [revision, format, page, category, open, state.event_id]);
+  }, [revision, format, page, category, open, state.versions.notes, state.versions.branches, state.versions.proposals, state.term_generation, state.versions.resources]);
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)} className="export-checks">
       <summary>导出前质量检查</summary>

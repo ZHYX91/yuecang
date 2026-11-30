@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useState } from 'react';
 import { api } from './api';
 import RevisionSearch from './RevisionSearch';
 import { Badge, Issues } from './components';
@@ -20,7 +21,7 @@ interface Props {
   disabled: boolean;
   onSaved: (id: string) => void;
   onLocate: (blockId: string, start?: number, end?: number) => void;
-  onChapterReview: (chapterId: string) => void;
+  onChapterReview: (chapterId: string, title: string) => void;
   onReviewRanges?: (ranges: Span[]) => void;
   onRequest?: (id: string) => void;
 }
@@ -70,7 +71,7 @@ function Chapters({
   const [chapterFilter, setChapterFilter] = useState<'all' | 'attention' | 'waiting' | 'unreviewed' | 'complete'>('all');
   const [chapterQuery, setChapterQuery] = useState('');
   const [loading, setLoading] = useState(true);
-  useEffect(() => {
+  useVisibleEffect(() => {
     const controller = new AbortController();
     setLoading(true);
     setChapters([]);
@@ -101,7 +102,7 @@ function Chapters({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [revision.id, branchId, state.event_id]);
+  }, [revision.id, branchId, state.versions.review_requests, state.versions.proposals, state.versions.branches]);
   const chapter = chapters.find((c) => c.id === selected);
   const visibleChapters = chapters.filter((item) => chapterMatches(item, chapterFilter, chapterQuery));
   const attentionCount = chapters.filter((item) => ['stale', 'needs_attention', 'pending'].includes(item.status)).length;
@@ -208,7 +209,7 @@ function Chapters({
                       disabled={disabled || !isHead}
                       onClick={() => {
                         select(item.id);
-                        onChapterReview(item.id);
+                        onChapterReview(item.id, item.title || '正文');
                       }}
                     >
                       审阅本章
@@ -260,7 +261,7 @@ function Chapters({
             <button className="button small" onClick={() => go(chapter.id)}>
               定位章首
             </button>
-            {saved && revision.blocks?.some((b) => b.id === saved) && (
+            {saved && chapters.some(c => c.block_ids.includes(saved)) && (
               <button className="button small" onClick={() => go(saved)}>
                 回到上次位置
               </button>
@@ -268,7 +269,7 @@ function Chapters({
             <button
               className="button small"
               disabled={disabled || !isHead}
-              onClick={() => onChapterReview(chapter.id)}
+              onClick={() => onChapterReview(chapter.id, chapter.title || '正文')}
             >
               审阅本章
             </button>
@@ -295,15 +296,16 @@ function Chapters({
 
 export default function RevisionTools(props: Props) {
   const [chapterOpen, setChapterOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   return (
     <div className="revision-tools">
       <details onToggle={(e) => setChapterOpen(e.currentTarget.open)}>
         <summary>章节进度与续审</summary>
         {chapterOpen && <Chapters {...props} />}
       </details>
-      <details>
+      <details onToggle={(e) => setSearchOpen(e.currentTarget.open)}>
         <summary>全稿查找与选择替换</summary>
-        <RevisionSearch key={props.revision.id} {...props} />
+        <RevisionSearch key={props.revision.id} enabled={searchOpen} {...props} />
       </details>
     </div>
   );

@@ -1,3 +1,4 @@
+import { useVisibleEffect } from './visibility';
 import { useEffect, useState } from 'react';
 import ExportChecks from './ExportChecks';
 import { api, post } from './api';
@@ -41,7 +42,7 @@ export default function Exports({
     revisions.items.find((item) => item.id === revisionId) ||
     state.revisions.find((item) => item.id === revisionId);
   const missingRevision = revisionId && !revision ? revisionId : '';
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!missingRevision) return;
     const controller = new AbortController();
     setRevisionError(null);

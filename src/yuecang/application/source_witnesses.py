@@ -1,32 +1,52 @@
 """Read the immutable source anchors behind a manuscript selection."""
 from __future__ import annotations
 
+from collections import defaultdict
 from functools import lru_cache
+import json
+
+from .source_index import WINDOW, WindowTooLarge
 
 from yuecang.application.service import unpack
 from yuecang.storage.project import DomainError
 
 
-def _trace_reader(wb, db, revision):
+def _trace_reader(wb, db, revision, current_block=None, dependencies=None):
     """Reuse revision indices and operation records while tracing one frozen manuscript."""
-    current_index = {b["id"]: b for b in revision["blocks"]}
+    if current_block is None:
+        current_block = {b["id"]: b for b in revision["blocks"]}.get
 
-    @lru_cache(maxsize=3)
-    def historical_index(document):
-        record = wb.revision(document)
+    @lru_cache(maxsize=32)
+    def historical_document(document):
+        record = wb.project.row("revisions", document, db)
         if record["book_id"] != revision["book_id"]:
             raise DomainError("source_anchor", "引用的修订属于其他图书")
-        return {b["id"]: b for b in record["blocks"]}
+        if dependencies is not None:
+            dependencies.revision(record)
+        return record["document_sha"]
+
+    @lru_cache(maxsize=32)
+    def historical_block(document, block_id):
+        sha = historical_document(document)
+        with wb.project.object_path(sha).open("rb") as file:
+            index = wb.document_pages.index(file, sha)
+            i = index.positions.get(block_id)
+            block = index.block(file, i) if i is not None else None
+            if dependencies is not None:
+                dependencies.checked_file(sha, file)
+            return block
 
     @lru_cache(maxsize=1024)
     def operation(operation_id):
         row = db.execute("SELECT * FROM operations WHERE id=?", (operation_id,)).fetchone()
         if row is None:
             raise DomainError("source_anchor", "找不到对应的修订操作")
+        if dependencies is not None:
+            dependencies.operation(row)
         return unpack(row)
 
     def trace(block_id, start=None, end=None):
-        block = current_index.get(block_id)
+        block = current_block(block_id)
         if block is None:
             raise DomainError("source_anchor", "当前修订没有这个块", 404)
         if start is None and end is None:
@@ -49,8 +69,7 @@ def _trace_reader(wb, db, revision):
             if is_source:
                 yield (document, bid, a, z, role, manuscript_start, manuscript_end)
                 continue
-            index = current_index if document == revision["id"] else historical_index(document)
-            current = index.get(bid)
+            current = current_block(bid) if document == revision["id"] else historical_block(document, bid)
             if current is None:
                 raise DomainError("source_anchor", "找不到来源记录引用的内容块")
             links = []
@@ -91,54 +110,111 @@ def source_anchors(wb, revision_id, block_id, start=None, end=None):
             for sid, bid, a, z, role in unique]
 
 
-def manuscript_locations(wb, revision_id, source_id, block_id, start=None, end=None, *, page=False, cursor=0, skip=0):
-    source = wb.source(source_id)
-    block = next((b for b in source["blocks"] if b["id"] == block_id), None)
-    if block is None:
+def _targets(wb, source_id, block_id, start, end, page):
+    source = wb.project.row("sources", source_id)
+    sha = source["blocks_sha"]
+    if not sha:
         raise DomainError("source_anchor", "来源中没有这个块", 404)
-    if page:
-        number = (block.get("locator") or {}).get("page")
-        if start is not None or end is not None or not number or source["metadata"].get("source_format") != "pdf":
-            raise DomainError("source_page", "原件没有可靠的 PDF 页码")
-        targets = {b["id"]: (0, len(b["text"])) for b in source["blocks"] if (b.get("locator") or {}).get("page") == number}
-    else:
+    with wb.project.object_path(sha).open("rb") as file:
+        index = wb.document_pages.index(file, sha)
+        at = index.positions.get(block_id)
+        if at is None:
+            raise DomainError("source_anchor", "来源中没有这个块", 404)
+        block = index.block(file, at)
+        if page:
+            number = (block.get("locator") or {}).get("page")
+            if start is not None or end is not None or not number or json.loads(source["metadata"]).get("source_format") != "pdf":
+                raise DomainError("source_page", "原件没有可靠的 PDF 页码")
+            return wb.source_locations.pdf_targets(sha, number, index, file)
         if start is None and end is None:
             start, end = 0, len(block["text"])
         if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(block["text"]):
             raise DomainError("source_anchor", "来源选区无效")
-        targets = {block_id: (start, end)}
-    revision = wb.revision(revision_id)
-    blocks = revision["blocks"]
-    if not 0 <= cursor <= len(blocks) or skip < 0:
-        raise DomainError("source_cursor", "整理稿位置分页参数无效")
-    # A query page bounds both the manuscript scan and the response. A single
-    # source sentence can have many independent uses, including in one block.
-    stop = min(cursor + 1024, len(blocks))
-    items = []
-    with wb.project.connect() as db:
-        trace = _trace_reader(wb, db, revision)
-        for i in range(cursor, stop):
-            manuscript = blocks[i]
-            matches = set()
-            for sid, bid, a, z, role, output_start, output_end in trace(manuscript["id"]):
-                if sid != source_id or bid not in targets:
+        return {block_id: (start, end)}
+
+
+def _intersection(target, a, z, role, output_start, output_end):
+    left, right = max(target[0], a), min(target[1], z)
+    if right <= left and not (a == z == target[0] == target[1]):
+        return None
+    if role == "copy":
+        output_end = output_start + right - a
+        output_start += left - a
+    return output_start, output_end, role
+
+
+def _window_matches(wb, db, revision, blocks, positions, begin, end, source_id, targets, verified):
+    def load(dependencies=None):
+        page = [(i, blocks(i)) for i in range(begin, end)]
+        by_id = {b["id"]: b for _, b in page}
+        def current_block(block_id):
+            if block_id in by_id:
+                return by_id[block_id]
+            i = positions.get(block_id)
+            return blocks(i) if i is not None else None
+
+        trace = _trace_reader(wb, db, revision, current_block, dependencies)
+        for i, b in page:
+            for origin in trace(b["id"]):
+                yield i, origin
+
+    def build(window):
+        for i, origin in load(window):
+            window.add(i, origin)
+
+    key = revision["id"], revision["document_sha"], begin
+    try:
+        window = wb.source_locations.window(key, wb, db, revision["book_id"], verified, build)
+    except WindowTooLarge:
+        # Keep streaming even when one manuscript block has thousands of uses.
+        active_number, matches = None, set()
+        for i, (sid, bid, *span) in load():
+            if i != active_number:
+                if matches:
+                    yield active_number, sorted(matches)
+                active_number, matches = i, set()
+            if sid == source_id and bid in targets and (match := _intersection(targets[bid], *span)):
+                matches.add(match)
+        if matches:
+            yield active_number, sorted(matches)
+        return
+    matches = defaultdict(set)
+    for bid, target in targets.items():
+        for i, *span in window.origins.get((source_id, bid), ()):
+            if match := _intersection(target, *span):
+                matches[i].add(match)
+    for i in sorted(matches):
+        yield i, sorted(matches[i])
+
+
+def manuscript_locations(wb, revision_id, source_id, block_id, start=None, end=None, *, page=False, cursor=0, skip=0):
+    targets = _targets(wb, source_id, block_id, start, end, page)
+    revision = wb.revision(revision_id, summary=True)
+    sha = revision["document_sha"]
+    with wb.project.object_path(sha).open("rb") as file, wb.project.connect() as db:
+        db.execute("BEGIN")
+        index = wb.document_pages.index(file, sha)
+        total = len(index.starts)
+        if not 0 <= cursor <= total or skip < 0:
+            raise DomainError("source_cursor", "整理稿位置分页参数无效")
+        stop = min(cursor + 1024, total)
+        items, verified = [], {}
+        def block_at(i):
+            return index.block(file, i)
+        for begin in range(cursor - cursor % WINDOW, stop, WINDOW):
+            for i, matches in _window_matches(wb, db, revision, block_at, index.positions, begin, min(begin + WINDOW, total),
+                                              source_id, targets, verified):
+                if not cursor <= i < stop:
                     continue
-                target_start, target_end = targets[bid]
-                left, right = max(target_start, a), min(target_end, z)
-                if right <= left and not (a == z == target_start == target_end):
-                    continue
-                if role == "copy":
-                    output_end = output_start + right - a
-                    output_start += left - a
-                matches.add((output_start, output_end, role))
-            for index, (a, z, role) in enumerate(sorted(matches)):
-                if i == cursor and index < skip:
-                    continue
-                if len(items) == 24:
-                    return {"items": items, "next": {"cursor": i, "skip": index}}
-                items.append({"block_id": manuscript["id"], "number": i + 1, "start": a, "end": z,
-                              "role": role, "text": manuscript["text"][a:min(z, a + 60)]})
-    return {"items": items, "next": {"cursor": stop, "skip": 0} if stop < len(blocks) else None}
+                block = block_at(i)
+                for j, (a, z, role) in enumerate(matches):
+                    if i == cursor and j < skip:
+                        continue
+                    if len(items) == 24:
+                        return {"items": items, "next": {"cursor": i, "skip": j}}
+                    items.append({"block_id": block["id"], "number": i + 1, "start": a, "end": z,
+                                  "role": role, "text": block["text"][a:min(z, a + 60)]})
+    return {"items": items, "next": {"cursor": stop, "skip": 0} if stop < total else None}
 
 
 def _excerpt(source, index, anchor):

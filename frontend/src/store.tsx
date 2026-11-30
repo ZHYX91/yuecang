@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { api, ApiError, initSession } from './api';
+import { api, ApiError, watchWorkspace } from './api';
 import { emptyState, normalizeRecord, type RecordData, type WorkbenchState } from './types';
 
 type Notice = { id: number; kind: 'success' | 'error' | 'info'; message: string };
@@ -38,7 +38,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [busy, setBusy] = useState(0);
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [notices, setNotices] = useState<Notice[]>([]);
-  const refreshing = useRef<Promise<void> | null>(null);
+  const refreshing = useRef<Promise<number | undefined> | null>(null);
+  const followup = useRef(false);
+  const needFull = useRef(false);
+  const [initialCursor, setInitialCursor] = useState<number>();
   const notifiedConnection = useRef(false);
   const snapshot = useRef<WorkbenchState>(emptyState);
   const retained = useRef<Record<string, RecordData[]>>({});
@@ -62,27 +65,45 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         4000,
       );
   }, []);
-  const refresh = useCallback(async () => {
-    if (refreshing.current) return refreshing.current;
+  const sync = useCallback((full = false): Promise<number | undefined> => {
+    needFull.current ||= full;
+    if (refreshing.current) {
+      followup.current = true;
+      return refreshing.current;
+    }
     refreshing.current = (async () => {
       try {
-        const next = await api<Partial<WorkbenchState>>('/api/state');
-        const normalized = { ...emptyState, ...next } as WorkbenchState;
-        for (const [key, value] of Object.entries(normalized)) {
-          if (Array.isArray(value)) normalized[key] = value.map(normalizeRecord);
-        }
-        snapshot.current = normalized;
-        const visible = { ...normalized };
-        for (const [collection, remembered] of Object.entries(retained.current)) {
-          const rows: RecordData[] = normalized[collection];
-          const recent = new Map(rows.map((item) => [item.id, item]));
-          retained.current[collection] = remembered.map((item) => recent.get(item.id) ?? item);
-          visible[collection] = withRemembered(rows, remembered);
-        }
-        setState(visible);
-        setConnected(true);
-        setReady(true);
-        notifiedConnection.current = false;
+        do {
+          followup.current = false;
+          const cursor = snapshot.current.event_id;
+          const query = needFull.current || cursor === undefined ? '' : `?after=${cursor}`;
+          needFull.current = false;
+          const patch = await api<Partial<WorkbenchState>>('/api/workspace-state' + query);
+          const previous = snapshot.current;
+          const normalized = { ...previous, ...patch };
+          for (const [key, value] of Object.entries(patch)) {
+            if (Array.isArray(value)) normalized[key] = value.map(normalizeRecord);
+          }
+          normalized.versions = { ...previous.versions };
+          for (const scope of Object.keys(patch.versions || {}))
+            normalized.versions[scope] = (previous.versions[scope] || 0) + 1;
+          normalized.totals = { ...previous.totals, ...patch.totals };
+          normalized.state_counts = { ...previous.state_counts, ...patch.state_counts };
+          snapshot.current = normalized;
+          const visible = { ...normalized };
+          for (const [collection, remembered] of Object.entries(retained.current)) {
+            const rows: RecordData[] = normalized[collection];
+            const recent = new Map(rows.map((item) => [item.id, item]));
+            retained.current[collection] = remembered.map((item) => recent.get(item.id) ?? item);
+            visible[collection] = withRemembered(rows, remembered);
+          }
+          setState(visible);
+          setInitialCursor((first) => first ?? patch.event_id);
+          setConnected(true);
+          setReady(true);
+          notifiedConnection.current = false;
+        } while (followup.current);
+        return snapshot.current.event_id;
       } catch (error) {
         setConnected(false);
         if (!notifiedConnection.current) {
@@ -96,48 +117,15 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     })();
     return refreshing.current;
   }, [notify]);
-  useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refresh();
-    }, 6000);
-    let debounce = 0;
-    const update = () => {
-      clearTimeout(debounce);
-      debounce = window.setTimeout(() => void refresh(), 250);
-    };
-    let events: EventSource | undefined;
-    let disposed = false;
-    void initSession()
-      .then(() => {
-        if (disposed) return;
-        events = new EventSource('/api/events');
-        events.onmessage = update;
-        events.addEventListener('state', update);
-        events.addEventListener('update', update);
-      })
-      .catch(() => {
-        /* The state refresh reports session failures; polling remains available. */
-      });
-    const visible = () => {
-      if (document.visibilityState === 'visible') void refresh();
-    };
-    document.addEventListener('visibilitychange', visible);
-    return () => {
-      disposed = true;
-      clearInterval(timer);
-      clearTimeout(debounce);
-      events?.close();
-      document.removeEventListener('visibilitychange', visible);
-    };
-  }, [refresh]);
+  const refresh = useCallback(async () => { await sync(true); }, [sync]);
+  useEffect(() => { void sync(); }, [sync]);
+  useEffect(() => watchWorkspace(initialCursor, sync, () => notifiedConnection.current), [sync, initialCursor]);
   const run = useCallback(
     async <T,>(message: string, action: () => Promise<T>): Promise<T | undefined> => {
       setBusy((value) => value + 1);
       try {
         const result = await action();
-        if (refreshing.current) await refreshing.current;
-        await refresh();
+        await sync();
         if (message) notify(message, 'success');
         return result;
       } catch (error) {
@@ -156,7 +144,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         setBusy((value) => value - 1);
       }
     },
-    [notify, refresh],
+    [notify, sync],
   );
   return (
     <Context.Provider

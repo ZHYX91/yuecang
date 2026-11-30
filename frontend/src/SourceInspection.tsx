@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useRef, useState } from 'react';
 import { api, post } from './api';
 import { Issues, JsonDetails, Pager, shortId, usePagination } from './components';
 import { useWorkbench } from './store';
@@ -69,7 +70,8 @@ export default function SourceInspection({
     boundaries.setPage(0);
     matches.setPage(0);
   };
-  useEffect(() => {
+  useVisibleEffect(() => {
+    if (report?.source_id === source.id) return;
     const controller = new AbortController();
     setAnalysisLoading(true);
     setAnalysisError('');
@@ -89,7 +91,7 @@ export default function SourceInspection({
       });
     return () => controller.abort();
   }, [source.id]);
-  useEffect(() => {
+  useVisibleEffect(() => {
     const controller = new AbortController();
     void api(`/api/sources/${source.id}/boundary-reviews`, { signal: controller.signal })
       .then((result) => {

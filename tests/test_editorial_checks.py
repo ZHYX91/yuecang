@@ -146,3 +146,33 @@ def test_note_queue_orders_by_current_chapter_and_pages_frozen_anchors(tmp_path)
     assert empty_page["chapters"] == [] and empty_page["total"] == 3
     assert all(n["number"] is None and n["excerpt"] for n in empty_page["notes"])
     assert queue(empty, scope="historical", search="水名", note_state="resolved")["notes"][0]["id"] == last
+
+
+def test_cached_preflight_rechecks_resource_presence_and_frozen_text(tmp_path, monkeypatch):
+    from yuecang.application.editorial_checks import quality_report
+    from yuecang.storage.project import DomainError
+    import pytest
+    from PIL import Image
+    wb = create_app(tmp_path / "library", start_worker=False).state.workbench
+    path = tmp_path / "figure.png"
+    Image.new("RGB", (4, 5), "white").save(path)
+    source = wb.source(wb.import_file(path)["source_id"])
+    draft = wb.assemble(wb.create_book("图")["id"], [{"source_id":source["id"],"block_id":source["blocks"][0]["id"]}])
+    revision = draft["revision"]
+    resource = wb.project.object_path(revision["blocks"][0]["resources"][0]["sha256"])
+    content = resource.read_bytes()
+    assert "resource" not in quality_report(wb, revision["id"], "txt")["counts"]
+    original = wb.project.read_json
+    reads = []
+    def track(sha):
+        reads.append(sha)
+        return original(sha)
+    monkeypatch.setattr(wb.project, "read_json", track)
+    resource.unlink()
+    assert quality_report(wb, revision["id"], "txt", category="resource")["total"] == 1
+    resource.write_bytes(content)
+    assert quality_report(wb, revision["id"], "txt", category="resource")["total"] == 0
+    assert not reads
+    wb.project.object_path(revision["document_sha"]).write_bytes(b"[]")
+    with pytest.raises(DomainError, match="哈希"):
+        quality_report(wb, revision["id"], "txt")

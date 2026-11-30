@@ -119,3 +119,68 @@ def test_reverse_pagination_and_api_validate_source_boundaries(tmp_path):
     assert client.get(route, params={"end":38, "start":1}).status_code == 400
     assert client.get(route, params={"page":"true"}).status_code == 400
     assert client.get(route + "bad").status_code == 404
+
+
+def test_reverse_index_reuses_window_for_other_targets_and_checks_history(tmp_path, monkeypatch):
+    import pytest
+    from yuecang.application import source_witnesses as witnesses
+    from yuecang.storage import DomainError
+
+    wb = Workbench(tmp_path / "lookup")
+    path = tmp_path / "source.txt"
+    path.write_text("原来第一段\n\n第二段。", encoding="utf-8")
+    sid = wb.import_file(path)["source_id"]
+    bids = [b["id"] for b in wb.source(sid)["blocks"]]
+    draft = wb.assemble(wb.create_book("回查")["id"], [{"source_id": sid, "block_id": bid} for bid in bids])
+    first, second = draft["revision"]["blocks"]
+    revised = wb.edit(draft["branch_id"], draft["revision_id"], [
+        {"block_id": first["id"], "start": 0, "end": 2, "text": "改写的"}])
+    rid = revised["revision_id"]
+    assert manuscript_locations(wb, rid, sid, bids[0], 0, 1)["items"][0]["role"] == "original"
+    old_file = wb.project.object_path(draft["revision"]["document_sha"])
+    with monkeypatch.context() as patch:
+        def should_hit(*args):
+            raise AssertionError("repeated lookup must reuse indexed anchors")
+        patch.setattr(witnesses, "_trace_reader", should_hit)
+        [use] = manuscript_locations(wb, rid, sid, bids[1])["items"]
+        assert (use["number"], use["text"], use["role"]) == (2, "第二段。", "copy")
+    raw = old_file.read_bytes()
+    old_file.write_bytes(b"!" * len(raw))
+    with pytest.raises(DomainError) as failure:
+        manuscript_locations(wb, rid, sid, bids[1])
+    assert failure.value.code == "corrupt_object"
+    old_file.write_bytes(raw)
+
+    # Operation rows are frozen by normal writes. An offline change must still
+    # be detected when reading an already-cached index.
+    with wb.project.transaction() as db:
+        db.execute("DELETE FROM operations WHERE output_revision=?", (rid,))
+    with pytest.raises(DomainError, match="找不到对应的修订操作"):
+        manuscript_locations(wb, rid, sid, bids[0])
+
+
+def test_dense_windows_and_cache_eviction_preserve_cursor_and_unicode(tmp_path, monkeypatch):
+    from yuecang.application import source_index as si
+    wb = Workbench(tmp_path / "bounded")
+    path = tmp_path / "source.txt"
+    path.write_text("😀" * 70, encoding="utf-8")
+    sid = wb.import_file(path)["source_id"]
+    bid = wb.source(sid)["blocks"][0]["id"]
+    draft = wb.assemble(wb.create_book("限额")["id"], [
+        {"source_id": sid, "block_id": bid, "start": 0, "end": i} for i in range(1, 71)])
+
+    def read():
+        rows, cursor = [], {}
+        while True:
+            page = manuscript_locations(wb, draft["revision_id"], sid, bid, 0, 1, **cursor)
+            rows.extend((i["number"], i["text"]) for i in page["items"])
+            cursor = page["next"]
+            if cursor is None:
+                return rows
+    monkeypatch.setattr(si, "MAX_WINDOWS", 1)
+    expected = [(i, "😀") for i in range(1, 71)]
+    assert read() == expected
+    assert len(wb.source_locations.windows) == 1 and wb.source_locations.weight <= si.MAX_SPANS
+    wb.source_locations = si.SourceLocationIndex()
+    monkeypatch.setattr(si, "MAX_WINDOW_SPANS", 2)
+    assert read() == expected and not wb.source_locations.windows

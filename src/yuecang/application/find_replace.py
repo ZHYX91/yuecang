@@ -5,7 +5,7 @@ from copy import deepcopy
 from yuecang.storage.project import DomainError, digest, uid
 
 
-def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement=None, matches=None):
+def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement=None, matches=None, *, compact=False):
     # Older clients send one literal query and a start offset for each hit.
     individual = replacement is None and query is None
     if (not individual and not isinstance(replacement, str)
@@ -80,41 +80,26 @@ def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement
             block.setdefault("attributes", {})["structure_stale"] = True
             for item in block.get("resources", []):
                 item["role"] = "pre_edit_source"
-    return wb._commit_edits(branch, revision, blocks, checked, "user", None, None)
+    return wb._commit_edits(branch, revision, blocks, checked, "user", None, None, compact=compact)
 
 
-def validate_match_batches(ancestry):
+def validate_match_batches(batches, original, updated):
     """Rebuild each multi-hit block once, including pure deletions with no new text edge."""
-    verified = set()
-    for revision in ancestry.values():
-        batches = defaultdict(list)
-        for row in revision.get("changes", []):
-            operation = row["payload"]
-            if operation.get("type") == "replace_match":
-                if row["actor"] != "user" or row["output_revision"] != revision["id"] or row["input_revision"] != revision["parent_id"]:
-                    raise DomainError("provenance", "查找替换来源与修订关系不一致")
-                batches[(operation["input_block"], operation["output_block"])].append(operation)
-        if not batches:
-            continue
-        original = {b["id"]: b["text"] for b in ancestry[revision["parent_id"]]["blocks"]}
-        updated = {b["id"]: b["text"] for b in revision["blocks"]}
-        for (old_id, new_id), operations in batches.items():
-            if old_id not in original or new_id not in updated:
-                raise DomainError("provenance", "查找替换的内容块不存在")
-            body = original[old_id]
-            cursor = delta = 0
-            pieces = []
-            for op in sorted(operations, key=lambda op: op["start"]):
-                a, b = op["start"], op["end"]
-                if (type(a) is not int or type(b) is not int or not cursor <= a < b <= len(body)
-                        or body[a:b] != op["old_text"] or digest(body[a:b].encode()) != op["expected_sha256"]
-                        or op["output_start"] != a+delta):
-                    raise DomainError("source_drift", "查找替换范围或原文已变化")
-                pieces.extend((body[cursor:a], op["text"]))
-                delta += len(op["text"])-(b-a)
-                cursor = b
-                verified.add(op["id"])
-            pieces.append(body[cursor:])
-            if "".join(pieces) != updated[new_id]:
-                raise DomainError("source_drift", "无法从勾选的替换记录重建正文")
-    return verified
+    for (old_id, new_id), operations in batches.items():
+        if old_id not in original or new_id not in updated:
+            raise DomainError("provenance", "查找替换的内容块不存在")
+        body = original[old_id]
+        cursor = delta = 0
+        pieces = []
+        for op in sorted(operations, key=lambda op: op["start"]):
+            a, b = op["start"], op["end"]
+            if (type(a) is not int or type(b) is not int or not cursor <= a < b <= len(body)
+                    or body[a:b] != op["old_text"] or digest(body[a:b].encode()) != op["expected_sha256"]
+                    or op["output_start"] != a+delta):
+                raise DomainError("source_drift", "查找替换范围或原文已变化")
+            pieces.extend((body[cursor:a], op["text"]))
+            delta += len(op["text"])-(b-a)
+            cursor = b
+        pieces.append(body[cursor:])
+        if "".join(pieces) != updated[new_id]:
+            raise DomainError("source_drift", "无法从勾选的替换记录重建正文")

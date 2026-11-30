@@ -39,6 +39,19 @@ cd ..
 
 批注、术语与导出预检可用 `tests/test_editorial_checks.py` 验证，`tests/ui/editorial_checks_acceptance.py` 在真实浏览器核对同一选区的字符位置、批注待核状态与导出前提示。原件对照的浏览器流程见 `tests/ui/source_witness_acceptance.py`，包括 PDF 原页与窄屏阅读。
 
+### 长稿性能基准
+
+用开发环境的 Python 在新目录生成合成书稿，分别计量定版前的来源校验、编辑器首屏接口与按原文反查整理稿位置的耗时。
+
+```powershell
+.\.venv\Scripts\python.exe tools/benchmark_manuscript.py prepare bench-fixture --blocks 1000 --edits 20
+.\.venv\Scripts\python.exe tools/benchmark_manuscript.py run bench-fixture --repeat 3
+```
+
+比较两个提交时，用旧版代码生成一次样本，复制目录后，在两套环境中分别用同一版脚本执行 `run`。输出包含冻结稿哈希、校验耗时样本、单独一次校验的 Python 分配峰值与读取计数，以及编辑器接口首次与后续请求时间、响应字节和块数。首请求使用新应用实例，后续请求复用实例。编辑器接口计时包含本机 HTTP 测试客户端开销。原文反查逐次选取同一修订中的不同来源块，查完全部分页，分别记录首次请求和复用索引后的耗时。文件系统缓存和机器负载会影响结果。
+
+`tests/ui/workspace_requests_acceptance.py` 在一次性书库中用真实浏览器检查首屏传输、任务事件触发的页面请求、重新进入来源目录和未保存正文的恢复。参数为 `--base-url` 和 `--browser`。
+
 ## 打包
 
 `tools/build_portable.py` 使用显式指定的已有 Windows CPython 运行时，按锁文件构建自包含目录。输出必须为新的目录；不复用维护者私有环境，不自动下载 Python，不从源码目录外寻找用户资料。打包前先构建前端，详见脚本 `--help`。

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { Screen, useVisibleEffect } from './visibility';
+import { useRef, useState } from 'react';
 import { api, post } from './api';
 import {
   Badge,
@@ -56,7 +57,8 @@ export default function Sources({
   const [optionsError, setOptionsError] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const preview = useRef<HTMLElement>(null);
-  useEffect(() => {
+  useVisibleEffect(() => {
+    if (importOptions) return;
     const controller = new AbortController();
     void api('/api/import-options', { signal: controller.signal })
       .then(setImportOptions)
@@ -381,7 +383,7 @@ export default function Sources({
           />
         </section>
       </div>
-      <div hidden={!organizing}>
+      <Screen active={organizing}>
         <OrganizationPanel
           sourceIds={organizationIds}
           onOpenSource={(id, name) => {
@@ -390,7 +392,7 @@ export default function Sources({
             preview.current?.scrollIntoView({ block: 'start' });
           }}
         />
-      </div>
+      </Screen>
     </>
   );
 }

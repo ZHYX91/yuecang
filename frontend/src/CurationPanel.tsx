@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useVisibleEffect } from './visibility';
+import { useMemo, useState } from 'react';
 import { api, post } from './api';
 import { useTargetRows } from './AssignmentTarget';
 import { Issues, JsonDetails, Pager, shortId, usePagination } from './components';
@@ -42,7 +43,7 @@ function PlanRanges({
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<RecordData[]>();
   const [error, setError] = useState('');
-  useEffect(() => {
+  useVisibleEffect(() => {
     if (!open || data) return;
     const controller = new AbortController();
     const sourceIds = [...new Set(spans.map((span) => span.source_id))];

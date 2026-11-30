@@ -320,3 +320,40 @@ def test_review_after_merge_resolves_revision_evidence_to_assigned_source(librar
     request = ReviewService(wb).create(merged["revision_id"])
     assert any(b["text"].startswith("绿色叶片") for b in request["payload"]["blocks"])
     assert any(s["id"] == source["id"] for s in request["payload"]["sources"])
+
+
+def test_edition_evidence_cache_reuses_only_current_assignments(library, monkeypatch):
+    wb, original, _, draft = library
+    review = ReviewService(wb)
+    reads = []
+    read = wb.project.read_json
+    def tracked(sha):
+        reads.append(sha)
+        return read(sha)
+    monkeypatch.setattr(wb.project, "read_json", tracked)
+    first = review.create(draft["revision_id"])
+    again = review.create(draft["revision_id"])
+    assert again["id"] == first["id"] and reads.count(original["blocks_sha"]) == 1
+    removed = original["blocks"][-1]["id"]
+    with wb.project.transaction() as db:
+        db.execute("DELETE FROM assignments WHERE source_id=? AND block_id=?", (original["id"], removed))
+    current = review.create(draft["revision_id"])
+    assert all(b["id"] != removed for s in current["payload"]["sources"] for b in s["blocks"])
+    assert reads.count(original["blocks_sha"]) == 2
+
+
+def test_concurrent_reassignment_discards_prepared_batches(library, monkeypatch):
+    wb, _, _, draft = library
+    review = ReviewService(wb)
+    original = wb.project.put_json
+    def reassign(payload, kind):
+        sha = original(payload, kind)
+        if kind == "ai_request":
+            with wb.project.transaction() as db:
+                db.execute("DELETE FROM assignments")
+        return sha
+    monkeypatch.setattr(wb.project, "put_json", reassign)
+    with pytest.raises(DomainError) as failure:
+        review.create(draft["revision_id"])
+    assert failure.value.code == "assignment_conflict"
+    assert wb.state()["review_requests"] == []
