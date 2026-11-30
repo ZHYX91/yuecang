@@ -76,6 +76,14 @@ def run(page, base_url, output):
                                 "reason": "同一句被分为两个段落", "evidence": [evidence(1), evidence(2)]}]}
     page.get_by_label("导入结构化响应", exact=True).fill(json.dumps(response, ensure_ascii=False))
     click_commit(button(page, "校验并导入提案"), "/response")
+    proposal_list = page.get_by_role("list", name="校订建议列表")
+    proposal_list.focus()
+    page.keyboard.press("j")
+    expect(page.locator(".proposal-card").nth(0)).to_be_focused()
+    page.keyboard.press("j")
+    expect(page.locator(".proposal-card").nth(1)).to_be_focused()
+    page.keyboard.press("k")
+    expect(page.locator(".proposal-card").nth(0)).to_be_focused()
     correction = page.locator(".proposal-card").filter(has_text="核查句中换行")
     expect(correction.locator("del")).to_contain_text("↵")
     correction.locator(".editorial-evidence summary").click()
@@ -83,7 +91,12 @@ def run(page, base_url, output):
     button(correction, "编辑建议").click()
     correction.get_by_label("调整建议文字").fill("")
     expect(correction.locator("ins")).to_contain_text("删除")
-    corrected = click_commit(button(correction, "接受调整后的修改"), "/decide")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as response:
+        correction.focus()
+        page.keyboard.press("a")
+    accepted_response = response.value
+    assert accepted_response.ok, accepted_response.text()
+    corrected = accepted_response.json()
     assert corrected["revision"]["blocks"][0]["text"] == "他😀来了。"
     assert corrected["revision"]["changes"][0]["actor"] == "user-adjusted-ai"
 

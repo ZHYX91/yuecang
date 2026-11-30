@@ -288,7 +288,44 @@ export default function Review({
         <span className="muted">{pagination.total} 条校订</span>
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
-      <div className="proposal-list">
+      <p className="field-help review-shortcuts">
+        快捷键：J / K 切换待审建议 · A 接受 · R 拒绝（在输入框中编辑时停用）
+      </p>
+      <div
+        className="proposal-list"
+        role="list"
+        aria-label="校订建议列表"
+        aria-keyshortcuts="J K A R"
+        tabIndex={0}
+        onKeyDown={(event) => {
+          const target = event.target;
+          if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return;
+          const cards = Array.from(
+            event.currentTarget.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]'),
+          );
+          if (!cards.length) return;
+          const active = document.activeElement;
+          const current = cards.findIndex((card) => card === active || card.contains(active));
+          const key = event.key.toLowerCase();
+          if (key === 'j' || key === 'k') {
+            const next =
+              current < 0
+                ? (key === 'j' ? 0 : cards.length - 1)
+                : (current + (key === 'j' ? 1 : -1) + cards.length) % cards.length;
+            event.preventDefault();
+            cards[next].focus();
+            cards[next].scrollIntoView({ block: 'nearest' });
+          } else if ((key === 'a' || key === 'r') && current >= 0) {
+            const action = cards[current].querySelector<HTMLButtonElement>(
+              `[data-review-action="${key === 'a' ? 'accept' : 'reject'}"]`,
+            );
+            if (action && !action.disabled) {
+              event.preventDefault();
+              action.click();
+            }
+          }
+        }}
+      >
         {pagination.items.map((proposal) => {
           const revisionId = proposal.revision_id || proposal.base_revision_id;
           const revision = state.revisions.find((item) => item.id === revisionId);

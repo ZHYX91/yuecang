@@ -78,3 +78,13 @@
   gap: 0.35rem;
   flex-wrap: wrap;
 }
+
+
+.proposal-list:focus-visible,
+.proposal-card:focus-visible {
+  outline: 2px solid var(--accent, #687d5d);
+  outline-offset: 3px;
+}
+.review-shortcuts {
+  margin: 0.4rem 0 0.65rem;
+}

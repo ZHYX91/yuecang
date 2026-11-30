@@ -81,7 +81,7 @@ export default function EditorialProposal({
     if (result) setReplacement(null);
   };
   return (
-    <article className="card proposal-card">
+    <article className="card proposal-card" tabIndex={-1} data-pending={pending ? "true" : "false"}>
       <div className="proposal-heading">
         <div>
           <span className="eyebrow">
@@ -205,6 +205,7 @@ export default function EditorialProposal({
               <button
                 className="button small"
                 disabled={busy > 0}
+                data-review-action="reject"
                 onClick={() => void decide(false)}
               >
                 拒绝
@@ -212,6 +213,7 @@ export default function EditorialProposal({
               <button
                 className="button small primary"
                 disabled={busy > 0 || stale || !ctx || (!structure && proposed === original)}
+                data-review-action="accept"
                 onClick={() => void decide(true)}
               >
                 {replacement === null && separator === null ? '接受修改' : '接受调整后的修改'}
