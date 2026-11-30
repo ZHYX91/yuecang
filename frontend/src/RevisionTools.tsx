@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { api, post } from './api';
-import { Issues } from './components';
+import { Badge, Issues } from './components';
 import { useWorkbench } from './store';
+import { chapterMatches, chapterProgress } from './editorial';
 import { characterLength, textOf, type Revision, type RecordData } from './types';
 import './editorial-tools.css';
 
@@ -69,6 +70,8 @@ function Chapters({
   const [removed, setRemoved] = useState<RecordData[]>([]);
   const [error, setError] = useState('');
   const [selected, select] = useState('');
+  const [chapterFilter, setChapterFilter] = useState<'all' | 'attention' | 'waiting' | 'unreviewed' | 'complete'>('all');
+  const [chapterQuery, setChapterQuery] = useState('');
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     const controller = new AbortController();
@@ -103,6 +106,9 @@ function Chapters({
     return () => controller.abort();
   }, [revision.id, branchId, state.event_id]);
   const chapter = chapters.find((c) => c.id === selected);
+  const visibleChapters = chapters.filter((item) => chapterMatches(item, chapterFilter, chapterQuery));
+  const attentionCount = chapters.filter((item) => ['stale', 'needs_attention', 'pending'].includes(item.status)).length;
+  const completeCount = chapters.filter((item) => item.status === 'complete').length;
   const go = (id: string) => {
     rememberReading(branchId, id);
     onLocate(id);
@@ -113,6 +119,113 @@ function Chapters({
     <>
       {loading && <p role="status">正在读取章节进度…</p>}
       <Issues issues={error ? [error] : []} />
+      {chapters.length > 0 && (
+        <section className="chapter-board-panel" aria-label="章节看板">
+          <div className="chapter-board-heading">
+            <div>
+              <h3>章节看板</h3>
+              <p className="muted">
+                共 {chapters.length} 章 · {completeCount} 章已审完 · {attentionCount} 章有待处理
+              </p>
+            </div>
+            <label className="chapter-search">
+              <span className="sr-only">搜索章节</span>
+              <input
+                aria-label="搜索章节"
+                placeholder="搜索章节标题"
+                value={chapterQuery}
+                onChange={(event) => setChapterQuery(event.target.value)}
+              />
+            </label>
+          </div>
+          <div className="filter-tabs chapter-filters" role="group" aria-label="章节状态筛选">
+            {([
+              ['all', '全部', chapters.length],
+              ['attention', '待处理', attentionCount],
+              ['waiting', '等待回复', chapters.filter((item) => item.status === 'waiting').length],
+              ['unreviewed', '未开始', chapters.filter((item) => item.status === 'unreviewed').length],
+              ['complete', '已完成', completeCount],
+            ] as const).map(([value, label, count]) => (
+              <button
+                key={value}
+                type="button"
+                className={chapterFilter === value ? 'active' : ''}
+                aria-pressed={chapterFilter === value}
+                onClick={() => setChapterFilter(value)}
+              >
+                {label}<span>{count}</span>
+              </button>
+            ))}
+          </div>
+          <div className="chapter-board" role="list" aria-label="章节列表">
+            {visibleChapters.map((item) => {
+              const progress = chapterProgress(item);
+              const current = selected === item.id;
+              return (
+                <article
+                  className={`chapter-card ${current ? 'is-selected' : ''}`}
+                  key={item.id}
+                  role="listitem"
+                >
+                  <button
+                    type="button"
+                    className="chapter-card-main"
+                    aria-current={current ? 'true' : undefined}
+                    onClick={() => {
+                      select(item.id);
+                      go(item.id);
+                    }}
+                  >
+                    <span className="chapter-card-title">
+                      <strong>{item.title || '正文'}</strong>
+                      <Badge status={item.status}>{labels[item.status] || item.status}</Badge>
+                    </span>
+                    <span
+                      className="chapter-progress"
+                      role="progressbar"
+                      aria-label={`${item.title || '正文'}审阅进度`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={progress.percent}
+                    >
+                      <span style={{ width: `${progress.percent}%` }} />
+                    </span>
+                    <span className="chapter-card-meta">
+                      {progress.reviewed} / {progress.total} 块已审 · {item.pending || 0} 条待处理
+                    </span>
+                  </button>
+                  <div className="chapter-card-actions">
+                    <button
+                      type="button"
+                      className="button small"
+                      onClick={() => {
+                        select(item.id);
+                        go(item.id);
+                      }}
+                    >
+                      定位
+                    </button>
+                    <button
+                      type="button"
+                      className="button small"
+                      disabled={disabled || !isHead}
+                      onClick={() => {
+                        select(item.id);
+                        onChapterReview(item.id);
+                      }}
+                    >
+                      审阅本章
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+            {!visibleChapters.length && (
+              <p className="muted chapter-board-empty">没有符合条件的章节。试试其他状态或搜索词。</p>
+            )}
+          </div>
+        </section>
+      )}
       {removed.length > 0 && (
         <details>
           <summary>已移除内容仍有 {removed.length} 条旧提案</summary>

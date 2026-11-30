@@ -284,3 +284,22 @@ test('editorial ranges round trip through textarea-normalized CRLF and supplemen
   });
   assert.equal(joinPreview('打开\r\n', '\n房门。', ''), '打开房门。');
 });
+
+
+test('chapter board progress and filters stay bounded and searchable', async () => {
+  const { chapterProgress, chapterMatches } = await load('editorial.ts');
+  const chapters = [
+    { id: 'a', title: '第一章 开篇', status: 'complete', reviewed_blocks: 8, block_ids: Array(8).fill({}) },
+    { id: 'b', title: '第二章 风景', status: 'stale', reviewed_blocks: 2, block_ids: Array(5).fill({}) },
+    { id: 'c', title: '第三章 结尾', status: 'waiting', reviewed_blocks: 0, block_ids: [] },
+    { id: 'd', title: '第四章 附录', status: 'unreviewed', reviewed_blocks: 99, block_ids: Array(4).fill({}) },
+  ];
+  assert.deepEqual(chapterProgress(chapters[0]), { total: 8, reviewed: 8, percent: 100 });
+  assert.deepEqual(chapterProgress(chapters[1]), { total: 5, reviewed: 2, percent: 40 });
+  assert.deepEqual(chapterProgress(chapters[2]), { total: 0, reviewed: 0, percent: 0 });
+  assert.deepEqual(chapterProgress(chapters[3]), { total: 4, reviewed: 4, percent: 100 });
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'attention')).map((item) => item.id), ['b']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'waiting')).map((item) => item.id), ['c']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'unreviewed', '附录')).map((item) => item.id), ['d']);
+  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'complete', '风景')), []);
+});

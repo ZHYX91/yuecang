@@ -102,3 +102,29 @@ export function changedRange(original: string, revised: string) {
     old_text: before.slice(start, end).join(''),
   };
 }
+
+
+export type ChapterFilter = 'all' | 'attention' | 'waiting' | 'unreviewed' | 'complete';
+
+export function chapterProgress(chapter: { reviewed_blocks?: number; block_ids?: unknown[] }) {
+  const total = Array.isArray(chapter.block_ids) ? chapter.block_ids.length : 0;
+  const raw = Number(chapter.reviewed_blocks ?? 0);
+  const reviewed = Math.min(total, Math.max(0, Number.isFinite(raw) ? raw : 0));
+  return { total, reviewed, percent: total ? Math.round((reviewed / total) * 100) : 0 };
+}
+
+export function chapterMatches(
+  chapter: { status?: string; title?: string },
+  filter: ChapterFilter,
+  query = '',
+) {
+  const status = chapter.status || '';
+  const matchesStatus =
+    filter === 'all' ||
+    (filter === 'attention' && ['stale', 'needs_attention', 'pending'].includes(status)) ||
+    (filter === 'waiting' && status === 'waiting') ||
+    (filter === 'unreviewed' && status === 'unreviewed') ||
+    (filter === 'complete' && status === 'complete');
+  const needle = query.trim().toLocaleLowerCase();
+  return matchesStatus && (!needle || (chapter.title || '').toLocaleLowerCase().includes(needle));
+}
