@@ -16,6 +16,7 @@ import { useWorkbench } from './store';
 import { canCancelJob, jobRecoveryRequest } from './types';
 
 const kinds: Record<string, string> = {
+  writing_polish: '准备段落润色',
   import: '来源导入',
   extract: '提取文档',
   analyze: '分析来源',

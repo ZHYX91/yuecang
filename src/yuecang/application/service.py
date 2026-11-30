@@ -315,15 +315,46 @@ class Workbench:
             groups.append(current)
         return groups
 
-    def create_book(self, title, author="", language="zh", edition="未确定版本"):
+    def _insert_book(self, db, title, author, language, edition):
         if not isinstance(title, str) or not title.strip():
             raise DomainError("book_title", "请填写图书名称")
+        if not all(isinstance(field, str) for field in (author, language, edition)):
+            raise DomainError("book_metadata", "作者、语言和版本必须为文字")
+        try:
+            for field in (title, author, language, edition):
+                field.encode("utf-8")
+        except UnicodeError as exc:
+            raise DomainError("book_metadata", "图书信息包含无效字符") from exc
         book_id, edition_id = uid(), uid()
+        db.execute("INSERT INTO books(id,title,author,language,created) VALUES(?,?,?,?,?)",
+                   (book_id, title.strip(), author, language, time.time()))
+        db.execute("INSERT INTO editions(id,book_id,label,language) VALUES(?,?,?,?)",
+                   (edition_id, book_id, edition or "未确定版本", language))
+        self.project.event(db, "book.created", book_id)
+        return book_id, edition_id
+
+    def create_book(self, title, author="", language="zh", edition="未确定版本"):
         with self.project.transaction() as db:
-            db.execute("INSERT INTO books(id,title,author,language,created) VALUES(?,?,?,?,?)", (book_id, title.strip(), author, language, time.time()))
-            db.execute("INSERT INTO editions(id,book_id,label,language) VALUES(?,?,?,?)", (edition_id, book_id, edition or "未确定版本", language))
-            self.project.event(db, "book.created", book_id)
+            book_id, edition_id = self._insert_book(db, title, author, language, edition or "未确定版本")
         return {"book": self.project.row("books", book_id), "edition": self.project.row("editions", edition_id), "id": book_id, "edition_id": edition_id}
+
+    def create_original(self, *, book_id=None, edition_id=None, title=None, author="", language="zh"):
+        if book_id is not None:
+            edition_id = self._edition(book_id, edition_id)["id"]
+        # Persist the content object first; a failure in the following transaction
+        # cannot leave a half-created book, edition, branch or revision.
+        sha = self.project.put_json([], "revision")
+        with self.project.transaction() as db:
+            if book_id is None:
+                book_id, edition_id = self._insert_book(db, title, author, language, "原创稿")
+            book = self.project.row("books", book_id, db)
+            edition = self.project.row("editions", edition_id, db)
+            metadata = {"title": book["title"], "author": book["author"], "language": edition["language"],
+                        "edition": edition["label"], "translator": edition["translator"],
+                        "writing_mode": "original", "source_ids": []}
+            revision_id, branch_id = self._start_manuscript(db, book_id, edition_id, sha, [], metadata, [],
+                                                            {"type": "create_original"}, "原创稿")
+        return {"book_id": book_id, "edition_id": edition_id, "revision_id": revision_id, "branch_id": branch_id}
 
     def create_edition(self, book_id, label, language="zh", translator=""):
         self.project.row("books", book_id)
@@ -469,7 +500,6 @@ class Workbench:
                 marked["source_id"] = s["source_id"]
                 if marked not in issues:
                     issues.append(marked)
-        rev_id, branch_id = uid(), uid()
         metadata = {"title": title or book["title"], "author": book["author"], "language": edition["language"], "edition": edition["label"], "translator": edition["translator"], "source_ids": sorted({s["source_id"] for s in selected}), "completeness": "known_sources_only", "assembly_policy": "composite-confirmed" if allow_composite else "single-edition"}
         if frozen_editions:
             metadata["source_editions"] = frozen_editions
@@ -482,19 +512,28 @@ class Workbench:
                 issue = self._edition_conflict(db, selected_span, edition["id"], allow_composite)
                 if issue:
                     issues.append(issue)
-            db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?)", (rev_id, book_id, edition["id"], None, sha, canonical(metadata), "draft", canonical(issues), time.time()))
-            db.execute("INSERT INTO branches VALUES(?,?,?,?,?)", (branch_id, book_id, "整理稿 " + time.strftime("%m-%d %H:%M"), rev_id, 0))
             if assign_selected:
                 self._assign(db, book_id, edition["id"], selected)
-            self._revision_refs(db, rev_id, sha, blocks)
             operation = {"type": "assemble", "selections": [{k: s[k] for k in ("source_id", "block_id", "start", "end")} for s in selected]}
             if record_extra is not None:
                 operation["guided_plan"] = record_extra
-            db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)", (uid(), None, rev_id, "user", None, canonical(operation), time.time()))
-            self.project.event(db, "revision.created", rev_id)
+            rev_id, branch_id = self._start_manuscript(db, book_id, edition["id"], sha, blocks, metadata,
+                                                       issues, operation, "整理稿")
             if commit_hook:
                 commit_hook(db, {"revision_id": rev_id, "branch_id": branch_id})
         return {"revision_id": rev_id, "branch_id": branch_id, "revision": self.revision(rev_id), "branch": self.project.row("branches", branch_id)}
+
+    def _start_manuscript(self, db, book_id, edition_id, sha, blocks, metadata, issues, operation, name):
+        revision_id, branch_id = uid(), uid()
+        db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?)", (revision_id, book_id, edition_id, None,
+                   sha, canonical(metadata), "draft", canonical(issues), time.time()))
+        db.execute("INSERT INTO branches VALUES(?,?,?,?,?)",
+                   (branch_id, book_id, name + " " + time.strftime("%m-%d %H:%M"), revision_id, 0))
+        self._revision_refs(db, revision_id, sha, blocks)
+        db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)",
+                   (uid(), None, revision_id, "user", None, canonical(operation), time.time()))
+        self.project.event(db, "revision.created", revision_id)
+        return revision_id, branch_id
 
     def _revision_refs(self, db, revision_id, sha, blocks):
         self.project.ref(db, "revision", revision_id, sha, "document")
@@ -503,7 +542,7 @@ class Workbench:
                 if resource.get("sha256"):
                     self.project.ref(db, "revision", revision_id, resource["sha256"], "resource")
 
-    def edit(self, branch_id, expected_revision_id, operations, *, actor="user", request_id=None, proposal_id=None, compact=False):
+    def edit(self, branch_id, expected_revision_id, operations, *, actor="user", request_id=None, proposal_id=None, compact=False, auto_polish=None):
         branch = self.project.row("branches", branch_id)
         if branch["head_revision_id"] != expected_revision_id:
             raise DomainError("revision_conflict", "整理稿已变化，请刷新后比较再提交", 409)
@@ -540,20 +579,21 @@ class Workbench:
                 if b > a:
                     provenance.append({"kind": "copy", "output_start": a, "output_end": b, "revision_id": expected_revision_id, "block_id": prev_id, "start": c, "end": d})
             operation_id = uid()
+            basis = {"manuscript_basis": op["manuscript_basis"]} if proposal_id and op.get("manuscript_basis") else {}
             if text:
-                provenance.append({"kind": "edit", "output_start": start, "output_end": start + len(text), "operation_id": operation_id, "actor": actor, "evidence": op.get("evidence", [])})
+                provenance.append({"kind": "edit", "output_start": start, "output_end": start + len(text), "operation_id": operation_id, "actor": actor, "evidence": op.get("evidence", []), **basis})
             block["provenance"] = sorted(provenance, key=lambda p: p["output_start"])
             block.pop("source_span", None)
-            checked.append({"id": operation_id, "type": "delete" if not text else "replace", "input_block": prev_id, "output_block": block["id"], "start": start, "end": end, "old_text": old_text, "text": text, "expected_sha256": old_sha, "evidence": op.get("evidence", []), "proposal_id": proposal_id})
-        return self._commit_edits(branch, revision, blocks, checked, actor, request_id, proposal_id, compact=compact)
+            checked.append({"id": operation_id, "type": "delete" if not text else "replace", "input_block": prev_id, "output_block": block["id"], "start": start, "end": end, "old_text": old_text, "text": text, "expected_sha256": old_sha, "evidence": op.get("evidence", []), "proposal_id": proposal_id, **basis})
+        return self._commit_edits(branch, revision, blocks, checked, actor, request_id, proposal_id, compact=compact, auto_polish=auto_polish)
 
     def edit_structure(self, branch_id, expected_revision_id, operation, *, actor="user", request_id=None,
-                       proposal_id=None, evidence=None, compact=False):
+                       proposal_id=None, evidence=None, compact=False, auto_polish=None):
         from .structure import apply_structure
         return apply_structure(self, branch_id, expected_revision_id, operation, actor=actor,
-                               request_id=request_id, proposal_id=proposal_id, evidence=evidence, compact=compact)
+                               request_id=request_id, proposal_id=proposal_id, evidence=evidence, compact=compact, auto_polish=auto_polish)
 
-    def _commit_edits(self, branch, revision, blocks, checked, actor, request_id, proposal_id, *, precondition=None, compact=False):
+    def _commit_edits(self, branch, revision, blocks, checked, actor, request_id, proposal_id, *, precondition=None, compact=False, auto_polish=None):
         branch_id, expected_revision_id = branch["id"], revision["id"]
         new_id, sha = uid(), self.project.put_json(blocks, "revision")
         with self.project.transaction() as db:
@@ -576,7 +616,10 @@ class Workbench:
             if proposal_id:
                 db.execute("UPDATE proposals SET state='accepted' WHERE id=?", (proposal_id,))
             self.project.event(db, "revision.edited", new_id)
-        result = {"revision_id": new_id, "branch_id": branch_id}
+            result = {"revision_id": new_id, "branch_id": branch_id}
+            if auto_polish is not None and actor == "user" and not request_id and not proposal_id:
+                from .writing_polish import queue_saved
+                result["auto_polish"] = queue_saved(self.project, db, branch_id, new_id, blocks, checked, auto_polish)
         if not compact:
             result["revision"] = self.revision(new_id)
         return result

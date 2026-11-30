@@ -24,9 +24,9 @@ export default function Books({
   setSelected: (id: string) => void;
   openWorkspace: (bookId: string, revisionId?: string) => void;
 }) {
-  const { state, run, busy, remember } = useWorkbench();
+  const { state, run, busy, remember, hasUnsavedEdits } = useWorkbench();
   const [query, setQuery] = useState('');
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState<'book' | 'original' | null>(null);
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
   const [editionLabel, setEditionLabel] = useState('');
@@ -58,13 +58,16 @@ export default function Books({
   }, [missingBook, remember]);
   const createBook = async (event: React.FormEvent) => {
     event.preventDefault();
-    const result = await run('图书已建立，可以开始归属来源。', () =>
-      post('/api/books', { title: title.trim(), author: author.trim(), language: 'zh' }),
+    const original = creating === 'original';
+    const result = await run(original ? '原创稿已建立。' : '图书已建立，可以开始归属来源。', () =>
+      post(original ? '/api/originals' : '/api/books', { title: title.trim(), author: author.trim(), language: 'zh' }),
     );
     if (result) {
       if (result.book) remember('books', [result.book]);
-      setSelected(result.book?.id || result.book_id || result.id);
-      setCreating(false);
+      const bookId = result.book_id || result.id;
+      setSelected(bookId);
+      if (original) openWorkspace(bookId, result.revision_id);
+      setCreating(null);
       setTitle('');
       setAuthor('');
     }
@@ -73,13 +76,20 @@ export default function Books({
     <>
       <SectionHeading
         eyebrow="BOOKS & EDITIONS"
-        title="让来源找到归属"
-        description="书籍身份保持稳定。不同译本、修订版和删节版，分别保留。"
+        title="图书与版本"
+        description="管理图书与版本，整理已有材料，或新建原创稿开始写作。"
         actions={
-          <button className="button primary" onClick={() => setCreating(!creating)}>
-            <Icon name="plus" />
-            建立图书
-          </button>
+          <>
+            <button className="button" aria-expanded={creating === 'original'} disabled={busy > 0 || hasUnsavedEdits}
+              onClick={() => setCreating(creating === 'original' ? null : 'original')}>
+              新建原创稿
+            </button>
+            <button className="button primary" aria-expanded={creating === 'book'} disabled={busy > 0}
+              onClick={() => setCreating(creating === 'book' ? null : 'book')}>
+              <Icon name="plus" />
+              建立图书
+            </button>
+          </>
         }
       />
       {creating && (
@@ -102,10 +112,10 @@ export default function Books({
               placeholder="可留空，后续确认"
             />
           </label>
-          <button className="button primary" disabled={busy > 0 || !title.trim()}>
-            建立
+          <button className="button primary" disabled={busy > 0 || !title.trim() || (creating === 'original' && hasUnsavedEdits)}>
+            {creating === 'original' ? '开始写作' : '建立'}
           </button>
-          <button type="button" className="button" onClick={() => setCreating(false)}>
+          <button type="button" className="button" onClick={() => setCreating(null)}>
             取消
           </button>
         </form>
@@ -152,7 +162,7 @@ export default function Books({
           </div>
           {!pagination.loading && !pagination.error && !pagination.items.length && (
             <Empty title={query ? '没有找到图书' : '建立第一本图书'}>
-              <p>将属于同一本书的片段归在一起，再选择底本生成整理稿。</p>
+              <p>新建原创稿可以直接写第一段，建立图书可以归集已有来源。</p>
             </Empty>
           )}
           <Pager

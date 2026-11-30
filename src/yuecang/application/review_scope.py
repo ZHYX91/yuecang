@@ -1,5 +1,7 @@
 """Frozen editorial scope, chapter navigation and proposal presentation."""
+import re
 from collections import defaultdict
+
 from yuecang.storage.project import DomainError, digest
 
 MODES = {
@@ -9,6 +11,13 @@ MODES = {
     "expand": "按用户指示扩写所选片段。新增内容是创作，不能冒充原书引文；不能杜撰出处。",
     "repair_breaks": "检查错误断行或段落切分，保留诗行、列表及有意分段。可提出文字或结构校订。",
 }
+
+STYLE_MODES = {"polish", "condense"}
+STYLE_TEXT = {"paragraph", "heading", "list", "footnote"}
+# Compare numeric literals in context so replacing a decimal point or removing a
+# percent sign cannot silently change a value in a wording-only proposal.
+NUMBERS = re.compile(r"[+−-]?\d+(?:[.,，．:：/-]\d+)*(?:[ \t]*(?:[%％‰]|(?:mg|[kcm]?g|[cmk]?m|[mµμ]?L|[mk]?Hz)(?![a-zA-Z])))?")
+
 
 STRUCTURE_PROMPT = """
 段落操作放入可选数组 structures，限本请求列出的 joinable 相邻段（join_blocks），或可拆的正文块（split_block）。
@@ -61,8 +70,43 @@ def targets(blocks, ranges, chapter_id):
     return result
 
 
-def evidence_items(items, sources, *, creative=False):
-    if not isinstance(items, list) or (not items and not creative):
+def manuscript_basis(payload, target, start, end):
+    """Derive the evidence from the frozen request, never from a model-supplied locator."""
+    if payload.get("evidence_policy") != "manuscript_style" or payload.get("mode") not in STYLE_MODES:
+        return None
+    if target["type"] not in STYLE_TEXT or not target["text"]:
+        return None
+    frozen = target["text"]
+    offset = target["start"]
+    a, b = start - offset, end - offset
+    # An insertion has no old_text. Anchor it to saved text inside the same
+    # submitted slice rather than recording a hash of an empty string.
+    if a == b:
+        a, b = max(0, a - 1), min(len(frozen), b + 1)
+    return {"revision_id": payload["revision_id"], "block_id": target["id"], "start": a + offset,
+            "end": b + offset, "text_sha256": digest(frozen[a:b].encode())}
+
+
+def changes_number(target, start, end, replacement):
+    frozen = target["text"]
+    a, b = start - target["start"], end - target["start"]
+    left, right = target.get("readonly_before", ""), target.get("readonly_after", "")
+    before = left + frozen + right
+    after = left + frozen[:a] + replacement + frozen[b:] + right
+    return NUMBERS.findall(before) != NUMBERS.findall(after)
+
+
+def basis_excerpt(basis, original):
+    """Verify and resolve a manuscript anchor against its immutable block."""
+    a, b = basis.get("start"), basis.get("end")
+    if (original is None or type(a) is not int or type(b) is not int or not 0 <= a < b <= len(original)
+            or digest(original[a:b].encode()) != basis.get("text_sha256")):
+        raise DomainError("source_drift", "送审原句与已记录的依据不一致")
+    return original[a:b]
+
+
+def evidence_items(items, sources, *, allow_empty=False):
+    if not isinstance(items, list) or (not items and not allow_empty):
         raise DomainError("ai_evidence", "校订必须提供来源范围证据")
     checked = []
     for item in items:

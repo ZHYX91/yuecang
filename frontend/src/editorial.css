@@ -88,3 +88,9 @@
 .review-shortcuts {
   margin: 0.4rem 0 0.65rem;
 }
+
+.writing-toggle { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem 1rem; margin: .8rem 0; }
+.writing-toggle label { display: inline-flex; align-items: center; gap: .4rem; font-weight: 600; }
+.writing-toggle input { width: auto; }
+.writing-suggestion { margin: .75rem 0; padding: .7rem 1rem; border-inline-start: 3px solid currentColor; }
+.writing-suggestion p { margin: .4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }

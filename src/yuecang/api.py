@@ -367,6 +367,14 @@ def create_app(project_root, *, start_worker=True):
     def book(payload: dict):
         return wb.create_book(**fields(payload, {"title", "author", "language", "edition"}, {"title"}))
 
+    @app.post("/api/originals")
+    def original(payload: dict):
+        return wb.create_original(**fields(payload, {"title", "author", "language"}, {"title"}))
+
+    @app.post("/api/books/{book_id}/originals")
+    def original_for_book(book_id: str, payload: dict):
+        return wb.create_original(book_id=book_id, **fields(payload, {"edition_id"}))
+
     @app.get("/api/books/{book_id}")
     def get_book(book_id: str):
         return project.row("books", book_id)
@@ -491,7 +499,7 @@ def create_app(project_root, *, start_worker=True):
 
     @app.post("/api/branches/{branch_id}/edits")
     def edit(branch_id: str, payload: dict, compact: bool = False):
-        return wb.edit(branch_id, compact=compact, **fields(payload, {"expected_revision_id", "operations"}, {"expected_revision_id", "operations"}))
+        return wb.edit(branch_id, compact=compact, **fields(payload, {"expected_revision_id", "operations", "auto_polish"}, {"expected_revision_id", "operations"}))
 
     @app.post("/api/branches/{branch_id}/replace-matches")
     def checked_replacements(branch_id: str, payload: dict, compact: bool = False):
@@ -504,8 +512,8 @@ def create_app(project_root, *, start_worker=True):
 
     @app.post("/api/branches/{branch_id}/structure")
     def structure(branch_id: str, payload: dict, compact: bool = False):
-        fields(payload, {"expected_revision_id", "operation"}, {"expected_revision_id", "operation"})
-        return wb.edit_structure(branch_id, payload["expected_revision_id"], payload["operation"], compact=compact)
+        fields(payload, {"expected_revision_id", "operation", "auto_polish"}, {"expected_revision_id", "operation"})
+        return wb.edit_structure(branch_id, payload["expected_revision_id"], payload["operation"], compact=compact, auto_polish=payload.get("auto_polish"))
 
     @app.post("/api/branches/{branch_id}/select")
     def select(branch_id: str, payload: dict):
@@ -602,9 +610,14 @@ def create_app(project_root, *, start_worker=True):
     def review_receive(request_id: str, payload: dict):
         return review.receive(request_id, payload.get("response", payload))
 
+    @app.get("/api/revisions/{revision_id}/writing-suggestions")
+    def paragraph_suggestions(revision_id: str, branch_id: str, block_ids: str, offset: int = 0, limit: int = 40):
+        from yuecang.application.proposal_positions import writing_suggestions
+        return writing_suggestions(wb, branch_id, revision_id, block_ids.split(","), offset, limit)
+
     @app.post("/api/proposals/{proposal_id}/decide")
-    def decide(proposal_id: str, payload: dict):
-        return review.decide(proposal_id, **fields(payload, {"decision", "replacement", "separator"}, {"decision"}))
+    def decide(proposal_id: str, payload: dict, compact: bool = False):
+        return review.decide(proposal_id, compact=compact, **fields(payload, {"decision", "replacement", "separator", "expected_revision_id"}, {"decision"}))
 
     @app.post("/api/compare")
     def compare(payload: dict):

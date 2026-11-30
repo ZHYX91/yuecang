@@ -5,6 +5,7 @@ The job token must also be checked by the application at each durable mutation.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import argparse
 import json
 import multiprocessing
@@ -21,7 +22,7 @@ from yuecang.storage.project import DomainError, Project, canonical, digest, uid
 
 ACTIVE = {"queued", "running", "paused"}
 TERMINAL = {"succeeded", "failed", "cancelled", "needs_attention"}
-KINDS = {"import", "analyze", "export", "review", "backup", "assignment_plan", "curation_plan"}
+KINDS = {"import", "analyze", "export", "review", "backup", "assignment_plan", "curation_plan", "writing_polish"}
 
 
 def _process_stamp(pid):
@@ -104,7 +105,7 @@ class JobQueue:
     def get(self, job_id):
         return _unpack(self.project.row("jobs", job_id))
 
-    def enqueue(self, kind, payload, input_key=None, *, retry=False, object_shas=()):
+    def enqueue(self, kind, payload, input_key=None, *, retry=False, object_shas=(), db=None):
         if kind not in KINDS or not isinstance(payload, dict):
             raise DomainError("job_kind", "未知任务类型或非法任务参数")
         encoded = canonical(payload)
@@ -119,7 +120,7 @@ class JobQueue:
                 raise DomainError("job_import", "导入任务必须引用已保存的原件和文件名")
             refs.add(payload["asset_sha"])
         now = self.clock()
-        with self.project.transaction() as db:
+        with (self.project.transaction() if db is None else nullcontext(db)) as db:
             old = db.execute("SELECT * FROM jobs WHERE kind=? AND input_key=? ORDER BY created DESC LIMIT 1", (kind, key)).fetchone()
             if old:
                 if old["payload"] != encoded:
@@ -414,6 +415,11 @@ def dispatch(project: Project, job):
         return {"plan_id": Curation(wb).create(**payload, job=job)["id"]}
     if job["kind"] == "export":
         return wb.export(payload["revision_id"], format=payload.get("format", "markdown"), allow_draft=bool(payload.get("allow_draft", False)), job=job)
+    if job["kind"] == "writing_polish":
+        from yuecang.ai import ReviewService
+        review = ReviewService(wb).create(payload["revision_id"], branch_id=payload["branch_id"],
+                                          mode="polish", provider="http", saved_job=job)
+        return {"request_ids": review["request_ids"], "batch_count": review["batch_count"]}
     if job["kind"] == "review":
         from yuecang.ai import ReviewService
         return ReviewService(wb).run_http(payload["request_id"], job=job)
