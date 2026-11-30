@@ -10,6 +10,9 @@ import re
 
 from .parsing import chapter_heading_ordinal
 
+# Parser decisions and suggested edits do not change the frozen source content.
+PARSER_HINTS = {"markdown_block_type", "suspect_breaks"}
+
 
 @dataclass(frozen=True)
 class AnalysisLimits:
@@ -206,8 +209,9 @@ def align_fragments(left, right, *, limits=None, check=None):
     if sum(len(f["text"]) for f in [*left, *right]) > limits.max_chars:
         return {"rows": [], "incomplete": True, "limit_reasons": ["alignment_character_budget"], "automatic_merge": False}
     def key(fragment):
+        attrs = {k: v for k, v in fragment.get("attributes", {}).items() if k not in PARSER_HINTS}
         return identifier([fragment["text"], fragment.get("type", "paragraph"), fragment.get("level"),
-                           fragment.get("attributes", {}), fragment.get("resources", [])])
+                           attrs, fragment.get("resources", [])])
     a, b = [key(f) for f in left], [key(f) for f in right]
     ca, cb = Counter(a), Counter(b)
     check()

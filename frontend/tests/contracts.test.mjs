@@ -261,3 +261,26 @@ test('unstructured server errors ask to inspect existing results before retrying
     globalThis.fetch = previous;
   }
 });
+
+test('editorial ranges round trip through textarea-normalized CRLF and supplementary characters', async () => {
+  const { frozenOffset, browserOffset, textareaEdit, splitEndpoints, joinPreview, changedRange } =
+    await load('editorial.ts');
+  const frozen = '甲😀\r\n乙\r丙';
+  assert.equal(frozenOffset(frozen, 4), 4);
+  assert.equal(browserOffset(frozen, 4), 4);
+  assert.equal(frozenOffset(frozen, 6), 6);
+  assert.equal(textareaEdit(frozen, '甲😀\n改\n丙'), '甲😀\r\n改\r丙');
+  assert.equal(textareaEdit('甲😀\r\n', '甲😁\n'), '甲😁\r\n');
+  assert.deepEqual(splitEndpoints(frozen, 2), { left: 2, right: 4 });
+  assert.equal(splitEndpoints(frozen, 3), null);
+  assert.deepEqual(splitEndpoints(frozen, 4), { left: 2, right: 4 });
+  assert.deepEqual(splitEndpoints('A\n\nB', 2), { left: 1, right: 2 });
+  assert.equal(splitEndpoints('\nA', 1), null);
+  assert.deepEqual(changedRange('甲😀乙\r\n丙', '甲😀乙丙'), {
+    start: 3,
+    end: 5,
+    text: '',
+    old_text: '\r\n',
+  });
+  assert.equal(joinPreview('打开\r\n', '\n房门。', ''), '打开房门。');
+});

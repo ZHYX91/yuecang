@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { Icon } from './components';
 import { useWorkbench } from './store';
-import { spanKey, type Book, type Page, type Revision, type SelectedSpan } from './types';
+import {
+  spanKey,
+  type Book,
+  type Page,
+  type Revision,
+  type RevisionFocus,
+  type SelectedSpan,
+} from './types';
 import Sources from './Sources';
 import Books from './Books';
 import Workspace from './Workspace';
@@ -29,7 +36,10 @@ export default function App() {
   const [bookId, setBookId] = useState('');
   const [browseBookId, setBrowseBookId] = useState('');
   const [revisionId, setRevisionId] = useState('');
+  const [revisionFocus, setRevisionFocus] = useState<RevisionFocus>();
+  const [sourceFocus, setSourceFocus] = useState<RevisionFocus>();
   const [requestId, setRequestId] = useState('');
+  const [reviewVisit, setReviewVisit] = useState(0);
   const [selections, setSelections] = useState<SelectedSpan[]>([]);
   const openingRevision = useRef<AbortController | null>(null);
   useEffect(() => () => openingRevision.current?.abort(), []);
@@ -63,7 +73,7 @@ export default function App() {
       [next[index], next[target]] = [next[target], next[index]];
       return next;
     });
-  const openRevision = async (id: string) => {
+  const openRevision = async (id: string, focus?: RevisionFocus) => {
     if (hasUnsavedEdits && id !== revisionId) {
       notify('当前整理稿尚有未保存修改，请先保存或放弃修改。');
       navigate('workspace');
@@ -85,6 +95,7 @@ export default function App() {
       remember('books', [book]);
       setBookId(book.id);
       setRevisionId(revision.id);
+      setRevisionFocus(focus);
       navigate('workspace');
     } catch (error) {
       if (!controller.signal.aborted)
@@ -193,7 +204,11 @@ export default function App() {
                 <div hidden={page !== 'sources'}>
                   <Sources
                     selected={sourceId}
-                    setSelected={setSourceId}
+                    focus={sourceFocus}
+                    setSelected={(id) => {
+                      setSourceFocus(undefined);
+                      setSourceId(id);
+                    }}
                     selections={selections}
                     add={add}
                     remove={remove}
@@ -233,7 +248,11 @@ export default function App() {
                     setBookId={setBookId}
                     sourceId={sourceId}
                     revisionId={revisionId}
-                    setRevisionId={setRevisionId}
+                    focus={revisionFocus}
+                    setRevisionId={(id) => {
+                      setRevisionFocus(undefined);
+                      setRevisionId(id);
+                    }}
                     selections={selections}
                     add={add}
                     remove={remove}
@@ -242,6 +261,7 @@ export default function App() {
                     openBooks={() => navigate('books')}
                     onReviewRequest={(id) => {
                       setRequestId(id);
+                      setReviewVisit((n) => n + 1);
                       navigate('review');
                     }}
                   />
@@ -250,9 +270,15 @@ export default function App() {
               {visited.has('review') && (
                 <div hidden={page !== 'review'}>
                   <Review
+                    key={reviewVisit}
                     requestId={requestId}
                     setRequestId={setRequestId}
                     openRevision={openRevision}
+                    openSource={(id, focus) => {
+                      setSourceFocus(focus);
+                      setSourceId(id);
+                      navigate('sources');
+                    }}
                   />
                 </div>
               )}

@@ -12,21 +12,25 @@ import {
   shortId,
 } from './components';
 import { useWorkbench } from './store';
-import type { RecordData } from './types';
+import EditorialProposal from './EditorialProposal';
+import type { RecordData, RevisionFocus } from './types';
 
 export default function Review({
   requestId,
   setRequestId,
   openRevision,
+  openSource,
 }: {
   requestId: string;
   setRequestId: (id: string) => void;
-  openRevision: (id: string) => void;
+  openRevision: (id: string, focus?: RevisionFocus) => void;
+  openSource?: (id: string, focus?: RevisionFocus) => void;
 }) {
   const { state, run, busy, notify } = useWorkbench();
   const [request, setRequest] = useState<RecordData | null>(null);
   const [responseText, setResponseText] = useState('');
   const [requestError, setRequestError] = useState('');
+  const [allRequests, setAllRequests] = useState(false);
   const [filter, setFilter] = useState('pending');
   const [query, setQuery] = useState('');
   const [showRequest, setShowRequest] = useState(!!requestId);
@@ -40,6 +44,8 @@ export default function Review({
     setResponseText('');
     setRequestError('');
     setShowRequest(true);
+    setAllRequests(false);
+    setFilter('pending');
     const controller = new AbortController();
     void api(`/api/review-requests/${encodeURIComponent(requestId)}`, { signal: controller.signal })
       .then((data) => {
@@ -53,6 +59,7 @@ export default function Review({
   const pagination = useCollection(
     'proposals',
     {
+      request_id: !allRequests && requestId ? requestId : undefined,
       state: filter === 'all' ? undefined : filter,
       search: query.trim(),
     },
@@ -244,6 +251,18 @@ export default function Review({
           }}
           placeholder="搜索修订或校订编号"
         />
+        {requestId && (
+          <label>
+            提案范围
+            <select
+              value={allRequests ? 'all' : 'request'}
+              onChange={(e) => setAllRequests(e.target.value === 'all')}
+            >
+              <option value="request">仅此请求</option>
+              <option value="all">全部请求</option>
+            </select>
+          </label>
+        )}
         <div className="filter-tabs">
           {[
             ['pending', '待审阅'],
@@ -260,7 +279,9 @@ export default function Review({
               }}
             >
               {label}
-              {value === 'pending' && <span>{state.state_counts?.proposals?.pending ?? 0}</span>}
+              {value === 'pending' && (!requestId || allRequests) && (
+                <span>{state.state_counts?.proposals?.pending ?? 0}</span>
+              )}
             </button>
           ))}
         </div>
@@ -274,83 +295,14 @@ export default function Review({
           const book = state.books.find(
             (item) => item.id === (proposal.book_id || revision?.book_id),
           );
-          const detail =
-            proposal.correction || proposal.operation || proposal.operations?.[0] || proposal;
           return (
-            <article className="card proposal-card" key={proposal.id}>
-              <div className="proposal-heading">
-                <div>
-                  <span className="eyebrow">
-                    {book?.title || '整理稿校订'} ·{' '}
-                    {proposal.category || proposal.kind || '文字校订'}
-                  </span>
-                  <h3>{detail.reason || proposal.reason || '检查并确认这处修改'}</h3>
-                </div>
-                <Badge status={proposal.status || 'pending'} />
-              </div>
-              <div className="diff-grid">
-                <div className="diff-before">
-                  <span>原文</span>
-                  <p>
-                    {detail.old_text ??
-                      detail.before ??
-                      proposal.original_text ??
-                      '请查看关联修订中的原文范围'}
-                  </p>
-                </div>
-                <div className="diff-after">
-                  <span>建议</span>
-                  <p>
-                    {detail.new_text ?? detail.text ?? detail.replacement ?? detail.after ?? ''}
-                  </p>
-                </div>
-              </div>
-              <div className="proposal-footer">
-                <div className="muted">
-                  块 {shortId(detail.block_id)}
-                  {detail.start !== undefined ? ` · 字符 ${detail.start}–${detail.end}` : ''}
-                  {proposal.risk
-                    ? ` · 风险：${({ high: '较高', normal: '一般', low: '较低' } as RecordData)[proposal.risk] || proposal.risk}`
-                    : ''}
-                </div>
-                <div className="button-group">
-                  {revisionId && (
-                    <button className="button small" onClick={() => openRevision(revisionId)}>
-                      查看整理稿
-                    </button>
-                  )}
-                  {proposal.status === 'pending' && (
-                    <>
-                      <button
-                        className="button small"
-                        disabled={busy > 0}
-                        onClick={() =>
-                          void run('已拒绝这条建议。', () =>
-                            post(`/api/proposals/${proposal.id}/decide`, { decision: 'reject' }),
-                          )
-                        }
-                      >
-                        拒绝
-                      </button>
-                      <button
-                        className="button small primary"
-                        disabled={busy > 0}
-                        onClick={() =>
-                          void run('建议已接受并生成新修订。', () =>
-                            post(`/api/proposals/${proposal.id}/decide`, { decision: 'accept' }),
-                          )
-                        }
-                      >
-                        接受修改
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-              {(detail.evidence || proposal.evidence) && (
-                <JsonDetails title="查看来源依据" value={detail.evidence || proposal.evidence} />
-              )}
-            </article>
+            <EditorialProposal
+              key={proposal.id}
+              proposal={proposal}
+              bookTitle={book?.title}
+              openRevision={openRevision}
+              openSource={openSource}
+            />
           );
         })}
       </div>

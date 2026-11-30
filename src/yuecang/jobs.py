@@ -400,7 +400,7 @@ def dispatch(project: Project, job):
     if job["kind"] == "import":
         return wb.import_file(project.object_path(payload["asset_sha"]), name=payload["name"], ocr=bool(payload.get("ocr", False)),
                               encoding=payload.get("encoding", "auto"), repair=payload.get("repair", "none"),
-                              doc_converter=payload.get("doc_converter", "auto"), derived_from=payload.get("derived_from"),
+                              doc_converter=payload.get("doc_converter", "auto"), txt_layout=payload.get("txt_layout", "paragraphs"), derived_from=payload.get("derived_from"),
                               expected_blocks_sha=payload.get("expected_blocks_sha"), job=job)
     if job["kind"] == "analyze":
         return wb.analyze(source_id=payload.get("source_id"), book_id=payload.get("book_id"), job=job)

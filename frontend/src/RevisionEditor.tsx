@@ -1,18 +1,43 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { Badge, Empty, Issues, Pager, Search, date, shortId, usePagination } from './components';
 import { useCollection } from './collections';
 import { useWorkbench } from './store';
-import { characterLength, textOf, type RecordData, type Revision } from './types';
+import {
+  characterLength,
+  textOf,
+  payloadSpan,
+  spanKey,
+  type RecordData,
+  type Revision,
+  type RevisionFocus,
+  type SelectedSpan,
+} from './types';
+import BlockActions from './BlockActions';
+import RevisionTools, { rememberReading, savedReading } from './RevisionTools';
+import {
+  focusText,
+  frozenOffset,
+  reviewModes,
+  visibleWhitespace,
+  textareaEdit,
+  changedRange,
+  type ReviewMode,
+} from './editorial';
+import './editorial.css';
 import RevisionAdvanced from './RevisionAdvanced';
 
 export default function RevisionEditor({
   revisionId,
   selectRevision,
   onReviewRequest,
+  focus,
+  selections = [],
 }: {
   revisionId: string;
   selectRevision: (id: string) => void;
+  focus?: RevisionFocus | null;
+  selections?: SelectedSpan[];
   onReviewRequest: (id: string) => void;
 }) {
   const { state, run, busy, notify, remember, setHasUnsavedEdits } = useWorkbench();
@@ -25,6 +50,22 @@ export default function RevisionEditor({
   const [instruction, setInstruction] = useState(
     '检查错字、OCR 错误和标点。保留原意，不补写缺失内容。',
   );
+  const [mode, setMode] = useState<ReviewMode>('proofread');
+  const [scope, setScope] = useState<'all' | 'selected' | 'blocks' | 'chapter' | 'remaining'>(
+    'all',
+  );
+  const [remaining, setRemaining] = useState<{ block_id: string; start: number; end: number }[]>(
+    [],
+  );
+  const [chapter, setChapter] = useState('');
+  const [checked, setChecked] = useState<string[]>([]);
+  const [emptyText, setEmptyText] = useState('');
+  const [emptySource, setEmptySource] = useState('');
+  const emptySelection = selections.find((s) => spanKey(s) === emptySource);
+  const [range, setRange] = useState<RevisionFocus | null>(null);
+  const [jump, setJump] = useState<RevisionFocus | null>(null);
+  const fields = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const reviewForm = useRef<HTMLDivElement>(null);
   const [showReview, setShowReview] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [branchChoice, setBranchChoice] = useState<{ id: string; revisionId: string } | null>(null);
@@ -39,11 +80,20 @@ export default function RevisionEditor({
   useEffect(() => {
     setRevision(null);
     setEdits({});
+    setEmptyText('');
+    setEmptySource('');
+    setRemaining([]);
+    setChecked([]);
+    setRange(null);
+    setScope('all');
+    setChapter('');
+    setShowReview(false);
+    setJump(null);
     setError('');
     if (!revisionId) return;
     const controller = new AbortController();
     setLoading(true);
-    void api<Revision>(`/api/revisions/${encodeURIComponent(revisionId)}`, {
+    void api<Revision>(`/api/revisions/${encodeURIComponent(revisionId)}?capabilities=true`, {
       signal: controller.signal,
     })
       .then((data) => {
@@ -115,6 +165,44 @@ export default function RevisionEditor({
   const isHead = !!branch && branch.head_revision_id === revisionId;
   const blocks = revision?.blocks || [];
   const pagination = usePagination(blocks, 12);
+  const restored = useRef('');
+  useEffect(() => {
+    if (!revision || !branch?.id) return;
+    const key = revision.id + '/' + branch.id;
+    if (restored.current === key) return;
+    restored.current = key;
+    if (focus) return;
+    const blockId = savedReading(branch.id);
+    if (blockId && revision.blocks?.some((b) => b.id === blockId)) setJump({ blockId });
+  }, [revision, branch?.id, focus]);
+  useEffect(() => {
+    if (focus && revision?.blocks?.some((block) => block.id === focus.blockId)) setJump(focus);
+  }, [focus, revision]);
+  useEffect(() => {
+    if (!jump || !revision?.blocks) return;
+    const index = revision.blocks.findIndex((block) => block.id === jump.blockId);
+    if (index < 0) return;
+    const targetPage = Math.floor(index / pagination.size);
+    if (pagination.page !== targetPage) {
+      pagination.setPage(targetPage);
+      return;
+    }
+    const field = fields.current[jump.blockId];
+    if (field) focusText(field, textOf(revision.blocks[index]), jump);
+    setJump(null);
+  }, [jump, revision, pagination.page, pagination.size, pagination.setPage]);
+  const beginReview = (next: typeof scope) => {
+    setScope(next);
+    setShowReview(true);
+    requestAnimationFrame(() => reviewForm.current?.scrollIntoView({ block: 'center' }));
+  };
+  const selectionValid = !!range && (range.end ?? 0) > (range.start ?? 0);
+  const scopeValid =
+    scope === 'all' ||
+    (scope === 'remaining' && remaining.length > 0) ||
+    (scope === 'chapter' && !!chapter) ||
+    (scope === 'selected' && selectionValid) ||
+    (scope === 'blocks' && checked.length > 0);
   const dirty = Object.keys(edits).length;
   useEffect(() => {
     setHasUnsavedEdits(dirty > 0 || advancedDirty);
@@ -126,9 +214,7 @@ export default function RevisionEditor({
       .filter((block) => edits[block.id] !== undefined)
       .map((block) => ({
         block_id: block.id,
-        start: 0,
-        end: characterLength(textOf(block)),
-        text: edits[block.id],
+        ...changedRange(textOf(block), edits[block.id]),
       }));
     const result = await run('修改已保存为新修订，原有版本仍可查看。', () =>
       post(`/api/branches/${branch.id}/edits`, { expected_revision_id: revisionId, operations }),
@@ -140,13 +226,32 @@ export default function RevisionEditor({
       else setReloadKey((value) => value + 1);
     }
   };
+  const applyStructure = async (operation: RecordData) => {
+    if (!isHead || !branch || dirty || advancedDirty) return false;
+    const result = await run('块结构已保存为新修订。', () =>
+      post(`/api/branches/${branch.id}/structure`, { expected_revision_id: revisionId, operation }),
+    );
+    if (result?.revision_id) selectRevision(result.revision_id);
+    return !!result;
+  };
   const requestReview = async () => {
+    if (!scopeValid || !isHead || dirty || advancedDirty) return;
+    let reviewRanges = scope === 'remaining' ? remaining : undefined;
+    if (scope === 'selected' && range)
+      reviewRanges = [{ block_id: range.blockId, start: range.start!, end: range.end! }];
+    if (scope === 'blocks')
+      reviewRanges = blocks
+        .filter((b) => checked.includes(b.id))
+        .map((b) => ({ block_id: b.id, start: 0, end: characterLength(textOf(b)) }));
     const result = await run(
       provider === 'offline' ? '离线审阅请求已准备。' : '模型审阅任务已提交。',
       () =>
         post(`/api/revisions/${revisionId}/review`, {
           provider,
           instruction,
+          mode,
+          ranges: reviewRanges,
+          chapter_id: scope === 'chapter' ? chapter : undefined,
           branch_id: branch?.id,
         }),
     );
@@ -278,7 +383,11 @@ export default function RevisionEditor({
           <button
             className="button"
             disabled={busy > 0 || dirty > 0 || advancedDirty || !isHead}
-            onClick={() => setShowReview(!showReview)}
+            onClick={() =>
+              showReview
+                ? setShowReview(false)
+                : beginReview(checked.length ? 'blocks' : selectionValid ? 'selected' : 'all')
+            }
           >
             AI 校订
           </button>
@@ -362,7 +471,55 @@ export default function RevisionEditor({
         }}
       />
       {showReview && (
-        <div className="review-request-form">
+        <div className="review-request-form" ref={reviewForm}>
+          <label>
+            审阅范围
+            <select
+              aria-label="审阅范围"
+              value={scope}
+              onChange={(e) => setScope(e.target.value as typeof scope)}
+            >
+              <option value="all">整份整理稿</option>
+              {!!remaining.length && (
+                <option value="remaining">本章未审范围（{remaining.length} 处）</option>
+              )}
+              <option value="selected" disabled={!selectionValid}>
+                所选文字{selectionValid ? `（${range!.end! - range!.start!} 字符）` : ''}
+              </option>
+              <option value="blocks" disabled={!checked.length}>
+                勾选的块（{checked.length}）
+              </option>
+              <option value="chapter" disabled={!chapter}>
+                当前章
+                {chapter
+                  ? ' · ' +
+                    (textOf(blocks.find((b) => b.id === chapter) || blocks[0]).slice(0, 30) ||
+                      '开篇')
+                  : ''}
+              </option>
+            </select>
+          </label>
+          <label>
+            处理方式
+            <select
+              aria-label="处理方式"
+              value={mode}
+              onChange={(event) => {
+                const next = event.target.value as ReviewMode;
+                setMode(next);
+                setInstruction(reviewModes[next][1]);
+              }}
+            >
+              {Object.entries(reviewModes).map(([value, [label]]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {mode === 'expand' && (
+            <p className="muted">扩写会生成创作提案，接受后标记为新增创作内容。</p>
+          )}
           <label>
             审阅方式
             <select
@@ -391,7 +548,7 @@ export default function RevisionEditor({
           <div className="button-group">
             <button
               className="button primary"
-              disabled={busy > 0 || !isHead}
+              disabled={busy > 0 || !isHead || !!dirty || advancedDirty || !scopeValid}
               onClick={() => void requestReview()}
             >
               创建审阅请求
@@ -400,6 +557,83 @@ export default function RevisionEditor({
               取消
             </button>
           </div>
+        </div>
+      )}
+      <RevisionTools
+        revision={revision}
+        branchId={branch?.id || ''}
+        isHead={isHead}
+        disabled={busy > 0 || !!dirty || advancedDirty}
+        onSaved={selectRevision}
+        onLocate={(blockId, start, end) => setJump({ blockId, start, end })}
+        onRequest={onReviewRequest}
+        onReviewRanges={(items) => {
+          setRemaining(items);
+          beginReview('remaining');
+        }}
+        onChapterReview={(id) => {
+          setChapter(id);
+          beginReview('chapter');
+        }}
+      />
+      {!!checked.length && (
+        <div className="inline-banner">
+          <span>已选 {checked.length} 个块</span>
+          <button
+            className="button small"
+            disabled={!!dirty || advancedDirty || !isHead || busy > 0}
+            onClick={() => beginReview('blocks')}
+          >
+            审阅勾选的块
+          </button>
+          <button className="text-button" onClick={() => setChecked([])}>
+            取消勾选
+          </button>
+        </div>
+      )}
+      {!blocks.length && isHead && (
+        <div className="editorial-operation">
+          <label>
+            第一个正文块
+            <textarea value={emptyText} onChange={(e) => setEmptyText(e.target.value)} />
+          </label>
+          <button
+            className="button small"
+            disabled={!emptyText || busy > 0}
+            onClick={() =>
+              void applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText })
+            }
+          >
+            添加正文块
+          </button>
+          {!!selections.length && (
+            <>
+              <label>
+                来源选段
+                <select value={emptySource} onChange={(e) => setEmptySource(e.target.value)}>
+                  <option value="">选择整理片段</option>
+                  {selections.map((s) => (
+                    <option key={spanKey(s)} value={spanKey(s)}>
+                      {s.source_name} · {s.text.slice(0, 35)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="button small"
+                disabled={!emptySelection || busy > 0}
+                onClick={() =>
+                  void applyStructure({
+                    type: 'insert_source',
+                    before_block_id: null,
+                    source: payloadSpan(emptySelection!),
+                  })
+                }
+              >
+                插入来源块
+              </button>
+            </>
+          )}
         </div>
       )}
       <div className="editable-blocks">
@@ -419,26 +653,83 @@ export default function RevisionEditor({
                     ? '正文'
                     : block.type}
               </span>
+              {isHead && (
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={checked.includes(block.id)}
+                    aria-label={`勾选第 ${pagination.page * pagination.size + index + 1} 块送审`}
+                    onChange={(e) =>
+                      setChecked((prev) =>
+                        e.target.checked
+                          ? [...prev, block.id]
+                          : prev.filter((id) => id !== block.id),
+                      )
+                    }
+                  />
+                  送审
+                </label>
+              )}
               {edits[block.id] !== undefined && <span className="unsaved">未保存</span>}
             </div>
             <textarea
               aria-label={`编辑第 ${pagination.page * pagination.size + index + 1} 块`}
+              ref={(el) => {
+                fields.current[block.id] = el;
+              }}
+              onFocus={() => rememberReading(branch?.id, block.id)}
               readOnly={!isHead || advancedDirty}
+              onSelect={(e) => {
+                const el = e.currentTarget,
+                  text = edits[block.id] ?? textOf(block);
+                setRange({
+                  blockId: block.id,
+                  start: frozenOffset(text, el.selectionStart),
+                  end: frozenOffset(text, el.selectionEnd),
+                });
+              }}
               value={edits[block.id] ?? textOf(block)}
               rows={Math.max(
                 2,
                 Math.min(15, Math.ceil((edits[block.id] ?? textOf(block)).length / 65)),
               )}
               onChange={(event) => {
-                const text = event.target.value;
+                const value = event.target.value;
                 setEdits((previous) => {
                   const next = { ...previous };
+                  const text = textareaEdit(previous[block.id] ?? textOf(block), value);
                   if (text === textOf(block)) delete next[block.id];
                   else next[block.id] = text;
                   return next;
                 });
               }}
             />
+            {isHead && (
+              <div className="block-review-controls">
+                {range?.blockId === block.id && selectionValid && (
+                  <button
+                    className="button small"
+                    disabled={!!dirty || advancedDirty || busy > 0}
+                    onClick={() => beginReview('selected')}
+                  >
+                    审阅所选文字
+                  </button>
+                )}
+                <BlockActions
+                  blocks={blocks}
+                  index={pagination.page * pagination.size + index}
+                  cursor={
+                    range?.blockId === block.id && range.start === range.end
+                      ? range.start
+                      : undefined
+                  }
+                  selections={selections}
+                  disabled={!!dirty || advancedDirty || busy > 0}
+                  apply={applyStructure}
+                />
+              </div>
+            )}
+            <BlockChanges changes={revision.changes || []} blockId={block.id} />
             <Provenance block={block} editions={revision.metadata?.source_editions} />
           </article>
         ))}
@@ -466,8 +757,11 @@ function Provenance({ block, editions }: { block: RecordData; editions?: RecordD
       {list.length ? (
         list.map((edge: any, index: number) => (
           <span key={index} title={JSON.stringify(edge)}>
-            {edge.kind === 'edit' || edge.operation === 'edit' || edge.type === 'manual'
-              ? '人工编辑'
+            {edge.kind === 'edit' ||
+            edge.kind === 'authored' ||
+            edge.operation === 'edit' ||
+            edge.type === 'manual'
+              ? actorLabel(edge.actor, edge.creative)
               : '来源'}{' '}
             ·{' '}
             {edge.source_name || shortId(edge.source_id || edge.source?.source_id || edge.block_id)}
@@ -494,5 +788,62 @@ function Provenance({ block, editions }: { block: RecordData; editions?: RecordD
         </details>
       )}
     </div>
+  );
+}
+
+function actorLabel(actor?: string, creative?: boolean) {
+  if (actor === 'user-adjusted-ai-creative') return '人工调整的 AI 扩写（创作）';
+  if (actor === 'user-adjusted-ai') return '人工调整的 AI 建议';
+  if (creative || actor?.includes('creative')) return 'AI 扩写（创作）';
+  if (actor?.startsWith('ai-')) return '已采纳 AI 建议';
+  if (actor === 'merge' || actor === 'merge-approved') return '分支合并';
+  return '人工编辑';
+}
+function BlockChanges({ changes, blockId }: { changes: RecordData[]; blockId: string }) {
+  const relevant = changes.filter((row) => {
+    const p = row.payload || {};
+    return (
+      p.output_block === blockId ||
+      (p.type === 'move_block' && p.block_id === blockId) ||
+      (p.output_blocks || []).includes(blockId)
+    );
+  });
+  if (!relevant.length) return null;
+  return (
+    <details className="editorial-history">
+      <summary>查看此块本次改动</summary>
+      {relevant.map((row) => (
+        <div key={row.id}>
+          <strong>{actorLabel(row.actor, row.payload?.creative)}</strong>
+          {
+            (
+              {
+                join_blocks: ' · 合并相邻段落',
+                split_block: ' · 拆分段落',
+                insert_block: ' · 新增自写段落',
+                insert_source: ' · 插入来源段落',
+                move_block: ' · 移动段落',
+              } as Record<string, string>
+            )[row.payload?.type as string]
+          }
+          {row.payload?.start !== undefined && (
+            <small>
+              {' '}
+              · 字符 {row.payload.start}–{row.payload.end}
+            </small>
+          )}
+          {typeof row.payload?.old_text === 'string' && (
+            <p>
+              原文 <del>{visibleWhitespace(row.payload.old_text) || '（空）'}</del>
+            </p>
+          )}
+          {typeof row.payload?.text === 'string' && (
+            <p>
+              改为 <ins>{visibleWhitespace(row.payload.text) || '（空）'}</ins>
+            </p>
+          )}
+        </div>
+      ))}
+    </details>
   );
 }

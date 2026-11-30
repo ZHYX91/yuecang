@@ -49,7 +49,7 @@ class Workbench:
         return out
 
     def list_page(self, table, *, offset=0, limit=100, search="", source_id=None, book_id=None,
-                  edition_id=None, kind=None, state=None):
+                  edition_id=None, kind=None, state=None, request_id=None):
         if table not in {"sources", "books", "jobs", "revisions", "exports", "proposals", "review_requests", "editions", "branches", "candidates", "assignments"}:
             raise DomainError("collection", "未知列表")
         limit, offset = min(max(int(limit), 1), 500), max(0, int(offset))
@@ -69,11 +69,11 @@ class Workbench:
             args.extend([f"%{escaped}%"] * len(searchable))
         available = {
             "sources": set(), "books": set(), "jobs": {"kind", "state"}, "revisions": {"book_id", "edition_id"},
-            "exports": set(), "proposals": {"state"}, "review_requests": set(), "editions": {"book_id"},
+            "exports": set(), "proposals": {"state", "request_id"}, "review_requests": set(), "editions": {"book_id"},
             "branches": {"book_id"}, "candidates": {"source_id", "kind", "state"},
             "assignments": {"source_id", "book_id", "edition_id"},
         }
-        requested = {"source_id": source_id, "book_id": book_id, "edition_id": edition_id, "kind": kind, "state": state}
+        requested = {"source_id": source_id, "book_id": book_id, "edition_id": edition_id, "kind": kind, "state": state, "request_id": request_id}
         if table == "sources" and (book_id or edition_id):
             scope = ["a.source_id=sources.id"]
             for field in ("book_id", "edition_id"):
@@ -138,7 +138,7 @@ class Workbench:
         if not row or row["state"] != "running" or row["token"] != job["token"] or (row["lease_until"] or 0) < time.time():
             raise DomainError("stale_job", "任务已暂停、取消或失去执行租约", 409)
 
-    def import_file(self, path, *, name=None, ocr=False, encoding="auto", repair="none", doc_converter="auto", derived_from=None, expected_blocks_sha=None, job=None):
+    def import_file(self, path, *, name=None, ocr=False, encoding="auto", repair="none", doc_converter="auto", txt_layout="paragraphs", derived_from=None, expected_blocks_sha=None, job=None):
         from yuecang.core.encoding import validate_options, MAX_RECOVERY_BYTES
         try:
             validate_options(encoding, repair)
@@ -151,6 +151,9 @@ class Workbench:
             raise DomainError("input_path", "导入源必须为普通文件")
         name = Path(name or path.name).name
         suffix = Path(name).suffix.lower()
+        from yuecang.formats.txt_layout import MODES
+        if not isinstance(txt_layout, str) or txt_layout not in MODES or (txt_layout != "paragraphs" and suffix != ".txt"):
+            raise DomainError("txt_layout", "分段方式仅适用于 TXT")
         if (encoding != "auto" or repair != "none") and suffix not in {".txt", ".md", ".markdown"}:
             raise DomainError("encoding_format", "编码选择和文字修复仅适用于 TXT / Markdown")
         if (repair != "none" or derived_from) and path.stat().st_size > MAX_RECOVERY_BYTES:
@@ -165,6 +168,8 @@ class Workbench:
         if derived_from and asset != parent["asset_sha"]:
             raise DomainError("source_changed", "来源与预览不一致，请重新预览", 409)
         parser_key = "formats-v2:" + suffix + ":" + digest([ocr, encoding, repair, doc_converter, derived_from])
+        if txt_layout != "paragraphs":
+            parser_key += ":" + txt_layout
         with self.project.connect() as db:
             old = db.execute("SELECT id,block_count FROM sources WHERE asset_sha=? AND (parser=? OR parser LIKE ?) ORDER BY (block_count>0) DESC,created DESC LIMIT 1", (asset, parser_key, parser_key + ":retry:%")).fetchone()
         if old and old["block_count"]:
@@ -202,7 +207,7 @@ class Workbench:
             with resource_budget(scratch / "resources", reserve=reserve_extraction,
                                  initial_bytes=local_input.stat().st_size):
                 result = extract(local_input, ocr=ocr, resource_dir=scratch / "resources", encoding=encoding, repair=repair,
-                                 doc_converter=doc_converter, cancel_check=cancel_check if job else None)
+                                 doc_converter=doc_converter, txt_layout=txt_layout, cancel_check=cancel_check if job else None)
             blocks = copy.deepcopy(result.blocks)
             resources = []
             for block in blocks:
@@ -267,7 +272,13 @@ class Workbench:
             result = preview(raw, encoding, repair)
         except ValueError as exc:
             raise DomainError("text_decode", str(exc)) from exc
-        current_text = "".join(b["text"] for b in source["blocks"])
+        if source["metadata"].get("txt_layout") == "lines":
+            # The original line endings are layout boundaries, absent from block.text.
+            from yuecang.core.encoding import decode, repair_text
+            current_text = repair_text(decode(raw, source["metadata"]["encoding"])[0],
+                                       source["metadata"]["text_recovery"]["repair"])[0]
+        else:
+            current_text = "".join(b["text"] for b in source["blocks"])
         result["original_preview"] = current_text[:8000]
         result["changed"] = result["text_sha256"] != hashlib.sha256(current_text.encode()).hexdigest()
         return {**result, "source_id": source_id, "expected_blocks_sha": source["blocks_sha"]}
@@ -403,6 +414,18 @@ class Workbench:
             self._dispose(db, source_id, block_id, start, end, kind, reason)
         return {"ok": True}
 
+    @staticmethod
+    def _edition_conflict(db, span, edition_id, composite):
+        other = db.execute("SELECT DISTINCT edition_id FROM assignments WHERE source_id=? AND block_id=? "
+                           "AND ((start<? AND end>?) OR (start=end AND start=? AND ?=?)) AND edition_id<>? ORDER BY edition_id",
+                           (span["source_id"], span["block_id"], span["end"], span["start"],
+                            span["start"], span["start"], span["end"], edition_id)).fetchall()
+        if not other:
+            return None
+        return {"code": "edition_conflict", "severity": "warning" if composite else "blocking",
+                "message": "已明确选择综合整理版；保留其他版本归属和原始出处" if composite else "所选片段已关联其他版本，请明确是否制作综合整理版",
+                "source_id": span["source_id"], "other_edition_ids": [r["edition_id"] for r in other]}
+
     def assemble(self, book_id, selections, edition_id=None, title=None, job=None, allow_composite=False,
                  *, precondition=None, record_extra=None, assign_selected=True, commit_hook=None, selection_editions=None):
         if type(allow_composite) is not bool:
@@ -460,13 +483,9 @@ class Workbench:
             if precondition:
                 precondition(db)
             for selected_span in selected:
-                other = db.execute("SELECT edition_id FROM assignments WHERE source_id=? AND block_id=? AND ((start<? AND end>?) OR (start=end AND start=? AND ?=?)) AND edition_id<>?",
-                                   (selected_span["source_id"], selected_span["block_id"], selected_span["end"], selected_span["start"],
-                                    selected_span["start"], selected_span["start"], selected_span["end"], edition["id"])).fetchall()
-                if other:
-                    issues.append({"code": "edition_conflict", "severity": "warning" if allow_composite else "blocking",
-                                   "message": "已明确选择综合整理版；保留其他版本归属和原始出处" if allow_composite else "所选片段已关联其他版本，请明确是否制作综合整理版",
-                                   "source_id": selected_span["source_id"], "other_edition_ids": sorted({r["edition_id"] for r in other})})
+                issue = self._edition_conflict(db, selected_span, edition["id"], allow_composite)
+                if issue:
+                    issues.append(issue)
             db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?)", (rev_id, book_id, edition["id"], None, sha, canonical(metadata), "draft", canonical(issues), time.time()))
             db.execute("INSERT INTO branches VALUES(?,?,?,?,?)", (branch_id, book_id, "整理稿 " + time.strftime("%m-%d %H:%M"), rev_id, 0))
             if assign_selected:
@@ -530,13 +549,27 @@ class Workbench:
             block["provenance"] = sorted(provenance, key=lambda p: p["output_start"])
             block.pop("source_span", None)
             checked.append({"id": operation_id, "type": "delete" if not text else "replace", "input_block": prev_id, "output_block": block["id"], "start": start, "end": end, "old_text": old_text, "text": text, "expected_sha256": old_sha, "evidence": op.get("evidence", []), "proposal_id": proposal_id})
+        return self._commit_edits(branch, revision, blocks, checked, actor, request_id, proposal_id)
+
+    def edit_structure(self, branch_id, expected_revision_id, operation, *, actor="user", request_id=None,
+                       proposal_id=None, evidence=None):
+        from .structure import apply_structure
+        return apply_structure(self, branch_id, expected_revision_id, operation, actor=actor,
+                               request_id=request_id, proposal_id=proposal_id, evidence=evidence)
+
+    def _commit_edits(self, branch, revision, blocks, checked, actor, request_id, proposal_id, *, precondition=None):
+        branch_id, expected_revision_id = branch["id"], revision["id"]
         new_id, sha = uid(), self.project.put_json(blocks, "revision")
         with self.project.transaction() as db:
             current = self.project.row("branches", branch_id, db)
             if current["head_revision_id"] != expected_revision_id or current["version"] != branch["version"]:
                 raise DomainError("revision_conflict", "整理稿已变化，修改未应用", 409)
+            if precondition:
+                precondition(db)
             if proposal_id:
                 proposal = self.project.row("proposals", proposal_id, db)
+                if proposal["branch_id"] != branch_id or proposal["request_id"] != request_id:
+                    raise DomainError("revision_conflict", "校订提案不属于此审阅或分支", 409)
                 if proposal["state"] != "pending":
                     raise DomainError("proposal_state", "提案已经处理", 409)
             db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?)", (new_id, revision["book_id"], revision["edition_id"], expected_revision_id, sha, canonical(revision["metadata"]), "draft", canonical(revision["issues"]), time.time()))
@@ -594,6 +627,8 @@ class Workbench:
                 raise DomainError("provenance", "父修订属于另一图书")
             ancestry[parent_id] = parent
             parent_id = parent.get("parent_id")
+        from .find_replace import validate_match_batches
+        verified_matches = validate_match_batches(ancestry)
         for block in revision["blocks"]:
             if not isinstance(block.get("text"), str) or not isinstance(block.get("provenance"), list):
                 raise DomainError("provenance", "整理稿正文或来源结构非法")
@@ -630,18 +665,24 @@ class Workbench:
                     a, b = p.get("start"), p.get("end")
                     if original is None or type(a) is not int or type(b) is not int or not 0 <= a <= b <= len(original["text"]) or original["text"][a:b] != output:
                         raise DomainError("source_drift", "父修订引用不一致")
-                elif p.get("kind") == "edit":
+                elif p.get("kind") in {"edit", "authored"}:
                     with self.project.connect() as db:
                         operation_row = db.execute("SELECT * FROM operations WHERE id=?", (p.get("operation_id"),)).fetchone()
                         if not operation_row:
                             raise DomainError("provenance", "编辑操作记录缺失")
                     operation = unpack(operation_row)
                     change = json.loads(operation["payload"]) if isinstance(operation["payload"], str) else operation["payload"]
+                    if p["kind"] == "authored":
+                        from .structure import validate_authored
+                        validate_authored(operation, change, ancestry, block, p, output)
+                        continue
                     if (operation["output_revision"] not in ancestry or operation["input_revision"] not in ancestry
                             or change.get("output_block") != block["id"] or change.get("text") != output
-                            or change.get("start") != p["output_start"] or operation["actor"] != p.get("actor")
+                            or change.get("output_start", change.get("start")) != p["output_start"] or operation["actor"] != p.get("actor")
                             or change.get("evidence", []) != p.get("evidence", [])):
                         raise DomainError("provenance", "编辑来源与操作记录不一致")
+                    if change.get("type") == "replace_match" and change["id"] in verified_matches:
+                        continue
                     input_revision = ancestry[operation["input_revision"]]
                     previous = next((b for b in input_revision["blocks"] if b["id"] == change.get("input_block")), None)
                     a, b = change.get("start"), change.get("end")

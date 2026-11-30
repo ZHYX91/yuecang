@@ -79,11 +79,17 @@ def _lineage(wb, base, chain, tip):
     for revision in reversed(path):
         with wb.project.connect() as db:
             operations = db.execute("SELECT payload FROM operations WHERE output_revision=? ORDER BY created,id", (revision["id"],)).fetchall()
+        processed_matches = set()
         for row in operations:
             operation = json.loads(row["payload"])
             if operation.get("type") == "metadata":
                 continue
-            if operation.get("type") not in {"replace", "delete"} or operation.get("input_block") not in mapping:
+            if operation.get("type") == "replace_match":
+                pair = (operation.get("input_block"), operation.get("output_block"))
+                if pair in processed_matches:
+                    continue
+                processed_matches.add(pair)
+            if operation.get("type") not in {"replace", "delete", "replace_match"} or operation.get("input_block") not in mapping:
                 return None
             identity = mapping.pop(operation["input_block"])
             mapping[operation["output_block"]] = identity

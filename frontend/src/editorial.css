@@ -1,0 +1,80 @@
+.editorial-actions,
+.editorial-history,
+.editorial-result,
+.editorial-evidence {
+  margin: 0.6rem 0;
+}
+.editorial-actions > summary,
+.editorial-history > summary,
+.editorial-result > summary,
+.editorial-evidence > summary {
+  cursor: pointer;
+  color: #53634b;
+  font-weight: 600;
+}
+.editorial-actions fieldset {
+  border: 0;
+  margin: 0.4rem 0;
+  padding: 0;
+  min-width: 0;
+}
+.editorial-actions .button-group,
+.block-review-controls {
+  flex-wrap: wrap;
+}
+.editorial-operation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 0.6rem;
+  margin: 0.7rem 0;
+}
+.editorial-operation label {
+  display: grid;
+  gap: 0.25rem;
+  width: min(100%, 36rem);
+}
+.editorial-operation select,
+.editorial-operation textarea {
+  max-width: 100%;
+}
+.editorial-preview,
+.editorial-history p,
+.editorial-evidence blockquote {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.editorial-preview {
+  padding: 0.6rem 0.8rem;
+  background: var(--paper, #f6f4ed);
+}
+.editorial-history del,
+.proposal-card del {
+  background: #f6ddda;
+  color: #693a36;
+}
+.editorial-history ins,
+.proposal-card ins {
+  background: #deeed7;
+  color: #254520;
+}
+.editorial-evidence > div {
+  border-left: 2px solid #b5bdaa;
+  padding: 0.45rem 0.8rem;
+  margin: 0.5rem 0;
+}
+.editorial-evidence blockquote {
+  margin: 0.35rem 0;
+}
+.editorial-page-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 80vh;
+  margin-top: 0.5rem;
+  object-fit: contain;
+}
+.editorial-targets {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}

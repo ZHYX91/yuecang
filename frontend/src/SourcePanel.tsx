@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { focusText, frozenOffset } from './editorial';
 import { api, post } from './api';
 import { useWorkbench } from './store';
 import { Badge, Empty, Issues, Pager, Search, usePagination } from './components';
@@ -6,7 +7,7 @@ import SourceRecovery from './SourceRecovery';
 import SourceInspection from './SourceInspection';
 import AssignmentEditor from './AssignmentEditor';
 import {
-  codePointOffset,
+  type RevisionFocus,
   characterLength,
   fileNameOf,
   nameOf,
@@ -32,12 +33,14 @@ const blockLabels: Record<string, string> = {
 };
 export function SourcePanel({
   sourceId,
+  focus,
   selections = [],
   add,
   remove,
   compact = false,
 }: {
   sourceId: string;
+  focus?: RevisionFocus | null;
   selections?: SelectedSpan[];
   add?: (spans: SelectedSpan[]) => void;
   remove?: (key: string) => void;
@@ -75,6 +78,26 @@ export function SourcePanel({
     (block) => !query || textOf(block).toLowerCase().includes(query.toLowerCase()),
   );
   const pagination = usePagination(filtered, compact ? 10 : 15);
+  const lastFocus = useRef<RevisionFocus | null>(null);
+  useEffect(() => {
+    if (!focus || lastFocus.current === focus || !blocks.length) return;
+    const index = blocks.findIndex((block) => block.id === focus.blockId);
+    if (index < 0) return;
+    if (query) {
+      setQuery('');
+      return;
+    }
+    const page = Math.floor(index / pagination.size);
+    if (page !== pagination.page) {
+      pagination.setPage(page);
+      return;
+    }
+    const field = textareas.current[focus.blockId];
+    if (field) focusText(field, textOf(blocks[index]), focus);
+    else
+      document.getElementById('source-block-' + focus.blockId)?.scrollIntoView({ block: 'center' });
+    lastFocus.current = focus;
+  }, [focus, blocks, query, pagination.page, pagination.size, pagination.setPage]);
   const toSpan = (block: Block, start = 0, end?: number): SelectedSpan => {
     const text = textOf(block);
     return {
@@ -199,7 +222,11 @@ export function SourcePanel({
           const full = toSpan(block);
           const checked = selections.some((span) => spanKey(span) === spanKey(full));
           return (
-            <article className={`source-block ${checked ? 'is-selected' : ''}`} key={block.id}>
+            <article
+              id={compact ? undefined : 'source-block-' + block.id}
+              className={`source-block ${checked ? 'is-selected' : ''}`}
+              key={block.id}
+            >
               <div className="block-heading">
                 <label>
                   {add && (
@@ -239,8 +266,8 @@ export function SourcePanel({
                     if (element.selectionEnd > element.selectionStart)
                       setRange({
                         block,
-                        start: codePointOffset(textOf(block), element.selectionStart),
-                        end: codePointOffset(textOf(block), element.selectionEnd),
+                        start: frozenOffset(textOf(block), element.selectionStart),
+                        end: frozenOffset(textOf(block), element.selectionEnd),
                       });
                   }}
                 />

@@ -14,6 +14,7 @@ import {
 import { useCollection } from './collections';
 import { SourcePanel } from './SourcePanel';
 import OrganizationPanel from './OrganizationPanel';
+import TxtLayoutPreview from './TxtLayoutPreview';
 import { useWorkbench } from './store';
 import {
   derivationOf,
@@ -21,11 +22,13 @@ import {
   fileNameOf,
   nameOf,
   type RecordData,
+  type RevisionFocus,
   type SelectedSpan,
 } from './types';
 
 export default function Sources({
   selected,
+  focus,
   setSelected,
   selections,
   add,
@@ -33,6 +36,7 @@ export default function Sources({
   openWorkspace,
 }: {
   selected: string;
+  focus?: RevisionFocus | null;
   setSelected: (id: string) => void;
   selections: SelectedSpan[];
   add: (spans: SelectedSpan[]) => void;
@@ -46,6 +50,7 @@ export default function Sources({
   const [dragging, setDragging] = useState(false);
   const [analysis, setAnalysis] = useState<{ sourceId: string; result: RecordData } | null>(null);
   const [encoding, setEncoding] = useState('auto');
+  const [txtLayout, setTxtLayout] = useState('paragraphs');
   const [converter, setConverter] = useState('auto');
   const [importOptions, setImportOptions] = useState<RecordData | null>(null);
   const [optionsError, setOptionsError] = useState('');
@@ -79,16 +84,18 @@ export default function Sources({
       );
     }
   };
-  const importFiles = async (files: FileList | File[] | null) => {
-    if (!files?.length) return;
+  const importFiles = async (files: FileList | File[] | null, layout = txtLayout) => {
+    if (!files?.length) return false;
     const form = new FormData();
     Array.from(files).forEach((file) => form.append('files', file));
     form.append('encoding', encoding);
     form.append('doc_converter', converter);
-    await run(`${files.length} 个文件已提交，提取状态会自动更新。`, () =>
+    if (layout !== 'paragraphs') form.append('txt_layout', layout);
+    const result = await run(`${files.length} 个文件已提交，提取状态会自动更新。`, () =>
       api('/api/imports', { method: 'POST', body: form }),
     );
     if (input.current) input.current.value = '';
+    return !!result;
   };
   return (
     <>
@@ -161,6 +168,18 @@ export default function Sources({
             </select>
           </label>
           <label>
+            TXT 分段方式
+            <select
+              aria-label="直接导入 TXT 分段方式"
+              value={txtLayout}
+              onChange={(e) => setTxtLayout(e.target.value)}
+            >
+              <option value="paragraphs">按空行分段</option>
+              <option value="lines">每个非空行作为一段</option>
+              <option value="inspect_breaks">标记疑似排版断行</option>
+            </select>
+          </label>
+          <label>
             DOC 转换器
             <select
               aria-label="DOC 转换器"
@@ -197,6 +216,11 @@ export default function Sources({
           ))}
         <Issues issues={optionsError ? [optionsError] : []} />
       </details>
+      <TxtLayoutPreview
+        encoding={encoding}
+        disabled={busy > 0}
+        onImport={(file, layout) => importFiles([file], layout)}
+      />
       <p className="format-note">
         Markdown 配图需要作为关联资源提供，缺失时会明确标记；扫描 PDF 的文字识别需要本机 OCR 工具。
       </p>
@@ -350,6 +374,7 @@ export default function Sources({
           <SourcePanel
             key={selected}
             sourceId={selected}
+            focus={focus}
             selections={selections}
             add={add}
             remove={remove}
