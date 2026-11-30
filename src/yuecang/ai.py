@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import Counter
+from urllib.parse import urlsplit
 
 from yuecang.application import review_scope
 from yuecang.application.review_progress import AI_ACTORS
@@ -610,7 +611,11 @@ class ReviewService:
             if job:
                 from yuecang.jobs import JobQueue
                 JobQueue(self.project).mark_external_started(job["id"], job["token"])
-            with httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False) as client:
+            endpoint = urlsplit(config["endpoint"])
+            local_http = endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+            # A local model must not send manuscript text or its token through a system proxy.
+            with httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False,
+                              trust_env=not local_http) as client:
                 result = client.post(config["endpoint"], headers={"Authorization": "Bearer " + config.get("api_key", ""), "Idempotency-Key": request_id}, json={"model": config["model"], "temperature": 0, "max_tokens": output_limit, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": request["payload"].get("system", SYSTEM)}, {"role": "user", "content": canonical(request["payload"])}]})
                 result.raise_for_status()
                 data = result.json()

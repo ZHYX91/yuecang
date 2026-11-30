@@ -66,7 +66,11 @@ def test_budget_stale_and_reject(library):
     assert review.decide(result["proposal_ids"][0], "reject")["state"] == "rejected"
 
 
-def test_http_provider_and_uncertain_call_not_resent(library):
+def test_http_provider_and_uncertain_call_not_resent(library, monkeypatch):
+    # The local model must still be reached when a desktop-wide proxy is configured.
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    monkeypatch.setenv("NO_PROXY", "")
     wb, _, _, draft = library
     review = ReviewService(wb)
     request = review.create(draft["revision_id"], provider="http")

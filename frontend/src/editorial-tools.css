@@ -25,6 +25,7 @@
   gap: 0.65rem;
 }
 .find-form {
+  flex-wrap: wrap;
   align-items: flex-end;
 }
 .match-results {
@@ -37,7 +38,7 @@
   padding: 0.45rem 0;
   border-bottom: 1px solid var(--line, #ddd);
 }
-.match-results li span {
+.match-results .match-preview {
   flex: 1;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -158,3 +159,15 @@
   grid-column: 1 / -1;
   padding: 0.8rem;
 }
+
+.editorial-records, .export-checks {
+  margin: 0.7rem 0;
+  padding: 0.7rem 1rem;
+  border: 1px solid var(--border, #c9ceca);
+  border-radius: 0.4rem;
+}
+.editorial-records > summary, .export-checks > summary { cursor: pointer; font-weight: 600; }
+.editorial-records .stack { display: grid; gap: 0.65rem; padding-top: 0.7rem; }
+.editorial-records .stack > button { justify-self: start; }
+.editorial-notes > li { margin-bottom: 0.8rem; }
+.editorial-notes p { white-space: pre-wrap; overflow-wrap: anywhere; }

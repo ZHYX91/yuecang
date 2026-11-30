@@ -39,7 +39,7 @@ export default function Workspace({
   sourceId: string;
   revisionId: string;
   focus?: RevisionFocus;
-  setRevisionId: (id: string) => void;
+  setRevisionId: (id: string, focus?: RevisionFocus) => void;
   selections: SelectedSpan[];
   add: (spans: SelectedSpan[]) => void;
   remove: (key: string) => void;

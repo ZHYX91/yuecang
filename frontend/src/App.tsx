@@ -249,8 +249,8 @@ export default function App() {
                     sourceId={sourceId}
                     revisionId={revisionId}
                     focus={revisionFocus}
-                    setRevisionId={(id) => {
-                      setRevisionFocus(undefined);
+                    setRevisionId={(id, focus) => {
+                      setRevisionFocus(focus);
                       setRevisionId(id);
                     }}
                     selections={selections}

@@ -89,7 +89,7 @@ def _lineage(wb, base, chain, tip):
                 if pair in processed_matches:
                     continue
                 processed_matches.add(pair)
-            if operation.get("type") not in {"replace", "delete", "replace_match"} or operation.get("input_block") not in mapping:
+            if operation.get("type") not in {"replace", "delete", "replace_match", "restore_block"} or operation.get("input_block") not in mapping:
                 return None
             identity = mapping.pop(operation["input_block"])
             mapping[operation["output_block"]] = identity

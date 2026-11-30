@@ -78,3 +78,34 @@ def test_checked_replacements_keep_intervening_source_and_branch_history(tmp_pat
         match = {"block_id":blocks[0]["id"],"start":4}
         replace_matches(wb,branch,updated["revision_id"],"己","",[match,match])
     assert wb.project.row("branches",branch)["head_revision_id"] == updated["revision_id"]
+
+
+def test_exact_match_api_verifies_snapshot_ranges_and_preserves_literal_replacements(tmp_path):
+    app = create_app(tmp_path / "project", start_worker=False)
+    wb = app.state.workbench
+    path = tmp_path / "合成.txt"
+    path.write_text("😀CAT cat 两处", encoding="utf-8")
+    src = wb.source(wb.import_file(path)["source_id"])
+    book = wb.create_book("大小写")
+    draft = wb.assemble(book["id"], [{"source_id": src["id"], "block_id": src["blocks"][0]["id"]}])
+    block = draft["revision"]["blocks"][0]["id"]
+    first = {"block_id": block, "start": 1, "end": 4, "old_text": "CAT"}
+    second = {"block_id": block, "start": 5, "end": 8, "old_text": "cat"}
+    payload = {"expected_revision_id": draft["revision_id"], "replacement": "$1"}
+    client = TestClient(app)
+    headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
+    def submit(matches):
+        return client.post(f"/api/branches/{draft['branch_id']}/replace-matches",
+                           headers=headers, json={**payload, "matches": matches})
+
+    for wrong in ({**second, "old_text": "CAT"}, {**second, "end": 9},
+                  {**second, "end": True}, {**second, "start": 8, "end": 8, "old_text": ""}, first):
+        assert submit([first, wrong]).status_code == 400
+        assert wb.project.row("branches", draft["branch_id"])["head_revision_id"] == draft["revision_id"]
+    updated = submit([second, first])
+    assert updated.status_code == 200, updated.text
+    revision = updated.json()["revision"]
+    assert revision["blocks"][0]["text"] == "😀$1 $1 两处"
+    assert {row["payload"]["old_text"] for row in revision["changes"]} == {"CAT", "cat"}
+    wb.validate_revision(revision)
+    assert submit([second]).status_code == 409

@@ -81,7 +81,13 @@ export default function EditorialProposal({
     if (result) setReplacement(null);
   };
   return (
-    <article className="card proposal-card" tabIndex={-1} data-pending={pending ? "true" : "false"}>
+    <article
+      className="card proposal-card"
+      role="listitem"
+      aria-labelledby={`proposal-reason-${proposal.id}`}
+      tabIndex={-1}
+      data-pending={pending}
+    >
       <div className="proposal-heading">
         <div>
           <span className="eyebrow">
@@ -89,7 +95,7 @@ export default function EditorialProposal({
             {mode && reviewModes[mode] ? reviewModes[mode][0] : '文字校订'}
             {detail?.creative && ' · 创作内容'}
           </span>
-          <h3>{proposal.reason || '检查并确认这处修改'}</h3>
+          <h3 id={`proposal-reason-${proposal.id}`}>{proposal.reason || '检查并确认这处修改'}</h3>
         </div>
         <Badge status={proposal.status || 'pending'} />
       </div>

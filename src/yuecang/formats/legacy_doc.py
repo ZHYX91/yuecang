@@ -325,24 +325,39 @@ def _run_supervisor(work, spec, cancel_check):
         return {"status": "failed"}
 
 
-def _linux_stamp(pid):
+def _linux_identity(pid):
     try:
-        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return int(fields[19])
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return int(fields[1]), int(fields[19])  # parent PID and process start time
     except (OSError, ValueError, IndexError):
         return None
 
 
+def _linux_stamp(pid):
+    identity = _linux_identity(pid)
+    return identity[1] if identity else None
+
+
 def _linux_children(pid):
-    try:
-        direct = [int(x) for x in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
-    except OSError:
-        return []
-    descendants = []
-    for child in direct:
-        descendants.extend(_linux_children(child))
-        descendants.append((child, _linux_stamp(child)))
-    return descendants
+    # Some Linux kernels expose process stat but omit task/*/children.
+    # Index one snapshot by parent so detached children adopted by the
+    # converter's subreaper remain discoverable without scanning per child.
+    snapshot = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdecimal():
+            child = int(entry.name)
+            identity = _linux_identity(child)
+            if identity:
+                parent, stamp = identity
+                snapshot.setdefault(parent, []).append((child, stamp))
+    found, seen, stack = [], {pid}, [pid]
+    while stack:
+        for child, stamp in snapshot.get(stack.pop(), ()):
+            if child not in seen:
+                seen.add(child)
+                found.append((child, stamp))
+                stack.append(child)
+    return list(reversed(found))
 
 
 def _stop_linux_children(owner=None, *, reap=True):
@@ -422,6 +437,8 @@ def _supervise(spec_path):
         if os.name == "nt":
             job = _windows_job(spec["job_name"])
         elif sys.platform.startswith("linux"):
+            if _linux_identity(os.getpid()) is None or not os.access("/proc", os.R_OK | os.X_OK):
+                raise OSError("process_table_unavailable")
             if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
                 raise OSError("subreaper_unavailable")
         else:
@@ -463,7 +480,7 @@ def _supervise(spec_path):
         if process is not None:
             outcome = {"status": "failed"}
     finally:
-        if os.name != "nt":
+        if sys.platform.startswith("linux") and process is not None:
             _stop_linux_children()
         # The converter never inherits this private pipe. Its working directory
         # cannot supply or redirect the supervisor's outcome.

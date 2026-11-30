@@ -85,8 +85,8 @@ def apply_history(state, operation, actor, depth):
             info.rechecks.clear()
             edit_coverage(info, operation, actor in AI_ACTORS)
             state[operation["output_block"]] = info
-    elif kind in ("join_blocks", "split_block"):
-        inputs = [operation["block_id"]]
+    elif kind in ("join_blocks", "split_block", "restore_block"):
+        inputs = [operation["input_block"] if kind == "restore_block" else operation["block_id"]]
         if kind == "join_blocks":
             inputs.append(operation["next_block_id"])
         histories = [state.pop(i) for i in inputs if i in state]

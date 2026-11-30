@@ -121,7 +121,7 @@ def exercise(page, base, library, output, checks):
     page.get_by_label("搜索修订或校订编号", exact=True).fill(proposal_id)
     proposal = page.locator(".proposal-card", has_text="合成旧校订")
     expect(proposal).to_have_count(1)
-    proposal.get_by_role("button", name="查看整理稿", exact=True).click()
+    proposal.get_by_role("button", name="定位整理稿原文", exact=True).click()
     expect(page.get_by_label("目标图书", exact=True)).to_have_value(book["id"])
     expect(page.get_by_label("整理分支", exact=True)).to_have_value(branch_id)
     editor = page.get_by_label("编辑第 1 块", exact=True)

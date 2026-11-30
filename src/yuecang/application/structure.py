@@ -216,7 +216,8 @@ def apply_structure(wb, branch_id, expected_revision_id, operation, *, actor="us
         block = blocks.pop(i)
         blocks.insert(before - (i < before), block)
     elif action == "remove_block":
-        blocks.pop(i)
+        removed = blocks.pop(i)
+        record.update(number=i + 1, excerpt=removed["text"][:40])
     else:
         if action == "insert_source":
             block, check = _insert_source(wb, revision, operation["source"])

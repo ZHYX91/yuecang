@@ -458,6 +458,12 @@ def create_app(project_root, *, start_worker=True):
             return with_structure_capabilities(result)
         return result
 
+    @app.get("/api/revisions/{revision_id}/blocks/{block_id}/sources")
+    def revision_block_sources(revision_id: str, block_id: str, start: int | None = None,
+                               end: int | None = None, offset: int = 0):
+        from yuecang.application.source_witnesses import source_witnesses
+        return source_witnesses(wb, revision_id, block_id, start, end, offset=offset)
+
     @app.get("/api/branches/{branch_id}")
     def get_branch(branch_id: str):
         return project.row("branches", branch_id)
@@ -470,7 +476,7 @@ def create_app(project_root, *, start_worker=True):
     def checked_replacements(branch_id: str, payload: dict):
         from yuecang.application.find_replace import replace_matches
         keys = {"expected_revision_id", "query", "replacement", "matches"}
-        return replace_matches(wb, branch_id, **fields(payload, keys, keys))
+        return replace_matches(wb, branch_id, **fields(payload, keys, keys - {"query"}))
 
     @app.post("/api/branches/{branch_id}/structure")
     def structure(branch_id: str, payload: dict):
@@ -480,6 +486,44 @@ def create_app(project_root, *, start_worker=True):
     @app.post("/api/branches/{branch_id}/select")
     def select(branch_id: str, payload: dict):
         return wb.select_revision(branch_id, **fields(payload, {"expected_revision_id", "revision_id"}, {"expected_revision_id", "revision_id"}))
+
+    @app.get("/api/branches/{branch_id}/checkpoints")
+    def checkpoints(branch_id: str, offset: int = 0, limit: int = 30):
+        from yuecang.application.history import list_checkpoints
+        return list_checkpoints(wb, branch_id, offset, limit)
+
+    @app.post("/api/branches/{branch_id}/checkpoints")
+    def save_checkpoint(branch_id: str, payload: dict):
+        from yuecang.application.history import create_checkpoint
+        keys = {"expected_revision_id", "name"}
+        return create_checkpoint(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.get("/api/revisions/{revision_id}/removed-blocks")
+    def removed_history_blocks(revision_id: str, offset: int = 0, limit: int = 20):
+        from yuecang.application.history import removed_blocks
+        return removed_blocks(wb, revision_id, offset, limit)
+
+    @app.get("/api/revisions/{revision_id}/removed-blocks/{removal_id}")
+    def preview_removed_history_block(revision_id: str, removal_id: str):
+        from yuecang.application.history import removed_block_preview
+        return removed_block_preview(wb, revision_id, removal_id)
+
+    @app.post("/api/branches/{branch_id}/reinsert-block")
+    def reinsert_removed_block(branch_id: str, payload: dict):
+        from yuecang.application.history import reinsert_block
+        keys = {"expected_revision_id", "removal_id", "before_block_id"}
+        return reinsert_block(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.get("/api/revisions/{revision_id}/blocks/{block_id}/history")
+    def history_block(revision_id: str, block_id: str, ancestor_revision_id: str):
+        from yuecang.application.history import compare_block
+        return compare_block(wb, revision_id, block_id, ancestor_revision_id)
+
+    @app.post("/api/branches/{branch_id}/restore-block")
+    def restore_history_block(branch_id: str, payload: dict):
+        from yuecang.application.history import restore_block
+        keys = {"expected_revision_id", "block_id", "ancestor_revision_id"}
+        return restore_block(wb, branch_id, **fields(payload, keys, keys))
 
     @app.post("/api/revisions/{revision_id}/finalize")
     def finalize(revision_id: str):
@@ -536,6 +580,38 @@ def create_app(project_root, *, start_worker=True):
     @app.post("/api/compare")
     def compare(payload: dict):
         return wb.compare(**fields(payload, {"left_source_id", "right_source_id"}, {"left_source_id", "right_source_id"}))
+
+    @app.get("/api/revisions/{revision_id}/editorial-records")
+    def editorial_records(revision_id: str, branch_id: str):
+        from yuecang.application.editorial_checks import editorial_records
+        return editorial_records(wb, revision_id, branch_id)
+
+    @app.post("/api/branches/{branch_id}/reading-notes")
+    def create_note(branch_id: str, payload: dict):
+        from yuecang.application.editorial_checks import add_note
+        keys = {"expected_revision_id", "block_id", "start", "end", "body"}
+        return add_note(wb, branch_id, **fields(payload, keys, keys))
+
+    @app.post("/api/branches/{branch_id}/reading-notes/{note_id}")
+    def update_note(branch_id: str, note_id: str, payload: dict):
+        from yuecang.application.editorial_checks import set_note_state
+        keys = {"expected_revision_id", "state"}
+        return set_note_state(wb, branch_id, note_id=note_id, **fields(payload, keys, keys))
+
+    @app.post("/api/branches/{branch_id}/terms")
+    def create_term(branch_id: str, payload: dict):
+        from yuecang.application.editorial_checks import add_term
+        return add_term(wb, branch_id, **fields(payload, {"expected_revision_id", "spelling", "preferred"}, {"expected_revision_id", "spelling"}))
+
+    @app.post("/api/branches/{branch_id}/terms/{term_id}/remove")
+    def remove_term(branch_id: str, term_id: str, payload: dict):
+        from yuecang.application.editorial_checks import remove_term
+        return remove_term(wb, branch_id, term_id=term_id, **fields(payload, {"expected_revision_id"}, {"expected_revision_id"}))
+
+    @app.get("/api/revisions/{revision_id}/export-checks")
+    def export_checks(revision_id: str, format: str = "markdown", offset: int = 0):
+        from yuecang.application.editorial_checks import quality_report
+        return quality_report(wb, revision_id, format, offset)
 
     @app.post("/api/exports")
     def export(payload: dict):

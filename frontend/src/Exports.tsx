@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import ExportChecks from './ExportChecks';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import {
@@ -137,6 +138,7 @@ export default function Exports({
               </button>
             ))}
           </div>
+          {revision && <ExportChecks key={revisionId + format} revision={revisionId} format={format} />}
           {isDraft && (
             <label className="checkbox-label">
               <input

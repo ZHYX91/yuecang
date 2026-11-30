@@ -1,15 +1,18 @@
-"""Apply checked literal matches in one optimistic revision, retaining unchanged source ranges."""
+"""Apply checked exact text spans in one optimistic revision, retaining unchanged source ranges."""
 from collections import defaultdict
 from copy import deepcopy
 
 from yuecang.storage.project import DomainError, digest, uid
 
 
-def replace_matches(wb, branch_id, expected_revision_id, query, replacement, matches):
-    if not isinstance(query, str) or not query or not isinstance(replacement, str) or query == replacement:
-        raise DomainError("replace_text", "请输入查找文字和不同的替换文字")
+def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement=None, matches=None):
+    # Older clients send one literal query and a start offset for each hit.
+    if not isinstance(replacement, str) or (query is not None and (not isinstance(query, str) or not query)):
+        raise DomainError("replace_text", "查找和替换内容须为文字，查找内容不能为空")
     if not isinstance(matches, list) or not 0 < len(matches) <= 2000:
         raise DomainError("replace_matches", "每次可替换 1–2000 个已勾选位置")
+    if len(replacement) * len(matches) > 4_000_000:
+        raise DomainError("replace_text", "单次写入的替换文字超过四百万字符，请分批操作")
     branch = wb.project.row("branches", branch_id)
     if branch["head_revision_id"] != expected_revision_id:
         raise DomainError("revision_conflict", "整理稿已变化，请重新查找", 409)
@@ -17,20 +20,28 @@ def replace_matches(wb, branch_id, expected_revision_id, query, replacement, mat
     checked, groups = [], defaultdict(list)
     blocks = deepcopy(revision["blocks"])
     by_id = {block["id"]: block for block in blocks}
+    required = {"block_id", "start"} if query is not None else {"block_id", "start", "end", "old_text"}
     for match in matches:
-        if not isinstance(match, dict) or set(match) != {"block_id", "start"} or not isinstance(match["block_id"], str):
+        if not isinstance(match, dict) or set(match) != required or not isinstance(match["block_id"], str):
             raise DomainError("replace_matches", "匹配位置格式错误")
         block, start = by_id.get(match["block_id"]), match["start"]
-        if not block or type(start) is not int or start < 0 or not block["text"].startswith(query, start):
+        old = query if query is not None else match["old_text"]
+        if not block or type(start) is not int or start < 0 or not isinstance(old, str) or not old:
             raise DomainError("replace_matches", "所选位置与查找原文不一致")
-        groups[block["id"]].append(start)
+        end = start + len(old)
+        if ((query is None and (type(match["end"]) is not int or match["end"] != end))
+                or not block["text"].startswith(old, start)):
+            raise DomainError("replace_matches", "所选位置与查找原文不一致")
+        if old == replacement:
+            raise DomainError("replace_text", "勾选位置的原文与替换结果相同")
+        groups[block["id"]].append((start, end, old))
     for previous_id, positions in groups.items():
         block = by_id[previous_id]
         original = block["text"]
         output_id = uid()
         source_cursor = output_cursor = 0
         pieces, edges = [], []
-        for start in sorted(positions):
+        for start, end, old in sorted(positions):
             if start < source_cursor:
                 raise DomainError("replace_matches", "所选范围重复或重叠")
             if start > source_cursor:
@@ -41,14 +52,14 @@ def replace_matches(wb, branch_id, expected_revision_id, query, replacement, mat
                 output_cursor += start - source_cursor
             op_id = uid()
             checked.append({"id": op_id, "type": "replace_match", "input_block": previous_id, "output_block": output_id,
-                            "start": start, "end": start + len(query), "output_start": output_cursor,
-                            "old_text": query, "text": replacement, "expected_sha256": digest(query.encode()), "evidence": []})
+                            "start": start, "end": end, "output_start": output_cursor,
+                            "old_text": old, "text": replacement, "expected_sha256": digest(old.encode()), "evidence": []})
             if replacement:
                 pieces.append(replacement)
                 edges.append({"kind": "edit", "operation_id": op_id, "actor": "user", "output_start": output_cursor,
                               "output_end": output_cursor + len(replacement), "evidence": []})
                 output_cursor += len(replacement)
-            source_cursor = start + len(query)
+            source_cursor = end
         if source_cursor < len(original):
             pieces.append(original[source_cursor:])
             edges.append({"kind": "copy", "revision_id": expected_revision_id, "block_id": previous_id,

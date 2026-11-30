@@ -303,3 +303,22 @@ test('chapter board progress and filters stay bounded and searchable', async () 
   assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'unreviewed', '附录')).map((item) => item.id), ['d']);
   assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'complete', '风景')), []);
 });
+
+test('search pages keep exact Unicode coordinates, case variants and literal metacharacters', async () => {
+  const { findTextPage } = await load('textSearch.ts');
+  const options = { query: 'cat', regex: false, caseSensitive: false, wholeWord: true };
+  const blocks = [{ id: 'b', number: 2, text: '😀cat CAT catfish c.t / 北京，上海。' }];
+  const hits = findTextPage(blocks, options, 0).matches;
+  assert.deepEqual(hits.map(({ start, end, old_text }) => [start, end, old_text]),
+    [[1, 4, 'cat'], [5, 8, 'CAT']]);
+  assert.equal(findTextPage(blocks, { ...options, query: '北京' }, 0).count, 1);
+  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', wholeWord: false }, 0).count, 1);
+  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', regex: true }, 0).count, 3);
+  assert.equal(findTextPage(blocks, { ...options, caseSensitive: true }, 0).count, 1);
+  const many = [{ id: 'b', number: 2, text: '😀ab'.repeat(45) }];
+  const next = findTextPage(many, { ...options, query: 'ab', wholeWord: false }, 1);
+  assert.equal(next.count, 45);
+  assert.deepEqual(next.matches.map(h => h.start), [121, 124, 127, 130, 133]);
+  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '^' }, 0), /空字符串/);
+  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '[' }, 0), SyntaxError);
+});

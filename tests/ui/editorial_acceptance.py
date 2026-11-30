@@ -71,12 +71,16 @@ def run(page, base_url, output):
                 "start": 0, "end": len(originals[i])}
 
     response = {"corrections": [{"block_id": ids[0], "start": 2, "end": 4, "old_text": "\r\n", "new_text": "就",
-                                 "reason": "核查句中换行", "evidence": [evidence(0)]}],
+                                 "reason": "核查句中换行", "evidence": [evidence(0)]},
+                                {"block_id": ids[0], "start": 0, "end": 1, "old_text": "他", "new_text": "她",
+                                 "reason": "保留原代词", "evidence": [evidence(0)]}],
                 "structures": [{"type": "join_blocks", "block_id": ids[1], "next_block_id": ids[2], "separator": "",
                                 "reason": "同一句被分为两个段落", "evidence": [evidence(1), evidence(2)]}]}
     page.get_by_label("导入结构化响应", exact=True).fill(json.dumps(response, ensure_ascii=False))
     click_commit(button(page, "校验并导入提案"), "/response")
     proposal_list = page.get_by_role("list", name="校订建议列表")
+    cards = proposal_list.get_by_role("listitem")
+    expect(cards).to_have_count(3)
     proposal_list.focus()
     page.keyboard.press("j")
     expect(page.locator(".proposal-card").nth(0)).to_be_focused()
@@ -84,12 +88,34 @@ def run(page, base_url, output):
     expect(page.locator(".proposal-card").nth(1)).to_be_focused()
     page.keyboard.press("k")
     expect(page.locator(".proposal-card").nth(0)).to_be_focused()
-    correction = page.locator(".proposal-card").filter(has_text="核查句中换行")
+    kept = cards.filter(has_text="保留原代词")
+    kept.focus()
+    # Browser/OS shortcuts, IME and held keys must not decide a proposal.
+    for modifiers in ({"ctrlKey": True}, {"metaKey": True}, {"altKey": True}, {"shiftKey": True},
+                      {"isComposing": True}, {"repeat": True}):
+        for key in ("a", "r"):
+            assert kept.evaluate("""(card, options) => card.dispatchEvent(
+                new KeyboardEvent('keydown', {...options, bubbles: true, cancelable: true}))""",
+                {"key": key, **modifiers})
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as decision:
+        page.keyboard.press("r")
+    assert decision.value.ok, decision.value.text()
+    expect(cards).to_have_count(2)
+    expect(proposal_list.locator(".proposal-card:focus")).to_have_count(1)
+
+    correction = cards.filter(has_text="核查句中换行")
     expect(correction.locator("del")).to_contain_text("↵")
     correction.locator(".editorial-evidence summary").click()
     expect(correction.locator(".editorial-evidence blockquote")).to_contain_text("来了")
     button(correction, "编辑建议").click()
-    correction.get_by_label("调整建议文字").fill("")
+    replacement = correction.get_by_label("调整建议文字")
+    replacement.fill("")
+    replacement.press("a")
+    replacement.press("r")
+    replacement.press("j")
+    expect(replacement).to_have_value("arj")
+    expect(replacement).to_be_focused()
+    replacement.fill("")
     expect(correction.locator("ins")).to_contain_text("删除")
     with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as response:
         correction.focus()
@@ -141,6 +167,37 @@ def run(page, base_url, output):
     assert [b["text"] for b in call("GET", f"/api/revisions/{draft['revision_id']}")["blocks"]] == originals
 
 
+    open_head()
+    page.get_by_text("检查点与单块恢复", exact=True).click()
+    page.get_by_label("检查点名称").fill("断行复核")
+    click_commit(button(page, "保存检查点"), "/checkpoints")
+    expect(page.locator(".editorial-history li").filter(has_text="断行复核")).to_be_visible()
+    first, second = [page.get_by_label(f"编辑第 {i} 块", exact=True) for i in (1, 2)]
+    first.fill(texts[0] + "新字")
+    second.fill(texts[1] + "另改")
+    modified = click_commit(page.get_by_role("button", name="保存修改"), "/edits")
+    expect(page.get_by_label("查看修订", exact=True)).to_have_value(modified["revision_id"])
+    page.get_by_text("检查点与单块恢复", exact=True).click()
+    page.get_by_label("对照修订", exact=True).select_option(split["revision_id"])
+    history_pane = page.locator("details").filter(has=page.get_by_text("检查点与单块恢复", exact=True))
+    expect(history_pane.locator("ins")).to_contain_text("新字")
+    recovered = click_commit(button(page, "仅恢复此块"), "/restore-block")
+    expect(first).to_have_value(texts[0].replace("\r\n", "\n"))
+    assert recovered["revision"]["blocks"][1]["text"] == texts[1] + "另改"
+
+    expect(page.get_by_label("查看修订", exact=True)).to_have_value(recovered["revision_id"])
+    controls = page.locator(".editorial-actions").first
+    controls.locator("summary").click()
+    button(controls, "移除此块").click()
+    deleted = click_commit(button(controls, "确认移除"), "/structure")
+    expect(page.get_by_label("查看修订", exact=True)).to_have_value(deleted["revision_id"])
+    page.get_by_text("检查点与单块恢复", exact=True).click()
+    page.get_by_text("找回已删除的块", exact=True).click()
+    expect(page.locator(".editorial-history .editorial-preview")).to_have_text(texts[0])
+    page.get_by_label("插回位置", exact=True).select_option("end")
+    returned = click_commit(button(page, "恢复到此位置"), "/reinsert-block")
+    assert returned["revision"]["blocks"] == [*recovered["revision"]["blocks"][1:], recovered["revision"]["blocks"][0]]
+
     # Force the original boundary into a separate review request. A model only
     # receives the two eligible edges; acceptance must preserve both long texts.
     long_texts = ["晨光" * 800 + "一条被错断", "的句子。" + "晚霞" * 800]
@@ -184,7 +241,7 @@ def main():
         try:
             run(page, args.base_url, args.output)
             assert not errors, errors
-            print("Passed: offline adjusted correction, cross-source join, split, finalize, exact downloaded TXT, cross-batch boundary.")
+            print("Passed: offline adjusted correction, cross-source join, split, finalize, exact downloaded TXT, named checkpoint, local restore, deleted block recovery, cross-batch boundary.")
         except Exception:
             page.screenshot(path=str(args.output / "failure.png"), full_page=True)
             raise

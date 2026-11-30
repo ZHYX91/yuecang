@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import {
@@ -65,6 +65,19 @@ export default function Review({
     },
     12,
   );
+  const list = useRef<HTMLDivElement>(null);
+  const decidedCard = useRef<{ element: HTMLElement; index: number } | null>(null);
+  useLayoutEffect(() => {
+    const decided = decidedCard.current;
+    if (!decided || !list.current || pagination.loading) return;
+    if (decided.element.isConnected && decided.element.dataset.pending === 'true') return;
+    decidedCard.current = null;
+    const active = document.activeElement;
+    if (active !== document.body && active !== decided.element) return;
+    const remaining = list.current.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]');
+    const next = remaining[Math.min(decided.index, remaining.length - 1)];
+    (next || list.current).focus();
+  }, [pagination.items, pagination.loading]);
   const requests = useCollection(
     'review_requests',
     { search: requestQuery.trim() },
@@ -289,24 +302,30 @@ export default function Review({
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
       <p className="field-help review-shortcuts">
-        快捷键：J / K 切换待审建议 · A 接受 · R 拒绝（在输入框中编辑时停用）
+        用 Tab 进入建议列表，按 J / K 切换本页待审建议。建议卡片有焦点时，按 A 接受，按 R 拒绝。
       </p>
       <div
+        ref={list}
         className="proposal-list"
         role="list"
         aria-label="校订建议列表"
         aria-keyshortcuts="J K A R"
         tabIndex={0}
         onKeyDown={(event) => {
+          if (
+            event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+            event.shiftKey || event.repeat || event.nativeEvent.isComposing
+          ) return;
           const target = event.target;
-          if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return;
+          if (!(target instanceof HTMLElement)) return;
+          if (target !== event.currentTarget && !target.matches('.proposal-card')) return;
+          const key = event.key.toLowerCase();
+          if (!['j', 'k', 'a', 'r'].includes(key)) return;
           const cards = Array.from(
             event.currentTarget.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]'),
           );
           if (!cards.length) return;
-          const active = document.activeElement;
-          const current = cards.findIndex((card) => card === active || card.contains(active));
-          const key = event.key.toLowerCase();
+          const current = cards.indexOf(target);
           if (key === 'j' || key === 'k') {
             const next =
               current < 0
@@ -321,6 +340,7 @@ export default function Review({
             );
             if (action && !action.disabled) {
               event.preventDefault();
+              decidedCard.current = { element: cards[current], index: current };
               action.click();
             }
           }

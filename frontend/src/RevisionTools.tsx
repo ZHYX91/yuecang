@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { api, post } from './api';
+import { api } from './api';
+import RevisionSearch from './RevisionSearch';
 import { Badge, Issues } from './components';
 import { useWorkbench } from './store';
 import { chapterMatches, chapterProgress } from './editorial';
-import { characterLength, textOf, type Revision, type RecordData } from './types';
+import type { Revision, RecordData } from './types';
 import './editorial-tools.css';
 
 interface Span {
@@ -11,12 +12,8 @@ interface Span {
   start: number;
   end: number;
 }
-interface Match extends Span {
-  before: string;
-  after: string;
-  number: number;
-}
 interface Props {
+  selectedBlockIds: string[];
   revision: Revision;
   branchId: string;
   isHead: boolean;
@@ -296,181 +293,6 @@ function Chapters({
   );
 }
 
-function findPage(revision: Revision, query: string, page: number) {
-  const matches: Match[] = [];
-  let count = 0;
-  const queryLength = characterLength(query);
-  for (const [i, block] of (revision.blocks || []).entries()) {
-    const value = textOf(block);
-    let position = 0,
-      codePoint = 0;
-    while (position < value.length) {
-      const at = value.indexOf(query, position);
-      if (at === -1) break;
-      codePoint += characterLength(value.slice(position, at));
-      if (count >= page * 40 && count < (page + 1) * 40) {
-        matches.push({
-          block_id: block.id,
-          number: i + 1,
-          start: codePoint,
-          end: codePoint + queryLength,
-          before: Array.from(value.slice(Math.max(0, at - 60), at))
-            .slice(-24)
-            .join(''),
-          after: Array.from(value.slice(at + query.length, at + query.length + 60))
-            .slice(0, 24)
-            .join(''),
-        });
-      }
-      count++;
-      position = at + query.length;
-      codePoint += queryLength;
-    }
-  }
-  return { matches, count };
-}
-const matchKey = (match: Span) => match.block_id + ':' + match.start;
-
-function SearchText({ revision, branchId, isHead, disabled, onSaved, onLocate }: Props) {
-  const { run } = useWorkbench();
-  const [draft, setDraft] = useState('');
-  const [query, setQuery] = useState('');
-  const [replacement, setReplacement] = useState('');
-  const [page, setPage] = useState(0);
-  const [result, setResult] = useState<{ matches: Match[]; count: number }>({
-    matches: [],
-    count: 0,
-  });
-  const [checked, setChecked] = useState<Map<string, Span>>(new Map());
-  const search = (term: string, newPage: number) => {
-    setQuery(term);
-    setPage(newPage);
-    setResult(term ? findPage(revision, term, newPage) : { matches: [], count: 0 });
-  };
-  const toggle = (items: Span[], on: boolean) =>
-    setChecked((previous) => {
-      const next = new Map(previous);
-      for (const item of items) {
-        if (on) next.set(matchKey(item), item);
-        else next.delete(matchKey(item));
-      }
-      return next;
-    });
-  const apply = async () => {
-    const updated = await run('已将勾选的替换保存为一次新修订。', () =>
-      post(`/api/branches/${branchId}/replace-matches`, {
-        expected_revision_id: revision.id,
-        query,
-        replacement,
-        matches: Array.from(checked.values(), (m) => ({ block_id: m.block_id, start: m.start })),
-      }),
-    );
-    if (updated) onSaved(updated.revision_id);
-  };
-  return (
-    <>
-      <form
-        className="find-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setChecked(new Map());
-          search(draft, 0);
-        }}
-      >
-        <label>
-          查找原文
-          <input value={draft} onChange={(e) => setDraft(e.target.value)} />
-        </label>
-        <button className="button" disabled={!draft}>
-          查找全稿
-        </button>
-      </form>
-      {query && (
-        <>
-          <p>
-            “{query}”共 {result.count} 处，已勾选 {checked.size} 处。
-          </p>
-          {result.count > 0 && (
-            <>
-              <label>
-                替换为（留空表示删除）
-                <input value={replacement} onChange={(e) => setReplacement(e.target.value)} />
-              </label>
-              <label className="inline-check">
-                <input
-                  type="checkbox"
-                  checked={
-                    result.matches.length > 0 &&
-                    result.matches.every((m) => checked.has(matchKey(m)))
-                  }
-                  onChange={(e) => toggle(result.matches, e.target.checked)}
-                />
-                选择本页
-              </label>
-              <ul className="match-results">
-                {result.matches.map((m) => (
-                  <li key={matchKey(m)}>
-                    <input
-                      aria-label={`选择第 ${m.number} 块字符 ${m.start}`}
-                      type="checkbox"
-                      checked={checked.has(matchKey(m))}
-                      onChange={(e) => toggle([m], e.target.checked)}
-                    />
-                    <span>
-                      {m.before}
-                      <mark>{query}</mark>
-                      {m.after}
-                    </span>
-                    <button
-                      className="text-button"
-                      onClick={() => onLocate(m.block_id, m.start, m.end)}
-                    >
-                      第 {m.number} 块
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              <div className="button-group">
-                <button
-                  className="button small"
-                  disabled={!page}
-                  onClick={() => search(query, page - 1)}
-                >
-                  上一页
-                </button>
-                <span>
-                  {page + 1} / {Math.ceil(result.count / 40)}
-                </span>
-                <button
-                  className="button small"
-                  disabled={(page + 1) * 40 >= result.count}
-                  onClick={() => search(query, page + 1)}
-                >
-                  下一页
-                </button>
-                <button
-                  className="button primary"
-                  disabled={
-                    disabled ||
-                    !isHead ||
-                    !checked.size ||
-                    checked.size > 2000 ||
-                    query === replacement
-                  }
-                  onClick={() => void apply()}
-                >
-                  替换已勾选的 {checked.size} 处
-                </button>
-              </div>
-              {checked.size > 2000 && <p>请分批替换，每次最多 2000 处。</p>}
-            </>
-          )}
-        </>
-      )}
-    </>
-  );
-}
-
 export default function RevisionTools(props: Props) {
   const [chapterOpen, setChapterOpen] = useState(false);
   return (
@@ -481,7 +303,7 @@ export default function RevisionTools(props: Props) {
       </details>
       <details>
         <summary>全稿查找与选择替换</summary>
-        <SearchText key={props.revision.id} {...props} />
+        <RevisionSearch key={props.revision.id} {...props} />
       </details>
     </div>
   );
