@@ -33,6 +33,15 @@ def test_branch_notes_and_shared_terms_only_change_editorial_records(tmp_path):
     report_before = report(base)
     assert report_before["counts"] == {"duplicate":1, "empty_chapter":1, "note":1, "term":2}
     assert [item["start"] for item in report_before["items"] if item["code"] == "term"] == [2,2]
+    by_term = client.get(f"/api/revisions/{base}/export-checks", params={"category":"term"}).json()
+    assert by_term["total"] == 2 and by_term["counts"] == report_before["counts"]
+    assert by_term["items"][0]["block_id"] == block["id"]
+    assert (by_term["items"][0]["start"], by_term["items"][0]["end"]) == (2, 3)
+    assert by_term["items"][1]["block_id"] != block["id"]
+    duplicate, = [i for i in report_before["items"] if i["code"] == "duplicate"]
+    assert duplicate["related_block_id"] == block["id"] and duplicate["related_number"] == 2
+    frozen, = [i for i in report_before["items"] if i["code"] == "note"]
+    assert frozen["target_revision_id"] == base and frozen["block_id"] == block["id"]
     notes = client.get(f"/api/revisions/{base}/editorial-records", params={"branch_id":branch}).json()["notes"]
     assert notes[0]["anchors"] == [{"source_id":source["id"], "block_id":source["blocks"][1]["id"],
                                      "start":1,"end":3,"role":"copy"}]
@@ -77,3 +86,63 @@ def test_markdown_native_table_survives_markdown_export_without_downgrade(tmp_pa
     draft = wb.assemble(wb.create_book("表格")["id"], [{"source_id": source["id"], "block_id": table["id"]}])
     assert "format" not in quality_report(wb, draft["revision_id"], "markdown")["counts"]
     assert quality_report(wb, draft["revision_id"], "epub")["counts"]["format"] == 1
+
+
+def test_note_queue_orders_by_current_chapter_and_pages_frozen_anchors(tmp_path):
+    app = create_app(tmp_path / "library", start_worker=False)
+    wb = app.state.workbench
+    client = TestClient(app)
+    client.headers["X-Yuecang-CSRF"] = client.get("/api/session").json()["csrf_token"]
+    path = tmp_path / "queue.txt"
+    path.write_text("第一章 山\n😀林间风声\n第二章 水\n河畔水声", encoding="utf-8")
+    source = wb.source(wb.import_file(path, txt_layout="lines")["source_id"])
+    draft = wb.assemble(wb.create_book("批注")["id"], [
+        {"source_id":source["id"],"block_id":b["id"]} for b in source["blocks"]])
+    branch, base = draft["branch_id"], draft["revision_id"]
+    h1, forest, h2, river = draft["revision"]["blocks"]
+    def add(block, start, end, body):
+        response = client.post(f"/api/branches/{branch}/reading-notes",
+            json={"expected_revision_id":base, "block_id":block["id"],"start":start,"end":end,"body":body})
+        assert response.is_success, response.text
+        return response.json()["id"]
+
+    last = add(river, 0, 2, "核对水名")
+    sound = add(forest, 3, 5, "核对风声")
+    tree = add(forest, 1, 3, "核对树林")
+    def queue(revision_id=base, branch_id=branch, **params):
+        response = client.get(f"/api/revisions/{revision_id}/editorial-records",
+            params={"branch_id":branch_id,"note_state":"open",**params})
+        assert response.is_success, response.text
+        return response.json()
+
+    page = queue(limit=2)
+    assert page["total"] == page["open_count"] == 3
+    assert [(n["id"],n["number"],n["chapter"],n["excerpt"]) for n in page["notes"]] == [
+        (tree,2,h1["id"],"林间"),(sound,2,h1["id"],"风声")]
+    assert [n["id"] for n in queue(limit=2, offset=2)["notes"]] == [last]
+    assert queue(scope=h2["id"], search="水名")["notes"][0]["excerpt"] == "河畔"
+    assert queue(search="%")["total"] == 0
+    other = fork_revision(wb, base, "旁支")
+    assert queue(branch_id=other["id"])["total"] == 0
+    revised = wb.edit(branch, base, [{"block_id":forest["id"],"start":2,"end":3,"text":"中"}])["revision_id"]
+    historical = queue(revised, scope="historical")
+    assert historical["total"] == 2
+    assert [n["excerpt"] for n in historical["notes"]] == ["林间", "风声"]
+    assert all(n["number"] is None and n["revision_id"] == base for n in historical["notes"])
+    resolved = client.post(f"/api/branches/{branch}/reading-notes/{last}",
+                           json={"expected_revision_id":revised,"state":"resolved"})
+    assert resolved.is_success
+    assert queue(revised, limit=2, offset=2)["offset"] == 0
+    assert queue(revised, note_state="resolved")["notes"][0]["id"] == last
+    invalid = client.get(f"/api/revisions/{base}/editorial-records",
+                         params={"branch_id":branch,"note_state":"open","scope":"missing"})
+    assert invalid.status_code == 400
+
+    # Empty current drafts retain the notes from removed blocks as historical anchors.
+    empty = revised
+    for block in wb.revision(revised)["blocks"]:
+        empty = wb.edit_structure(branch, empty, {"type":"remove_block","block_id":block["id"]})["revision_id"]
+    empty_page = queue(empty, note_state="all")
+    assert empty_page["chapters"] == [] and empty_page["total"] == 3
+    assert all(n["number"] is None and n["excerpt"] for n in empty_page["notes"])
+    assert queue(empty, scope="historical", search="水名", note_state="resolved")["notes"][0]["id"] == last

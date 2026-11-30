@@ -216,3 +216,21 @@ def test_removed_block_keeps_frozen_high_risk_proposal_accessible(tmp_path):
     review.decide(pid, "reject")
     assert not review_progress(wb, result["revision_id"])["removed_pending"]
     assert wb.finalize(result["revision_id"])["status"] == "final"
+
+
+def test_ai_review_points_to_protected_spelling_in_frozen_original(tmp_path):
+    from yuecang.application.editorial_checks import add_term, remove_term
+
+    wb, review, draft = book(tmp_path, "😀通塟名。")
+    base, branch = draft["revision_id"], draft["branch_id"]
+    req = review.create(base, mode="proofread")
+    target = req["payload"]["blocks"][0]
+    response = {"corrections":[correction(target, 2, 3, "葬", proof(req))]}
+    pid = review.receive(req["id"], response)["proposal_ids"][0]
+    assert review.detail(pid)["protected_spellings"] == []
+    saved = add_term(wb, branch, base, "通塟名")
+    assert review.detail(pid)["protected_spellings"] == ["通塟名"]
+    assert wb.state()["term_generation"] == 1
+    remove_term(wb, branch, base, saved["id"])
+    assert review.detail(pid)["protected_spellings"] == []
+    assert wb.revision(base)["blocks"][0]["text"] == "😀通塟名。"

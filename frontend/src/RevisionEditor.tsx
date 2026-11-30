@@ -218,6 +218,8 @@ export default function RevisionEditor({
       rememberReading(branch?.id, jump.blockId);
     } else {
       focusText(field, textOf(revision.blocks[index]), jump);
+      // A programmatic selection across editor pages need not fire React's onSelect.
+      setRange(jump.start === undefined ? null : { blockId: jump.blockId, start: jump.start, end: jump.end ?? jump.start });
     }
     setJump(null);
   }, [jump, revision, readingId, branch?.id, pagination.page, pagination.size, pagination.setPage]);
@@ -490,6 +492,7 @@ export default function RevisionEditor({
         key={'history/' + revision.id + '/' + branch.id} revision={revision} branchId={branch.id} isHead={isHead}
         dirty={dirty > 0 || advancedDirty} history={history.items} visible={pagination.visible}
         firstIndex={pagination.page * pagination.size} onNavigate={selectHistory}
+        onComparePage={number => pagination.setPage(Math.floor((number - 1) / pagination.size))} onLocate={setJump}
       />}
       <RevisionAdvanced
         revision={revision}
@@ -780,7 +783,8 @@ export default function RevisionEditor({
       {compareSource && reading && <SourceWitness
         key={[revision.id, reading.id, sourceRange?.start, sourceRange?.end].join('/')}
         revisionId={revision.id} blockId={reading.id} number={readingIndex + 1}
-        selection={sourceRange} dirty={edits[reading.id] !== undefined} />}
+        selection={sourceRange} dirty={edits[reading.id] !== undefined}
+        canLocate={id => edits[id] === undefined} onLocate={setJump} />}
       </ReadingNavigation>
       <Pager
         page={pagination.page}

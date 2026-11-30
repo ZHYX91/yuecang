@@ -73,6 +73,9 @@ CREATE INDEX IF NOT EXISTS reading_notes_origin ON reading_notes(branch_id,revis
 CREATE TABLE IF NOT EXISTS book_terms(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES books(id),spelling TEXT NOT NULL,preferred TEXT NOT NULL,UNIQUE(book_id,spelling));
 CREATE TABLE IF NOT EXISTS reservations(id TEXT PRIMARY KEY,kind TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>=0),owner TEXT NOT NULL,created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,object_id TEXT NOT NULL,payload TEXT NOT NULL,created REAL NOT NULL);
+INSERT OR IGNORE INTO meta VALUES('term_generation','0');
+CREATE TRIGGER IF NOT EXISTS book_terms_insert_generation AFTER INSERT ON book_terms BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='term_generation'; END;
+CREATE TRIGGER IF NOT EXISTS book_terms_delete_generation AFTER DELETE ON book_terms BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='term_generation'; END;
 INSERT OR IGNORE INTO meta VALUES('assignment_generation','0');
 INSERT OR IGNORE INTO meta VALUES('disposition_generation','0');
 CREATE TRIGGER IF NOT EXISTS assignments_insert_generation AFTER INSERT ON assignments BEGIN UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='assignment_generation'; END;

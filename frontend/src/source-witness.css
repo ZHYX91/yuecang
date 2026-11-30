@@ -68,3 +68,14 @@
     overflow-y: auto;
   }
 }
+
+.witness-image-button {
+  display: block;
+  width: 100%;
+  margin-top: .5rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.witness-results .button { margin: .2rem; white-space: normal; text-align: start; }

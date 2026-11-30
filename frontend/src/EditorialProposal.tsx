@@ -9,11 +9,13 @@ type OpenAt = (id: string, focus?: RevisionFocus) => void;
 
 export default function EditorialProposal({
   proposal,
+  decisionKeys,
   bookTitle,
   openRevision,
   openSource,
 }: {
   proposal: RecordData;
+  decisionKeys?: string;
   bookTitle?: string;
   openRevision: OpenAt;
   openSource?: OpenAt;
@@ -44,8 +46,9 @@ export default function EditorialProposal({
         if (!controller.signal.aborted) setFailure(error.message);
       });
     return () => controller.abort();
-  }, [proposal.id, proposal.status, detailVersion, retry]);
+  }, [proposal.id, proposal.status, detailVersion, state.term_generation, retry]);
   const op = proposal.operations?.[0] || proposal.correction || {};
+  const protectedSpellings: string[] = detail?.protected_spellings ?? [];
   const ctx = detail?.context;
   const original = ctx?.old_text ?? op.old_text ?? '';
   const suggested = ctx?.new_text ?? op.text ?? '';
@@ -87,6 +90,7 @@ export default function EditorialProposal({
       aria-labelledby={`proposal-reason-${proposal.id}`}
       tabIndex={-1}
       data-pending={pending}
+      aria-keyshortcuts={pending ? decisionKeys : undefined}
     >
       <div className="proposal-heading">
         <div>
@@ -117,6 +121,11 @@ export default function EditorialProposal({
           </p>
         </div>
       </div>
+      {pending && protectedSpellings.length > 0 && (
+        <p className="field-help" role="note">
+          原始建议涉及本书标为保留的写法：{protectedSpellings.join('、')}。请对照原文后决定。
+        </p>
+      )}
       {structure && <p className="field-help">¶ 表示两个内容块之间的分段。</p>}
       {/[\r\n]/.test(original + proposed) && (
         <p className="field-help">↵ 表示原文或建议中的换行。</p>

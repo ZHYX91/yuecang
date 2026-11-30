@@ -55,6 +55,7 @@ def run(page, base_url, output):
     def button(container, name):
         return container.get_by_role("button", name=name, exact=True)
 
+    call("POST", f"/api/branches/{draft['branch_id']}/terms", data={"expected_revision_id":draft["revision_id"], "spelling":"他"})
     page.goto(base_url)
     open_head()
     button(page, "AI 校订").click()
@@ -88,17 +89,31 @@ def run(page, base_url, output):
     expect(page.locator(".proposal-card").nth(1)).to_be_focused()
     page.keyboard.press("k")
     expect(page.locator(".proposal-card").nth(0)).to_be_focused()
+    prefs = page.locator("details").filter(has=page.get_by_text("校订快捷键", exact=True))
+    prefs.locator("summary").click()
+    reject_key = prefs.get_by_label("拒绝建议快捷键")
+    expect(reject_key.locator('option[value="a"]')).to_have_js_property("disabled", True)
+    reject_key.select_option("x")
+    prefs.get_by_label("启用校订快捷键").uncheck()
     kept = cards.filter(has_text="保留原代词")
+    expect(kept.get_by_role("note")).to_contain_text("保留的写法：他")
+    kept.focus()
+    page.keyboard.press("x")
+    expect(cards).to_have_count(3)
+    prefs.get_by_label("启用校订快捷键").check()
+    kept.focus()
+    page.keyboard.press("r")
+    expect(cards).to_have_count(3)
     kept.focus()
     # Browser/OS shortcuts, IME and held keys must not decide a proposal.
     for modifiers in ({"ctrlKey": True}, {"metaKey": True}, {"altKey": True}, {"shiftKey": True},
                       {"isComposing": True}, {"repeat": True}):
-        for key in ("a", "r"):
+        for key in ("a", "x"):
             assert kept.evaluate("""(card, options) => card.dispatchEvent(
                 new KeyboardEvent('keydown', {...options, bubbles: true, cancelable: true}))""",
                 {"key": key, **modifiers})
     with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as decision:
-        page.keyboard.press("r")
+        page.keyboard.press("x")
     assert decision.value.ok, decision.value.text()
     expect(cards).to_have_count(2)
     expect(proposal_list.locator(".proposal-card:focus")).to_have_count(1)
@@ -224,6 +239,35 @@ def run(page, base_url, output):
     accepted = call("POST", f"/api/proposals/{result['proposal_ids'][0]}/decide", data={"decision": "accept"})
     assert [b["text"] for b in accepted["revision"]["blocks"]] == ["".join(long_texts)]
 
+
+    # Real proposal pages keep keyboard focus across server pagination.
+    many = source("翻页校核", "甲" * 14)
+    bundle = call("POST", "/api/books", data={"title":"翻页" + title})
+    multi = call("POST", f"/api/books/{bundle['id']}/assemble", data={"selections":[
+        {"source_id":many["id"],"block_id":many["blocks"][0]["id"]}]})
+    req = call("POST", "/api/revisions/" + multi["revision_id"] + "/review", data={"provider":"offline", "branch_id":multi["branch_id"]})
+    req_id = req["request_ids"][0]
+    call("POST", "/api/review-requests/" + req_id + "/response", data={"response":{"corrections":[
+        {"block_id":multi["revision"]["blocks"][0]["id"],"start":i,"end":i+1,"old_text":"甲","new_text":"乙",
+         "reason":f"第{i}处", "evidence":[{"source_id":many["id"],"block_id":many["blocks"][0]["id"],"start":i,"end":i+1}]} for i in range(14)]}})
+    nav("校订待办")
+    if not page.get_by_label("审阅请求", exact=True).is_visible():
+        button(page, "离线审阅请求").click()
+    page.get_by_label("审阅请求", exact=True).select_option(req_id)
+    expect(cards).to_have_count(12)
+    cards.last.focus()
+    last_id = cards.last.get_attribute("aria-labelledby")
+    page.keyboard.press("j")
+    expect(cards).to_have_count(2)
+    expect(cards.first).to_be_focused()
+    page.keyboard.press("k")
+    expect(cards).to_have_count(12)
+    expect(cards.last).to_be_focused()
+    assert cards.last.get_attribute("aria-labelledby") == last_id
+    # Preferences survive unmounting the review screen and reopening its controls.
+    if not reject_key.is_visible():
+        prefs.locator("summary").click()
+    expect(reject_key).to_have_value("x")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

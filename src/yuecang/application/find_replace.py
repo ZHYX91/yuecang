@@ -7,12 +7,12 @@ from yuecang.storage.project import DomainError, digest, uid
 
 def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement=None, matches=None):
     # Older clients send one literal query and a start offset for each hit.
-    if not isinstance(replacement, str) or (query is not None and (not isinstance(query, str) or not query)):
+    individual = replacement is None and query is None
+    if (not individual and not isinstance(replacement, str)
+            or query is not None and (not isinstance(query, str) or not query)):
         raise DomainError("replace_text", "查找和替换内容须为文字，查找内容不能为空")
     if not isinstance(matches, list) or not 0 < len(matches) <= 2000:
         raise DomainError("replace_matches", "每次可替换 1–2000 个已勾选位置")
-    if len(replacement) * len(matches) > 4_000_000:
-        raise DomainError("replace_text", "单次写入的替换文字超过四百万字符，请分批操作")
     branch = wb.project.row("branches", branch_id)
     if branch["head_revision_id"] != expected_revision_id:
         raise DomainError("revision_conflict", "整理稿已变化，请重新查找", 409)
@@ -21,6 +21,9 @@ def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement
     blocks = deepcopy(revision["blocks"])
     by_id = {block["id"]: block for block in blocks}
     required = {"block_id", "start"} if query is not None else {"block_id", "start", "end", "old_text"}
+    if individual:
+        required.add("replacement")
+    total_written = 0
     for match in matches:
         if not isinstance(match, dict) or set(match) != required or not isinstance(match["block_id"], str):
             raise DomainError("replace_matches", "匹配位置格式错误")
@@ -32,16 +35,22 @@ def replace_matches(wb, branch_id, expected_revision_id, query=None, replacement
         if ((query is None and (type(match["end"]) is not int or match["end"] != end))
                 or not block["text"].startswith(old, start)):
             raise DomainError("replace_matches", "所选位置与查找原文不一致")
-        if old == replacement:
+        new = match["replacement"] if individual else replacement
+        if not isinstance(new, str):
+            raise DomainError("replace_text", "各处替换结果必须为文字")
+        total_written += len(new)
+        if total_written > 4_000_000:
+            raise DomainError("replace_text", "单次写入的替换文字超过四百万字符，请分批操作")
+        if old == new:
             raise DomainError("replace_text", "勾选位置的原文与替换结果相同")
-        groups[block["id"]].append((start, end, old))
+        groups[block["id"]].append((start, end, old, new))
     for previous_id, positions in groups.items():
         block = by_id[previous_id]
         original = block["text"]
         output_id = uid()
         source_cursor = output_cursor = 0
         pieces, edges = [], []
-        for start, end, old in sorted(positions):
+        for start, end, old, replacement in sorted(positions):
             if start < source_cursor:
                 raise DomainError("replace_matches", "所选范围重复或重叠")
             if start > source_cursor:

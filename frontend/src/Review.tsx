@@ -13,6 +13,8 @@ import {
 } from './components';
 import { useWorkbench } from './store';
 import EditorialProposal from './EditorialProposal';
+import ShortcutPreferences, { useShortcuts } from './ShortcutPreferences';
+import { shortcutAction } from './shortcuts';
 import type { RecordData, RevisionFocus } from './types';
 
 export default function Review({
@@ -66,6 +68,25 @@ export default function Review({
     12,
   );
   const list = useRef<HTMLDivElement>(null);
+  const shortcuts = useShortcuts('review');
+  const keys = shortcuts.prefs.enabled ? shortcuts.prefs.keys : {};
+  const reviewScope = JSON.stringify([requestId, allRequests, filter, query]);
+  const keyboardPage = useRef<{ page: number; scope: string; backwards: boolean } | null>(null);
+  useLayoutEffect(() => {
+    const visit = keyboardPage.current;
+    if (!visit || pagination.loading) return;
+    keyboardPage.current = null;
+    if (
+      !list.current ||
+      document.activeElement !== list.current ||
+      reviewScope !== visit.scope ||
+      pagination.page !== visit.page ||
+      pagination.error
+    )
+      return;
+    const cards = list.current.querySelectorAll<HTMLElement>('.proposal-card');
+    cards[visit.backwards ? cards.length - 1 : 0]?.focus();
+  }, [pagination.loading, pagination.page, pagination.items, pagination.error, reviewScope]);
   const decidedCard = useRef<{ element: HTMLElement; index: number } | null>(null);
   useLayoutEffect(() => {
     const decided = decidedCard.current;
@@ -74,7 +95,9 @@ export default function Review({
     decidedCard.current = null;
     const active = document.activeElement;
     if (active !== document.body && active !== decided.element) return;
-    const remaining = list.current.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]');
+    const remaining = list.current.querySelectorAll<HTMLElement>(
+      '.proposal-card[data-pending="true"]',
+    );
     const next = remaining[Math.min(decided.index, remaining.length - 1)];
     (next || list.current).focus();
   }, [pagination.items, pagination.loading]);
@@ -301,46 +324,60 @@ export default function Review({
         <span className="muted">{pagination.total} 条校订</span>
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
-      <p className="field-help review-shortcuts">
-        用 Tab 进入建议列表，按 J / K 切换本页待审建议。建议卡片有焦点时，按 A 接受，按 R 拒绝。
-      </p>
+      <ShortcutPreferences {...shortcuts} />
       <div
         ref={list}
         className="proposal-list"
         role="list"
         aria-label="校订建议列表"
-        aria-keyshortcuts="J K A R"
+        aria-keyshortcuts={
+          [keys.nextProposal, keys.previousProposal].filter(Boolean).join(' ').toUpperCase() ||
+          undefined
+        }
         tabIndex={0}
         onKeyDown={(event) => {
-          if (
-            event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-            event.shiftKey || event.repeat || event.nativeEvent.isComposing
-          ) return;
           const target = event.target;
-          if (!(target instanceof HTMLElement)) return;
-          if (target !== event.currentTarget && !target.matches('.proposal-card')) return;
-          const key = event.key.toLowerCase();
-          if (!['j', 'k', 'a', 'r'].includes(key)) return;
+          if (
+            !(target instanceof HTMLElement) ||
+            (target !== event.currentTarget && !target.matches('.proposal-card'))
+          )
+            return;
+          const command = shortcutAction(shortcuts.prefs, event.nativeEvent);
+          if (!command || pagination.loading || pagination.error || busy) return;
           const cards = Array.from(
-            event.currentTarget.querySelectorAll<HTMLElement>('.proposal-card[data-pending="true"]'),
+            event.currentTarget.querySelectorAll<HTMLElement>('.proposal-card'),
           );
           if (!cards.length) return;
           const current = cards.indexOf(target);
-          if (key === 'j' || key === 'k') {
+          if (command === 'nextProposal' || command === 'previousProposal') {
+            const backwards = command === 'previousProposal';
             const next =
-              current < 0
-                ? (key === 'j' ? 0 : cards.length - 1)
-                : (current + (key === 'j' ? 1 : -1) + cards.length) % cards.length;
+              current < 0 ? (backwards ? cards.length - 1 : 0) : current + (backwards ? -1 : 1);
+            const pages = Math.ceil(pagination.total / pagination.size);
             event.preventDefault();
-            cards[next].focus();
-            cards[next].scrollIntoView({ block: 'nearest' });
-          } else if ((key === 'a' || key === 'r') && current >= 0) {
+            if (pages > 1 && (next < 0 || next >= cards.length)) {
+              const page = (pagination.page + (backwards ? -1 : 1) + pages) % pages;
+              keyboardPage.current = { page, backwards, scope: reviewScope };
+              event.currentTarget.focus({ preventScroll: true });
+              pagination.setPage(page);
+            } else {
+              cards[(next + cards.length) % cards.length].focus();
+            }
+          } else if (
+            (command === 'accept' || command === 'reject') &&
+            current >= 0 &&
+            cards[current].dataset.pending === 'true'
+          ) {
             const action = cards[current].querySelector<HTMLButtonElement>(
-              `[data-review-action="${key === 'a' ? 'accept' : 'reject'}"]`,
+              `[data-review-action="${command}"]`,
             );
             if (action && !action.disabled) {
               event.preventDefault();
-              decidedCard.current = { element: cards[current], index: current };
+              decidedCard.current = {
+                element: cards[current],
+                index: cards.slice(0, current).filter((card) => card.dataset.pending === 'true')
+                  .length,
+              };
               action.click();
             }
           }
@@ -356,6 +393,9 @@ export default function Review({
             <EditorialProposal
               key={proposal.id}
               proposal={proposal}
+              decisionKeys={
+                [keys.accept, keys.reject].filter(Boolean).join(' ').toUpperCase() || undefined
+              }
               bookTitle={book?.title}
               openRevision={openRevision}
               openSource={openSource}

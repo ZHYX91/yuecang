@@ -43,7 +43,7 @@ class Workbench:
                 for table in ("jobs", "proposals")
             }
             out["event_id"] = db.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[0]
-            for generation in ("assignment_generation", "disposition_generation"):
+            for generation in ("assignment_generation", "disposition_generation", "term_generation"):
                 out[generation] = int(db.execute("SELECT value FROM meta WHERE key=?", (generation,)).fetchone()[0])
         out["settings"], out["storage"] = self.project.settings(), self.project.storage_status()
         return out

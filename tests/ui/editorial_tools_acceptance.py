@@ -83,6 +83,27 @@ def main():
         find.get_by_role("button", name="替换已勾选的 1 处").click()
         expect(page.get_by_label("编辑第 4 块", exact=True)).to_have_value("$1 明")
         expect(page.get_by_label("编辑第 5 块", exact=True)).to_have_value("风景1 明")
+        if not find.get_by_label("查找原文").is_visible():
+            find.locator("summary").click()
+        field.fill("风景(?<编号>[0-9]+)")
+        find.get_by_label("正则表达式").check()
+        find.get_by_role("button", name="查找全稿").click()
+        expect(hits).to_have_count(14)
+        find.get_by_label("在替换中使用捕获组").check()
+        replace = find.get_by_label("替换为（留空表示删除）")
+        replace.fill("第$<编号>景")
+        expect(hits.first.locator("ins")).to_have_text("第1景")
+        expect(hits.nth(1).locator("ins")).to_have_text("第2景")
+        hits.nth(0).get_by_role("checkbox").check()
+        hits.nth(1).get_by_role("checkbox").check()
+        replace.fill("$<不存在>")
+        expect(find.get_by_text("找不到捕获组", exact=False)).to_be_visible()
+        expect(find.get_by_role("button", name="替换已勾选的 0 处")).to_be_disabled()
+        replace.fill("第$<编号>景")
+        find.get_by_role("button", name="替换已勾选的 2 处").click()
+        expect(page.get_by_label("编辑第 5 块", exact=True)).to_have_value("第1景 明")
+        expect(page.get_by_label("编辑第 6 块", exact=True)).to_have_value("第2景 明")
+        expect(page.get_by_label("编辑第 7 块", exact=True)).to_have_value("风景3 明")
         page.get_by_text("章节进度与续审",exact=True).click()
         board = page.locator(".chapter-board-panel")
         expect(board).to_be_visible()
@@ -106,6 +127,32 @@ def main():
         for req in branch_requests:
             payload = client.get(args.base_url + "/api/review-requests/" + req["id"]).json()["payload"]
             assert all("开篇" not in block["text"] and "自己" not in block["text"] for block in payload["blocks"])
+        # A checkpoint can surface a change outside the visible manuscript page.
+        long_title = name + "跨页对照"
+        volume = post("/api/books", {"title":long_title})
+        initial = post(f"/api/books/{volume['id']}/assemble", {"selections":[
+            {"source_id":row["id"],"block_id":b["id"]} for b in source["blocks"]]})
+        post(f"/api/branches/{initial['branch_id']}/checkpoints",
+             {"expected_revision_id":initial["revision_id"], "name":"跨页底稿"})
+        final_block = initial["revision"]["blocks"][-1]
+        corrected = post(f"/api/branches/{initial['branch_id']}/edits", {"expected_revision_id":initial["revision_id"],
+            "operations":[{"block_id":final_block["id"],"text":final_block["text"] + "新校"}]})
+        page.reload()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name="图书与版本").click()
+        page.get_by_placeholder("搜索书名或作者").fill(long_title)
+        page.locator(".book-card").filter(has_text=long_title).click()
+        page.locator(".branch-row").first.click()
+        expect(page.get_by_label("查看修订",exact=True)).to_have_value(corrected["revision_id"])
+        page.get_by_text("检查点与单块恢复", exact=True).click()
+        page.get_by_label("对照修订", exact=True).select_option(initial["revision_id"])
+        page.get_by_text("全稿差异清单", exact=True).click()
+        inventory = page.locator(".changed-blocks")
+        expect(inventory.locator("li")).to_have_count(1)
+        inventory.get_by_role("button", name="查看第 18 块差异", exact=True).click()
+        compare = page.get_by_role("region", name="所选块逐字对照")
+        expect(compare.locator("ins")).to_have_text("新校")
+        expect(compare).to_be_focused()
+        expect(page.get_by_label("编辑第 18 块",exact=True)).to_have_value(final_block["text"] + "新校")
         assert not errors, errors
         browser.close()
     print("Passed TXT preview/import, cross-hit selective replacement, Unicode text and chapter-scoped review.")

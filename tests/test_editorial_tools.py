@@ -109,3 +109,28 @@ def test_exact_match_api_verifies_snapshot_ranges_and_preserves_literal_replacem
     assert {row["payload"]["old_text"] for row in revision["changes"]} == {"CAT", "cat"}
     wb.validate_revision(revision)
     assert submit([second]).status_code == 409
+
+
+def test_individual_replacements_are_atomic_and_retain_the_source_between_hits(tmp_path):
+    app = create_app(tmp_path / "p", start_worker=False)
+    wb = app.state.workbench
+    path = tmp_path / "分组.txt"
+    path.write_text("😀甲12、乙3。", encoding="utf-8")
+    source = wb.source(wb.import_file(path)["source_id"])
+    draft = wb.assemble(wb.create_book("分组")["id"], [{"source_id":source["id"],"block_id":source["blocks"][0]["id"]}])
+    base, branch = draft["revision_id"], draft["branch_id"]
+    bid = draft["revision"]["blocks"][0]["id"]
+    client = TestClient(app)
+    client.headers["X-Yuecang-CSRF"] = client.get("/api/session").json()["csrf_token"]
+    hits = [{"block_id":bid,"start":1,"end":4,"old_text":"甲12","replacement":"12甲"},
+            {"block_id":bid,"start":5,"end":7,"old_text":"乙3","replacement":"3乙"}]
+    def post(matches, **extra):
+        return client.post(f"/api/branches/{branch}/replace-matches", json={"expected_revision_id":base, "matches":matches, **extra})
+    assert post([hits[0], {**hits[1], "old_text":"乙4"}]).status_code == 400
+    assert post(hits, replacement="混用").status_code == 400
+    assert wb.project.row("branches",branch)["head_revision_id"] == base
+    saved = post(hits).json()["revision"]
+    assert saved["blocks"][0]["text"] == "😀12甲、3乙。"
+    assert len(saved["changes"]) == 2
+    wb.validate_revision(saved)
+    assert post(hits).status_code == 409
