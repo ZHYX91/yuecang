@@ -59,8 +59,8 @@ def test_budget_stale_and_reject(library):
     wb.project.save_settings({"ai": {"token_budget": 20000}})
     request = review.create(draft["revision_id"])
     result = review.receive(request["id"], response_for(request))
-    block = draft["revision"]["blocks"][0]
-    wb.edit(draft["branch_id"], draft["revision_id"], [{"block_id": block["id"], "text": "changed"}])
+    target = response_for(request)["corrections"][0]["block_id"]
+    wb.edit(draft["branch_id"], draft["revision_id"], [{"block_id": target, "text": "changed"}])
     with pytest.raises(DomainError, match="变化"):
         review.decide(result["proposal_ids"][0], "accept")
     assert review.decide(result["proposal_ids"][0], "reject")["state"] == "rejected"
@@ -230,7 +230,7 @@ def test_wrong_slice_target_or_evidence_is_rejected(tmp_path, bad):
     assert not wb.state()["proposals"]
 
 
-def test_batch_rebase_refuses_human_change_and_different_frozen_base(tmp_path):
+def test_batch_rebase_accepts_independent_changes_from_different_bases(tmp_path):
     wb, _, _, draft = synthetic_long_book(tmp_path, ["甲😀乙丙丁。" * 1200])
     review = ReviewService(wb)
     group = review.create(draft["revision_id"])
@@ -241,15 +241,14 @@ def test_batch_rebase_refuses_human_change_and_different_frozen_base(tmp_path):
     newer = review.create(edited["revision_id"])
     pn = review.receive(newer["id"], slice_response(newer, "新", relative=10))["proposal_ids"][0]
     newer_edit = review.decide(pn, "accept")
-    with pytest.raises(DomainError) as conflict:
-        review.decide(p2, "accept")
-    assert conflict.value.status == 409
-    wb.select_revision(draft["branch_id"], newer_edit["revision_id"], edited["revision_id"])
-    block = edited["revision"]["blocks"][0]
-    wb.edit(draft["branch_id"], edited["revision_id"], [{"block_id": block["id"], "start": 30, "end": 31, "text": "人"}])
-    with pytest.raises(DomainError) as conflict:
-        review.decide(p2, "accept")
-    assert conflict.value.status == 409
+    assert not review.detail(p2)["stale"]
+    block = newer_edit["revision"]["blocks"][0]
+    human = wb.edit(draft["branch_id"], newer_edit["revision_id"], [
+        {"block_id": block["id"], "start": 30, "end": 31, "text": "人"}])
+    final = review.decide(p2, "accept", expected_revision_id=human["revision_id"])
+    assert final["revision"]["blocks"][0]["text"][30] == "人"
+    assert review.detail(p2)["applied"]["start"] >= last["payload"]["blocks"][0]["start"]
+    wb.validate_revision(final["revision"])
 
 
 def test_budget_failure_is_atomic_and_rechecked_before_http(library):

@@ -1,0 +1,261 @@
+"""Exercise original writing and background polish in a fresh, running test project."""
+import argparse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from threading import Event, Thread
+from urllib.parse import urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+
+FIRST = "他走得很快，很快就到了门口。"
+SECOND = "夜里，屋檐上的雨还在落。"
+OLD = "走得很快，很快就到了"
+NEW = "快步走到"
+
+
+@contextmanager
+def local_model():
+    first_received, release_first, second_received = Event(), Event(), Event()
+    payloads = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            envelope = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.path == "/v1/chat/completions" and envelope["model"] == "synthetic-writing"
+            assert self.headers.get("Idempotency-Key") and self.headers.get("Authorization") is None
+            payload = json.loads(envelope["messages"][-1]["content"])
+            payloads.append(payload)
+            block, = payload["blocks"]
+            assert payload["trigger"] == "writing" and payload["mode"] == "polish"
+            assert payload["sources"] == [] and payload["metadata"] == {}
+            if block["text"] == FIRST:
+                first_received.set()
+                assert release_first.wait(45), "The author should be able to save the next paragraph while waiting."
+                suggestions = [(OLD, NEW, "删去重复的措辞。")]
+            elif block["text"] == SECOND:
+                suggestions = [("屋檐上", "檐上", "精简措辞。"), ("还在落", "落个不停", "调整节奏。")]
+                second_received.set()
+            else:
+                raise AssertionError("Only the author's newly saved paragraph should be submitted.")
+            corrections = []
+            for old, new, reason in suggestions:
+                start = block["start"] + block["text"].index(old)
+                corrections.append({"block_id": block["id"], "start": start, "end": start + len(old),
+                                    "old_text": old, "new_text": new, "reason": reason, "evidence": []})
+            result = json.dumps({"corrections": corrections, "observations": []}, ensure_ascii=False)
+            data = json.dumps({"choices": [{"message": {"content": result}}]}, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield (f"http://127.0.0.1:{server.server_port}/v1/chat/completions", payloads,
+                   first_received, release_first, second_received)
+        finally:
+            release_first.set()
+            server.shutdown()
+            thread.join()
+
+
+def exercise(page, base, model):
+    endpoint, payloads, first_received, release_first, second_received = model
+    page_errors = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    client = page.context.request
+    assert client.get(base + "/api/session").ok
+    page.goto(base)
+
+    def get(path):
+        response = client.get(base + path)
+        assert response.ok, response.text()
+        return response.json()
+
+    def clicked_post(button, path):
+        with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == path) as result:
+            button.click()
+        response = result.value
+        assert response.ok, response.text()
+        return response.json()
+
+    def navigate(name):
+        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=name, exact=True).click()
+
+    # This acceptance test owns its disposable provider settings and manuscript.
+    assert get("/api/state")["totals"]["books"] == 0, "Use a fresh test project."
+    navigate("项目设置")
+    page.get_by_label("服务地址", exact=True).fill(endpoint)
+    page.get_by_label("模型名称", exact=True).fill("synthetic-writing")
+    clicked_post(page.get_by_role("button", name="保存模型设置"), "/api/settings")
+    navigate("图书与版本")
+    page.get_by_role("button", name="新建原创稿", exact=True).click()
+    page.get_by_label("书名", exact=True).fill("雨声")
+    page.get_by_label("作者", exact=True).fill("合成作者")
+    book = clicked_post(page.get_by_role("button", name="开始写作"), "/api/originals")
+    branch = "/api/branches/" + book["branch_id"]
+
+    def head():
+        return get("/api/revisions/" + get(branch)["head_revision_id"])
+
+    root = head()
+    assert root["metadata"]["writing_mode"] == "original" and root["blocks"] == []
+    switch = page.get_by_role("checkbox", name="边写边润色", exact=True)
+    expect(switch).not_to_be_checked()
+    switch.check()
+    first_input = page.get_by_label("第一个正文块", exact=True)
+    first_input.fill(FIRST)
+    before = get("/api/state")
+    assert not before["jobs"] and not before["review_requests"] and not payloads
+    first = clicked_post(page.get_by_role("button", name="添加正文块"), branch + "/structure")
+    assert first_received.wait(30), "The provider did not receive the saved paragraph."
+
+    append = page.get_by_role("textbox", name="写下一段", exact=True)
+    append.fill(SECOND)
+    second = clicked_post(page.get_by_role("button", name="保存新段落"), branch + "/structure")
+    assert first["revision_id"] != second["revision_id"]
+    assert [b["text"] for b in head()["blocks"]] == [FIRST, SECOND]
+    assert payloads[0]["revision_id"] == first["revision_id"]
+    unsaved = "手边的这段文字尚未保存。"
+    append.fill(unsaved)
+    release_first.set()
+
+    row = page.get_by_role("article").filter(has=page.get_by_label("编辑第 1 块", exact=True))
+    expect(row).to_contain_text("作者自写 · 合成作者")
+    suggestion = row.get_by_label("段落润色建议", exact=True)
+    expect(suggestion).to_contain_text(OLD, timeout=40000)
+    expect(suggestion).to_contain_text(NEW)
+    expect(page.get_by_label("编辑第 1 块", exact=True)).to_have_value(FIRST)
+    expect(page.get_by_label("编辑第 2 块", exact=True)).to_have_value(SECOND)
+    expect(append).to_have_value(unsaved)
+    accept = suggestion.get_by_role("button", name="采纳", exact=True)
+    expect(accept).to_be_disabled()
+    append.fill("")
+    assert second_received.wait(30), "The second save should submit only the second paragraph."
+    def proposal_for(old):
+        matches = [p for p in get("/api/state")["proposals"] if p["operations"][0]["old_text"] == old]
+        proposal, = matches
+        return proposal
+
+    proposal = proposal_for(OLD)
+    assert proposal["revision_id"] == first["revision_id"] and proposal["state"] == "pending"
+    clicked_post(accept, f"/api/proposals/{proposal['id']}/decide")
+    polished = FIRST.replace(OLD, NEW)
+    expect(page.get_by_label("编辑第 1 块", exact=True)).to_have_value(polished)
+    expect(suggestion).to_have_count(0)
+    accepted = head()
+    assert accepted["parent_id"] == second["revision_id"]
+    assert [b["text"] for b in accepted["blocks"]] == [polished, SECOND]
+    assert get("/api/revisions/" + first["revision_id"])["blocks"][0]["text"] == FIRST
+    basis = accepted["changes"][0]["payload"]["manuscript_basis"]
+    assert basis["revision_id"] == first["revision_id"] and basis["block_id"] == payloads[0]["blocks"][0]["id"]
+
+    # New text before both reviewed spans moves the ranges by Unicode code points.
+    switch.uncheck()
+    second_input = page.get_by_label("编辑第 2 块", exact=True)
+    second_row = page.get_by_role("article").filter(has=second_input)
+    location = second_row.get_by_label("段落润色建议").filter(has_text="精简措辞")
+    rhythm = second_row.get_by_label("段落润色建议").filter(has_text="调整节奏")
+    expect(location).to_be_visible()
+    expect(rhythm).to_be_visible()
+    prefix = "🌧那天，"
+    second_input.fill(prefix + SECOND)
+    clicked_post(page.get_by_role("button", name="保存修改", exact=False), branch + "/edits")
+    expect(second_input).to_have_value(prefix + SECOND)
+    location.get_by_role("button", name="调整后采纳").click()
+    replacement = location.get_by_role("textbox", name="调整建议文字")
+    replacement.fill("院檐上")
+    location_id = proposal_for("屋檐上")["id"]
+    clicked_post(location.get_by_role("button", name="保存并采纳"), f"/api/proposals/{location_id}/decide")
+    adjusted = head()
+    expect(second_input).to_have_value(prefix + SECOND.replace("屋檐上", "院檐上"))
+    assert adjusted["changes"][0]["actor"] == "user-adjusted-ai"
+    assert adjusted["changes"][0]["payload"]["manuscript_basis"]["revision_id"] == second["revision_id"]
+
+    # The author edits across the other pending span. Stale advice can still be dismissed.
+    new_second = prefix + SECOND.replace("屋檐上", "院檐上").replace("还在落", "停了")
+    second_input.fill(new_second)
+    clicked_post(page.get_by_role("button", name="保存修改", exact=False), branch + "/edits")
+    expect(rhythm).to_contain_text("原句已改变")
+    expect(rhythm.get_by_role("button", name="采纳", exact=True)).to_be_disabled()
+    before_reject = head()["id"]
+    rejected_id = proposal_for("还在落")["id"]
+    clicked_post(rhythm.get_by_role("button", name="驳回"), f"/api/proposals/{rejected_id}/decide")
+    expect(rhythm).to_have_count(0)
+    assert head()["id"] == before_reject and proposal_for("还在落")["state"] == "rejected"
+
+    third = "他把门推开。"
+    append.fill(third)
+    clicked_post(page.get_by_role("button", name="保存新段落"), branch + "/structure")
+    expect(page.get_by_label("编辑第 3 块", exact=True)).to_have_value(third)
+    state = get("/api/state")
+    assert len([job for job in state["jobs"] if job["kind"] == "writing_polish"]) == 2
+    assert len(state["review_requests"]) == len(payloads) == 2
+    assert not state["sources"] and not page_errors
+
+    # Reconfiguring the service while typing must revoke automatic sends to the new model.
+    switch.check()
+    local_only = "作者保留在本页的另一段草稿。"
+    append.fill(local_only)
+    navigate("项目设置")
+    page.get_by_label("模型名称", exact=True).fill("another-model")
+    clicked_post(page.get_by_role("button", name="保存模型设置"), "/api/settings")
+    navigate("整理工作台")
+    expect(switch).not_to_be_checked()
+    expect(append).to_have_value(local_only)
+
+    # A second browser saves to the same branch. The old tab must keep the text
+    # available to copy and block navigation until the author explicitly discards it.
+    other = page.context.browser.new_context()
+    try:
+        other_page = other.new_page()
+        other_page.goto(base)
+        nav = other_page.get_by_role("navigation", name="工作台导航")
+        nav.get_by_role("button", name="图书与版本", exact=True).click()
+        other_page.locator(".book-card").filter(has_text="雨声").click()
+        other_page.locator(".branch-row").first.click()
+        other_page.get_by_role("textbox", name="写下一段").fill("另一窗口保存的段落。")
+        other_page.get_by_role("button", name="保存新段落").click()
+        expect(other_page.get_by_label("编辑第 4 块", exact=True)).to_have_value("另一窗口保存的段落。")
+        expect(page.get_by_role("button", name="查看当前稿")).to_be_disabled(timeout=20000)
+        expect(page.get_by_role("button", name="恢复此修订")).to_be_disabled()
+        expect(append).to_have_value(local_only)
+        expect(page.get_by_role("button", name="保存新段落")).to_be_disabled()
+        page.get_by_role("button", name="放弃本次修改").click()
+        page.get_by_role("button", name="查看当前稿").click()
+        expect(page.get_by_label("编辑第 4 块", exact=True)).to_have_value("另一窗口保存的段落。")
+        assert len(get("/api/state")["review_requests"]) == len(payloads) == 2
+    finally:
+        other.close()
+
+    # The thirteenth paragraph crosses a page boundary. Appending should reveal
+    # it even when a different paragraph was the last saved reading position.
+    for number in range(5, 14):
+        text = f"作者写下的第 {number} 段。"
+        append.fill(text)
+        clicked_post(page.get_by_role("button", name="保存新段落"), branch + "/structure")
+        expect(page.get_by_label(f"编辑第 {number} 块", exact=True)).to_have_value(text)
+    expect(page.get_by_role("navigation", name="整理稿阅读导航")).to_contain_text("13 / 13")
+    assert len(head()["blocks"]) == 13 and not page_errors
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--browser", required=True)
+    args = parser.parse_args()
+    with local_model() as provider, sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=args.browser)
+        try:
+            exercise(browser.new_page(), args.base_url.rstrip("/"), provider)
+        finally:
+            browser.close()
+    print("Passed original writing during a pending HTTP polish, inline acceptance, opt-out and frozen manuscript basis.")

@@ -174,7 +174,7 @@ def _insert_source(wb, revision, source):
 
 
 def apply_structure(wb, branch_id, expected_revision_id, operation, *, actor="user", request_id=None,
-                    proposal_id=None, evidence=None, compact=False):
+                    proposal_id=None, evidence=None, compact=False, auto_polish=None):
     branch = wb.project.row("branches", branch_id)
     if branch["head_revision_id"] != expected_revision_id:
         raise DomainError("revision_conflict", "整理稿已变化，请刷新后重做结构编辑", 409)
@@ -233,7 +233,7 @@ def apply_structure(wb, branch_id, expected_revision_id, operation, *, actor="us
             block = _paragraph(text, [_authored(record, actor, 0, len(text))])
         record["output_block"] = block["id"]
         blocks.insert(before, block)
-    return wb._commit_edits(branch, revision, blocks, [record], actor, request_id, proposal_id, precondition=check, compact=compact)
+    return wb._commit_edits(branch, revision, blocks, [record], actor, request_id, proposal_id, precondition=check, compact=compact, auto_polish=auto_polish)
 
 
 def validate_authored(change, originals, positions, block, edge, output):

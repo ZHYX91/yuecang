@@ -29,6 +29,7 @@ import {
   type ReviewMode,
 } from './editorial';
 import './editorial.css';
+import { WritingSuggestion, WritingToggle, useWritingSuggestions } from './WritingAssistant';
 import RevisionAdvanced from './RevisionAdvanced';
 import RevisionHistory from './RevisionHistory';
 
@@ -61,6 +62,8 @@ export default function RevisionEditor({
   const [chapter, setChapter] = useState({ id: '', title: '' });
   const [checked, setChecked] = useState<{ id: string; number: number; length: number }[]>([]);
   const checkedIds = useMemo(() => checked.map(b => b.id), [checked]);
+  const [writingConsent, setWritingConsent] = useState<string | null>(null);
+  const appended = useRef<{ revision: string; index: number } | null>(null);
   const [emptyText, setEmptyText] = useState('');
   const [emptySource, setEmptySource] = useState('');
   const emptySelection = selections.find((s) => spanKey(s) === emptySource);
@@ -103,14 +106,14 @@ export default function RevisionEditor({
   }, [revisionId]);
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
-      if (Object.keys(edits).length || advancedDirty) {
+      if (Object.keys(edits).length || emptyText || advancedDirty) {
         event.preventDefault();
         event.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [edits, advancedDirty]);
+  }, [edits, emptyText, advancedDirty]);
   const bookId = revision?.book_id;
   const branches = useCollection(
     'branches',
@@ -155,6 +158,11 @@ export default function RevisionEditor({
     selectRevision(id, target);
   };
   const isHead = !!branch && branch.head_revision_id === revisionId;
+  const config = state.settings.ai || {};
+  const consentKey = JSON.stringify([branch?.id, config.endpoint, config.model]);
+  const writingEnabled = !!config.configured && writingConsent === consentKey;
+  const polishOption = writingEnabled ? { auto_polish: { endpoint: config.endpoint, model: config.model } } : {};
+  const suggestions = useWritingSuggestions(revisionId, isHead ? branch!.id : '', blocks.map(b => b.id).join(','));
   const reading = blocks.find(b => b.id === readingId) || blocks[0];
   const readingIndex = reading ? offset + blocks.indexOf(reading) : -1;
   const sourceRange = reading && edits[reading.id] === undefined && range?.blockId === reading.id
@@ -174,6 +182,12 @@ export default function RevisionEditor({
     if (restored.current === key) return;
     restored.current = key;
     if (focus) return;
+    const target = appended.current;
+    if (target?.revision === revision.id) {
+      appended.current = null;
+      setJump({ blockId: '', index: target.index, reading: true });
+      return;
+    }
     const blockId = savedReading(branch.id);
     if (blockId) setJump({ blockId });
   }, [revision, branch?.id, focus]);
@@ -222,20 +236,35 @@ export default function RevisionEditor({
     (scope === 'chapter' && !!chapter.id) ||
     (scope === 'selected' && selectionValid) ||
     (scope === 'blocks' && checked.length > 0);
-  const dirty = Object.keys(edits).length;
+  const textDirty = Object.keys(edits).length;
+  const dirty = textDirty + Number(!!emptyText);
   useEffect(() => {
     setHasUnsavedEdits(dirty > 0 || advancedDirty);
     return () => setHasUnsavedEdits(false);
   }, [dirty, advancedDirty, setHasUnsavedEdits]);
+  const reportPolish = (result: RecordData) => {
+    const status = result.auto_polish?.status;
+    if (status === 'queued') notify('已保存，后台正在准备润色。你可以继续写作。');
+    if (status === 'provider_changed') {
+      setWritingConsent(null);
+      notify('已保存。模型设置已变更，请确认服务后重新开启润色。');
+    }
+    if (status === 'no_paragraphs') notify('已保存。本次修改没有可润色的普通正文段落。');
+  };
   const save = async () => {
     if (!revision || !branch) return;
+    if (emptyText && !textDirty) {
+      await applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText });
+      return;
+    }
     const operations = Object.entries(edits).map(([id, edit]) => ({
       block_id: id, ...changedRange(edit.original, edit.text),
     }));
     const result = await run('修改已保存为新修订，原有版本仍可查看。', () =>
-      post(`/api/branches/${branch.id}/edits?compact=true`, { expected_revision_id: revisionId, operations }),
+      post(`/api/branches/${branch.id}/edits?compact=true`, { expected_revision_id: revisionId, operations, ...polishOption }),
     );
     if (result) {
+      reportPolish(result);
       setEdits({});
       const next = result.revision_id || result.revision?.id || result.id;
       if (next) selectRevision(next);
@@ -243,11 +272,16 @@ export default function RevisionEditor({
     }
   };
   const applyStructure = async (operation: RecordData) => {
-    if (!isHead || !branch || dirty || advancedDirty) return false;
+    const addingDraft = operation.type === 'insert_block' && operation.before_block_id === null && operation.text === emptyText;
+    if (!isHead || !branch || textDirty || (emptyText && !addingDraft) || advancedDirty) return false;
     const result = await run('块结构已保存为新修订。', () =>
-      post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation }),
+      post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation, ...(operation.type === 'insert_block' && polishOption) }),
     );
-    if (result?.revision_id) selectRevision(result.revision_id);
+    if (result?.revision_id) {
+      reportPolish(result);
+      if (addingDraft) appended.current = { revision: result.revision_id, index: total };
+      selectRevision(result.revision_id);
+    }
     return !!result;
   };
   const requestReview = async () => {
@@ -427,21 +461,25 @@ export default function RevisionEditor({
           </button>
         </div>
       </div>
+      {isHead && <WritingToggle config={config} enabled={writingEnabled}
+        toggle={on => setWritingConsent(on ? consentKey : null)} />}
       {!isHead && (
         <div className="inline-banner">
           <span>
-            {branch ? '正在查看历史修订，内容为只读。' : '请选择整理分支，查看当前稿或恢复此修订。'}
+            {dirty || advancedDirty
+              ? '当前稿已在别处更新。未保存的文字仍在本页，可先复制，再放弃本次修改并查看当前稿。'
+              : branch ? '正在查看历史修订，内容为只读。' : '请选择整理分支，查看当前稿或恢复此修订。'}
           </span>
           <button
             className="button small"
-            disabled={!branch}
+            disabled={!branch || !!dirty || advancedDirty}
             onClick={() => branch && selectHistory(branch.head_revision_id)}
           >
             查看当前稿
           </button>
           <button
             className="button small"
-            disabled={busy > 0 || !branch}
+            disabled={busy > 0 || !branch || !!dirty || advancedDirty}
             onClick={async () => {
               const result = await run('已切换分支当前修订。', () =>
                 post(`/api/branches/${branch!.id}/select`, {
@@ -463,6 +501,7 @@ export default function RevisionEditor({
             className="text-button"
             onClick={() => {
               setEdits({});
+              setEmptyText('');
               notify('已放弃本次未保存修改。');
             }}
           >
@@ -611,15 +650,15 @@ export default function RevisionEditor({
           </button>
         </div>
       )}
-      {!total && isHead && (
+      {!total && (isHead || !!emptyText) && (
         <div className="editorial-operation">
           <label>
             第一个正文块
-            <textarea value={emptyText} onChange={(e) => setEmptyText(e.target.value)} />
+            <textarea readOnly={!isHead || busy > 0 || advancedDirty} value={emptyText} onChange={(e) => setEmptyText(e.target.value)} />
           </label>
           <button
             className="button small"
-            disabled={!emptyText || busy > 0}
+            disabled={!isHead || !emptyText || advancedDirty || busy > 0}
             onClick={() =>
               void applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText })
             }
@@ -641,7 +680,7 @@ export default function RevisionEditor({
               </label>
               <button
                 className="button small"
-                disabled={!emptySelection || busy > 0}
+                disabled={!isHead || !emptySelection || !!dirty || busy > 0}
                 onClick={() =>
                   void applyStructure({
                     type: 'insert_source',
@@ -703,7 +742,7 @@ export default function RevisionEditor({
                 fields.current[block.id] = el;
               }}
               onFocus={() => rememberReading(branch?.id, block.id)}
-              readOnly={!isHead || advancedDirty}
+              readOnly={!isHead || busy > 0 || !!emptyText || advancedDirty}
               onSelect={(e) => {
                 const el = e.currentTarget,
                   text = edits[block.id]?.text ?? textOf(block);
@@ -756,8 +795,11 @@ export default function RevisionEditor({
                 />
               </div>
             )}
+            {suggestions.items.filter(item => item.block_id === block.id).map(item =>
+              <WritingSuggestion key={item.id} item={item} revisionId={revisionId}
+                disabled={!!dirty || advancedDirty} open={selectHistory} />)}
             <BlockChanges changes={data?.changes || []} blockId={block.id} />
-            <Provenance block={block} editions={revision.metadata?.source_editions} />
+            <Provenance block={block} metadata={revision.metadata} />
           </article>
         ))}
       </div>
@@ -767,6 +809,17 @@ export default function RevisionEditor({
         selection={sourceRange} dirty={edits[reading.id] !== undefined}
         canLocate={id => edits[id] === undefined} onLocate={setJump} />}
       </ReadingNavigation>
+      {suggestions.error && <Issues issues={[suggestions.error]} />}
+      {suggestions.total > 40 && <Pager page={Math.floor(suggestions.offset / 40)} total={suggestions.total}
+        size={40} onChange={n => suggestions.setOffset(n * 40)} />}
+      {(isHead || !!emptyText) && total > 0 && revision.metadata?.writing_mode === 'original' && (
+        <div className="editorial-operation">
+          <label>写下一段<textarea value={emptyText} readOnly={!isHead || busy > 0 || !!textDirty || advancedDirty}
+            onChange={event => setEmptyText(event.target.value)} /></label>
+          <button className="button small" disabled={!isHead || !emptyText || busy > 0 || !!textDirty || advancedDirty}
+            onClick={() => void save()}>保存新段落</button>
+        </div>
+      )}
       <Pager
         page={page}
         total={total}
@@ -776,7 +829,7 @@ export default function RevisionEditor({
     </div>
   );
 }
-function Provenance({ block, editions }: { block: RecordData; editions?: RecordData }) {
+function Provenance({ block, metadata }: { block: RecordData; metadata?: RecordData }) {
   const edges =
     block.provenance ||
     block.sources ||
@@ -788,21 +841,29 @@ function Provenance({ block, editions }: { block: RecordData; editions?: RecordD
   return (
     <div className="provenance">
       {list.length ? (
-        list.map((edge: any, index: number) => (
-          <span key={index} title={JSON.stringify(edge)}>
-            {edge.kind === 'edit' ||
-            edge.kind === 'authored' ||
-            edge.operation === 'edit' ||
-            edge.type === 'manual'
-              ? actorLabel(edge.actor, edge.creative)
-              : '来源'}{' '}
-            ·{' '}
-            {edge.source_name || shortId(edge.source_id || edge.source?.source_id || edge.block_id)}
-            {(edge.start ?? edge.source?.start) !== undefined
-              ? ` / ${edge.start ?? edge.source?.start}–${edge.end ?? edge.source?.end}`
-              : ''}
-          </span>
-        ))
+        list.map((edge: any, index: number) => {
+          if (metadata?.writing_mode === 'original' && edge.actor === 'user' && edge.kind === 'authored') {
+            return <span key={index} title={JSON.stringify(edge)}>
+              作者自写{metadata.author && ` · ${metadata.author}`}
+              {` · 字符 ${edge.output_start}–${edge.output_end}`}
+            </span>;
+          }
+          return (
+            <span key={index} title={JSON.stringify(edge)}>
+              {edge.kind === 'edit' ||
+              edge.kind === 'authored' ||
+              edge.operation === 'edit' ||
+              edge.type === 'manual'
+                ? actorLabel(edge.actor, edge.creative)
+                : '来源'}{' '}
+              ·{' '}
+              {edge.source_name || shortId(edge.source_id || edge.source?.source_id || edge.block_id)}
+              {(edge.start ?? edge.source?.start) !== undefined
+                ? ` / ${edge.start ?? edge.source?.start}–${edge.end ?? edge.source?.end}`
+                : ''}
+            </span>
+          );
+        })
       ) : (
         <span>此内容的来源信息请查看修订记录</span>
       )}
@@ -813,7 +874,7 @@ function Provenance({ block, editions }: { block: RecordData; editions?: RecordD
             <p
               key={`${range.source_id}:${range.block_id}:${range.start}:${range.end}:${range.edition_id}`}
             >
-              {editions?.[range.edition_id]?.label || shortId(range.edition_id)} · 来源{' '}
+              {metadata?.source_editions?.[range.edition_id]?.label || shortId(range.edition_id)} · 来源{' '}
               {shortId(range.source_id)} · 块 {shortId(range.block_id)} · 字符 {range.start}–
               {range.end}
             </p>

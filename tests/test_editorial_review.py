@@ -128,12 +128,12 @@ def test_chapter_scope_local_rereview_and_stale_detail(tmp_path):
     t = req["payload"]["blocks"][-1]
     pid = review.receive(req["id"], {"corrections":[correction(t, 0, 1, "丙", proof(req))]})["proposal_ids"][0]
     assert client.get("/api/proposals/" + pid + "/detail").json()["context"]["old_text"] == "乙"
-    edited = wb.edit(draft["branch_id"], draft["revision_id"], [{"block_id": t["id"], "start": 1,"end": 2,"text": "节"}])
+    edited = wb.edit(draft["branch_id"], draft["revision_id"], [{"block_id": t["id"], "start": 0,"end": 1,"text": "节"}])
     assert review.detail(pid)["stale"]
     data = review_progress(wb, edited["revision_id"])
     c1,c2 = data["chapters"]
     assert c1["status"] == "unreviewed" and c2["status"] == "stale"
-    assert c2["remaining_ranges"] == [{"block_id": edited["revision"]["blocks"][-1]["id"], "start":0, "end":2}]
+    assert c2["remaining_ranges"] == [{"block_id": edited["revision"]["blocks"][-1]["id"], "start":0, "end":1}]
     review.decide(pid, "reject")
     again = review.create(edited["revision_id"], ranges=c2["remaining_ranges"])
     review.receive(again["id"], {"corrections": []})
@@ -183,21 +183,21 @@ def test_split_cannot_consume_newline_outside_selected_range(tmp_path):
         review.receive(req["id"], {"corrections": [], "structures": [split]})
 
 
-def test_stale_pending_proposal_in_untouched_chapter_can_be_locally_reviewed(tmp_path):
+def test_untouched_chapter_keeps_waiting_then_applicable_proposal(tmp_path):
     wb, review, draft = book(tmp_path, "第一章 晨\n风。\n\n第二章 暮\n今晚下雨。")
     req = review.create(draft["revision_id"])
     target = req["payload"]["blocks"][-1]
-    pid = review.receive(req["id"], {"corrections": [correction(target, 3, 4, "雪", proof(req))]})["proposal_ids"][0]
     changed = wb.edit(draft["branch_id"], draft["revision_id"], [
         {"block_id": req["payload"]["blocks"][1]["id"], "start": 0, "end": 1, "text": "冷风"}])
     chapter = review_progress(wb, changed["revision_id"])["chapters"][1]
-    assert chapter["remaining_ranges"] == [{"block_id": target["id"], "start": 3, "end": 4}]
-    again = review.create(changed["revision_id"], ranges=chapter["remaining_ranges"])
-    review.receive(again["id"], {"corrections": []})
+    assert chapter["status"] == "waiting" and chapter["pending_request_id"] == req["id"]
+    pid = review.receive(req["id"], {"corrections": [correction(target, 3, 4, "雪", proof(req))]})["proposal_ids"][0]
     chapter = review_progress(wb, changed["revision_id"])["chapters"][1]
-    assert chapter["stale_proposal_ids"] == [pid] and not chapter["remaining_ranges"]
-    review.decide(pid, "reject")
-    assert review_progress(wb, changed["revision_id"])["chapters"][1]["status"] == "complete"
+    assert chapter["pending_proposal_ids"] == [pid] and not chapter["remaining_ranges"]
+    assert not review.detail(pid)["stale"]
+    final = review.decide(pid, "accept")
+    assert final["revision"]["blocks"][-1]["text"] == "今晚下雪。"
+    assert review_progress(wb, final["revision_id"])["chapters"][1]["status"] == "complete"
 
 
 def test_removed_block_keeps_frozen_high_risk_proposal_accessible(tmp_path):
@@ -234,3 +234,86 @@ def test_ai_review_points_to_protected_spelling_in_frozen_original(tmp_path):
     remove_term(wb, branch, base, saved["id"])
     assert review.detail(pid)["protected_spellings"] == []
     assert wb.revision(base)["blocks"][0]["text"] == "😀通塟名。"
+
+
+@pytest.mark.parametrize(("mode", "start", "end", "replacement"), [
+    ("polish", 1, 4, "细雨"), ("condense", 4, 7, ""), ("polish", 8, 8, "！")
+])
+def test_saved_writing_supplies_evidence_without_sending_book_sources(tmp_path, monkeypatch, mode, start, end, replacement):
+    from yuecang.application.source_witnesses import source_anchors
+    from yuecang.storage.project import digest
+
+    wb, review, imported = book(tmp_path, "不应随创作稿送出的参考资料。")
+    created = wb.create_original(book_id=imported["revision"]["book_id"])
+    original = "😀毛毛雨慢慢地落"
+    saved = wb.edit_structure(created["branch_id"], created["revision_id"],
+                              {"type": "insert_block", "before_block_id": None, "text": original})
+    block, = saved["revision"]["blocks"]
+
+    def unexpected_sources(*args):
+        pytest.fail("An original writing request must not read any book source")
+
+    monkeypatch.setattr(review.evidence_cache, "get", unexpected_sources)
+    req = review.create(saved["revision_id"], mode=mode, ranges=[{"block_id": block["id"], "start": 1, "end": 8}])
+    payload = req["payload"]
+    assert payload["sources"] == [] and payload["metadata"] == {}
+    target, = payload["blocks"]
+    assert target["readonly_before"] == "😀" and target["text"] == original[1:]
+    corrected = correction(target, start, end, replacement, [])
+    pid, = review.receive(req["id"], {"corrections": [corrected]})["proposal_ids"]
+    detail = review.detail(pid)
+    a, b = (7, 8) if start == end else (start, end)
+    basis = {"revision_id": saved["revision_id"], "block_id": block["id"], "start": a, "end": b,
+             "text_sha256": digest(original[a:b].encode())}
+    op, = detail["proposal"]["operations"]
+    assert detail["manuscript_basis"] == {**basis, "text": original[a:b]}
+    assert op["review_mode"] == mode and not detail["creative"] and detail["evidence"] == []
+    accepted = review.decide(pid, "accept")["revision"]
+    updated, = accepted["blocks"]
+    assert updated["text"] == original[:start] + replacement + original[end:]
+    change, = accepted["changes"]
+    assert change["actor"] == "ai-approved" and change["payload"]["manuscript_basis"] == basis
+    if replacement:
+        edge, = (edge for edge in updated["provenance"] if edge["kind"] == "edit")
+        assert edge["manuscript_basis"] == basis and edge["evidence"] == []
+    assert source_anchors(wb, accepted["id"], updated["id"]) == []
+    wb.validate_revision(accepted)
+
+
+def test_manuscript_only_edits_cannot_introduce_quantities_or_forge_evidence(tmp_path):
+    wb, review, draft = book(tmp_path, "😀气温3.5度，雨水很多。")
+    base = draft["revision_id"]
+    req = review.create(base, mode="polish", ranges=[
+        {"block_id": draft["revision"]["blocks"][0]["id"], "start": 4, "end": 11}])
+    target, = req["payload"]["blocks"]
+    # Removing a decimal point changes the value even though the edit contains no digits.
+    fix = correction(target, 4, 5, "", [])
+    with pytest.raises(DomainError, match="数值"):
+        review.receive(req["id"], {"corrections": [fix]})
+    same_text = correction(target, 7, 8, "。", [])
+    with pytest.raises(DomainError, match="字段"):
+        review.receive(req["id"], {"corrections": [{**same_text, "manuscript_basis": {}}]})
+    with pytest.raises(DomainError, match="来源范围"):
+        review.receive(req["id"], {"corrections": [{**same_text, "evidence": [
+            {"source_id": "fake", "block_id": "fake", "start": 0, "end": 1}]}]})
+    # Legacy assembled books can use the submitted passage for wording; numeric corrections
+    # remain available if the request supplies a valid external witness.
+    pid, = review.receive(req["id"], {"corrections": [same_text]})["proposal_ids"]
+    assert review.detail(pid)["manuscript_basis"]["text"] == "，"
+    sourced = review.create(base, mode="polish")
+    full, = sourced["payload"]["blocks"]
+    numeric = correction(full, 4, 5, "", proof(sourced))
+    pid, = review.receive(sourced["id"], {"corrections": [numeric]})["proposal_ids"]
+    detail = review.detail(pid)
+    assert detail["evidence"] and detail["manuscript_basis"]["text"] == "." and detail["proposal"]["risk"] == "high"
+
+
+def test_old_frozen_style_requests_keep_their_original_evidence_policy(tmp_path, monkeypatch):
+    wb, review, draft = book(tmp_path, "雨一直一直在下。")
+    req = review.create(draft["revision_id"], mode="condense")
+    legacy = dict(req["payload"], schema_version=3)
+    legacy.pop("evidence_policy")
+    monkeypatch.setattr(review, "get", lambda _: {**req, "payload": legacy})
+    target, = legacy["blocks"]
+    with pytest.raises(DomainError, match="证据"):
+        review.receive(req["id"], {"corrections": [correction(target, 3, 5, "", [])]})

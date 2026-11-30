@@ -246,6 +246,17 @@ export default function Workspace({
           <Icon name="plus" size={16} />
           管理图书与版本
         </button>
+        {bookId && (
+          <button className="button small" disabled={busy > 0 || hasUnsavedEdits}
+            onClick={async () => {
+              const result = await run('原创稿已建立。', () =>
+                post(`/api/books/${bookId}/originals`, editionId ? { edition_id: editionId } : {}),
+              );
+              if (result) openDraft(result.revision_id, result.book_id);
+            }}>
+            新建原创稿
+          </button>
+        )}
         <div className="tab-switch">
           <button className={tab === 'compare' ? 'active' : ''} onClick={() => setTab('compare')}>
             来源对照

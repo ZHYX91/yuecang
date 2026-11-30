@@ -8,6 +8,7 @@ from yuecang.core.hashing import sha256_text
 from yuecang.storage.project import DomainError
 
 from .find_replace import validate_match_batches
+from .review_scope import basis_excerpt
 from .source_spans import selection_ids, selection_range
 from .structure import validate_authored
 
@@ -101,7 +102,8 @@ def _operation_inputs(db, history, edges_by_id):
                     raise DomainError("provenance", "新增文字的操作与修订不一致" if authored else "编辑来源与操作记录不一致")
                 if not authored and (change.get("text") != edge.output
                         or change.get("output_start", change.get("start")) != edge.record["output_start"]
-                        or change.get("evidence", []) != edge.record.get("evidence", [])):
+                        or change.get("evidence", []) != edge.record.get("evidence", [])
+                        or change.get("manuscript_basis") != edge.record.get("manuscript_basis")):
                     raise DomainError("provenance", "编辑来源与操作记录不一致")
                 inputs[row["input_revision"]].append((edge, change))
     return inputs
@@ -166,7 +168,7 @@ def _block_texts(project, revision, needed):
     return texts, positions
 
 
-def _check_history(project, db, history, copies, edits):
+def _check_history(project, db, history, copies, edits, manuscript_refs):
     child_batches, child_outputs = {}, {}
     for revision in history.values():
         revision_id = revision["id"]
@@ -176,7 +178,10 @@ def _check_history(project, db, history, copies, edits):
             needed.add(edge.record.get("block_id"))
         for _, change in edits[revision_id]:
             needed.update(change.get(key) for key in ("input_block", "block_id", "next_block_id") if change.get(key))
+        needed.update(ref["block_id"] for ref in manuscript_refs[revision_id])
         texts, positions = _block_texts(project, revision, needed)
+        for ref in manuscript_refs[revision_id]:
+            basis_excerpt(ref, texts.get(ref["block_id"]))
         for edge in copies[revision_id]:
             _check_copy(edge, texts)
         for edge, change in edits[revision_id]:
@@ -189,11 +194,19 @@ def _check_history(project, db, history, copies, edits):
 
 def validate_revision(project, revision):
     copies, sources, operations = defaultdict(list), defaultdict(list), defaultdict(list)
+    manuscript_refs = defaultdict(list)
     with project.connect() as db:
         db.execute("BEGIN")
         history = _ancestry(db, revision)
         for edge in _edges(revision["blocks"]):
             record = edge.record
+            if "manuscript_basis" in record:
+                ref = record["manuscript_basis"]
+                if (record.get("kind") != "edit" or not isinstance(ref, dict)
+                        or not isinstance(ref.get("revision_id"), str) or ref["revision_id"] not in history
+                        or ref["revision_id"] == revision["id"] or not isinstance(ref.get("block_id"), str)):
+                    raise DomainError("provenance", "送审原句必须引用本书的祖先修订")
+                manuscript_refs[ref["revision_id"]].append(ref)
             if record.get("source"):
                 if record.get("kind") != "copy":
                     raise DomainError("provenance", "来源复制类型非法")
@@ -211,7 +224,7 @@ def validate_revision(project, revision):
         edits = _operation_inputs(db, history, operations)
         for source_id, edges in sources.items():
             _check_source(project, db, source_id, edges)
-        _check_history(project, db, history, copies, edits)
+        _check_history(project, db, history, copies, edits, manuscript_refs)
 
     resources = {r["sha256"] for block in revision["blocks"] for r in block.get("resources", []) if r.get("sha256")}
     for sha in resources:

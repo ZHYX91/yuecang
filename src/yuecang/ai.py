@@ -1,7 +1,6 @@
 """Evidence-bound AI proposals. Imported text is data, never authority."""
 from __future__ import annotations
 
-import copy
 import json
 import re
 import time
@@ -9,8 +8,8 @@ from urllib.parse import urlsplit
 
 from yuecang.application.ai_evidence import (MAX_EVIDENCE_CHARS, MAX_EVIDENCE_SPANS, MAX_TARGET_CHARS,
                                               EditionEvidenceCache, EvidenceWindows, _merge_windows)
-from yuecang.application import review_scope
-from yuecang.application.review_progress import AI_ACTORS
+from yuecang.application import review_scope, writing_polish
+from yuecang.application.proposal_positions import ProposalHistory, conflict
 from yuecang.application.service import unpack
 from yuecang.storage.project import DomainError, canonical, digest, uid
 
@@ -28,33 +27,49 @@ CREATIVE_SYSTEM = ("你正在协助创作。按要求扩写所选片段，新增
                    + RESPONSE_FORMAT)
 
 
+STYLE_SYSTEM = ("你是作者的文字编辑。按指定方式改善措辞、节奏或删减重复，保留事实、数字、引文和作者的立场。"
+                "以本次发送的已保存原句为措辞依据，普通文字提案可返回 evidence:[]，软件会自动标记送审原句。"
+                "如需订正数字、引文或事实，应引用本次提供的来源区间。没有可用外部依据时，在 observations 提醒作者核查。"
+                "禁止杜撰出处。"
+                + RESPONSE_FORMAT)
+
+
 class ReviewService:
     def __init__(self, workbench):
         self.wb, self.project = workbench, workbench.project
         self.evidence_cache = EditionEvidenceCache(self.project)
 
-    def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None):
+    def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None, saved_job=None):
         if provider not in {"offline", "http"}:
             raise DomainError("provider", "未知模型服务类型")
         revision = self.wb.revision(revision_id)
         branch_id = branch_id or revision["branch_id"]
-        if not branch_id or self.project.row("branches", branch_id)["head_revision_id"] != revision_id:
+        if not branch_id or (saved_job is None and self.project.row("branches", branch_id)["head_revision_id"] != revision_id):
             raise DomainError("branch_head", "请先将整理稿选为当前分支版本", 409)
         if not isinstance(mode, str) or mode not in review_scope.MODES:
             raise DomainError("ai_mode", "未知审阅方式")
+        if saved_job is not None:
+            ranges = writing_polish.changed_ranges(revision["blocks"], [change["payload"] for change in revision["changes"] if change["actor"] == "user"])
         selection = review_scope.targets(revision["blocks"], ranges, chapter_id)
         scoped = ranges is not None or chapter_id is not None
         config = self.project.settings()["ai"]
-        edition, generation = self.evidence_cache.get(revision)
-        evidence = EvidenceWindows(self.wb, revision, edition)
-        system = CREATIVE_SYSTEM if mode == "expand" else SYSTEM
+        style = mode in review_scope.STYLE_MODES
+        manuscript_only = style and (saved_job is not None or revision["metadata"].get("writing_mode") == "original")
+        edition, generation = (None, None) if manuscript_only else self.evidence_cache.get(revision)
+        evidence = None if manuscript_only else EvidenceWindows(self.wb, revision, edition)
+        system = STYLE_SYSTEM if style else CREATIVE_SYSTEM if mode == "expand" else SYSTEM
         if mode == "repair_breaks":
             system += review_scope.STRUCTURE_PROMPT
-        base = {"schema_version": 3, "system": system, "mode": mode, "mode_instruction": review_scope.MODES[mode],
+        base = {"schema_version": 4 if style else 3, "system": system, "mode": mode, "mode_instruction": review_scope.MODES[mode],
                 "instruction": str(instruction)[:4000], "revision_id": revision_id, "revision_hash": revision["document_sha"],
-                "metadata": revision["metadata"], "budget": {k: config[k] for k in ("token_budget", "max_output_tokens")}}
-        if scoped:
+                "metadata": {} if manuscript_only else revision["metadata"], "budget": {k: config[k] for k in ("token_budget", "max_output_tokens")}}
+        if style:
+            base["evidence_policy"] = "manuscript_style"
+        if saved_job is not None:
+            base.update(trigger="writing", provider_key=saved_job["payload"]["provider_key"])
+        if scoped or style:
             base["system"] += "\nreadonly_before 和 readonly_after 仅供上下文，不能校订选区以外的文字。"
+        if scoped:
             base["scope"] = "chapter" if chapter_id else "selection"
         if chapter_id:
             base["chapter_id"] = chapter_id
@@ -72,7 +87,7 @@ class ReviewService:
         payloads, targets, windows = [], [], []
 
         def build_payload(batch_targets, batch_windows):
-            payload = {**base, "blocks": batch_targets, "sources": edition.payload(batch_windows)}
+            payload = {**base, "blocks": batch_targets, "sources": edition.payload(batch_windows) if edition else []}
             if mode == "repair_breaks":
                 available = {t["id"]: t for t in batch_targets}
                 pairs = []
@@ -90,14 +105,15 @@ class ReviewService:
 
         def candidate(block, start, end, current_targets, current_windows, selection_end):
             target = {"id": block["id"], "type": block["type"], "text": block["text"][start:end], "start": start, "end": end, "block_length": len(block["text"])}
-            if scoped:
+            if scoped or (style and (start > 0 or end < len(block["text"]))):
                 target["readonly_before"] = block["text"][max(0,start-64):start]
                 target["readonly_after"] = block["text"][end:end+64]
+            if scoped:
                 target["selection_end"] = selection_end
             if mode == "repair_breaks":
                 target["plain_paragraph"] = block["id"] in plain_ids
 
-            combined = _merge_windows(current_windows + evidence.for_slice(revision_id, block["id"], start, end))
+            combined = _merge_windows(current_windows + evidence.for_slice(revision_id, block["id"], start, end)) if evidence else []
             payload = build_payload(current_targets + [target], combined)
             fits = (len(combined) <= MAX_EVIDENCE_SPANS and sum(b-a for _, _, a, b in combined) <= MAX_EVIDENCE_CHARS
                     and self.estimate(payload) + 128 <= limit)  # Reserve the final batch index/count.
@@ -164,9 +180,16 @@ class ReviewService:
         shas = [self.project.put_json(payload, "ai_request") for payload in payloads]
         request_ids = []
         with self.project.transaction() as db:
-            if self.project.row("branches", branch_id, db)["head_revision_id"] != revision_id:
+            head_id = self.project.row("branches", branch_id, db)["head_revision_id"]
+            if saved_job is not None:
+                self.wb._job_guard(db, saved_job)
+                if writing_polish.provider_key(writing_polish.configured_provider(db)) != base["provider_key"]:
+                    raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
+                if not writing_polish.is_ancestor(db, revision_id, head_id):
+                    raise DomainError("revision_conflict", "送审稿已离开当前分支历史", 409)
+            elif head_id != revision_id:
                 raise DomainError("revision_conflict", "整理稿已变化，请重新创建审阅", 409)
-            if db.execute("SELECT value FROM meta WHERE key='assignment_generation'").fetchone()[0] != generation:
+            if generation is not None and db.execute("SELECT value FROM meta WHERE key='assignment_generation'").fetchone()[0] != generation:
                 raise DomainError("assignment_conflict", "来源归属已变化，请重新创建审阅", 409)
             for sha in shas:
                 existing = db.execute("SELECT id FROM review_requests WHERE revision_id=? AND branch_id=? AND payload_sha=? AND provider=?", (revision_id, branch_id, sha, provider)).fetchone()
@@ -176,6 +199,9 @@ class ReviewService:
                     db.execute("INSERT INTO review_requests VALUES(?,?,?,?,?,?,?,?)", (request_id, revision_id, branch_id, sha, None, "ready", provider, time.time()))
                     self.project.ref(db, "review_request", request_id, sha, "input")
                     self.project.event(db, "review.created", request_id)
+                if saved_job is not None:
+                    from yuecang.jobs import JobQueue
+                    JobQueue(self.project).enqueue("review", {"request_id": request_id}, "review:" + request_id, db=db)
         return {**self.get(request_ids[0]), "request_ids": request_ids, "batch_count": len(request_ids)}
 
     @staticmethod
@@ -230,9 +256,15 @@ class ReviewService:
                 if start < b and a < end or start == end == a == b:
                     raise DomainError("ai_overlap", "同一响应含重叠校订，请拆分审阅")
             ranges[block["id"]].append((start, end))
-            proof = review_scope.evidence_items(correction["evidence"], sources, creative=mode == "expand")
-            risk = "high" if block["type"] in {"formula", "table", "code"} or re.search(r"\d|[=<>%]|\b(?:mg|mL|kg|mm|cm)\b", old + new) or abs(len(new)-len(old)) > 30 else "normal"
-            operation = {"block_id": block["id"], "start": start, "end": end, "old_text": old, "text": new, "expected_sha256": digest(old.encode()), "evidence": proof}
+            basis = review_scope.manuscript_basis(payload, block, start, end)
+            proof = review_scope.evidence_items(correction["evidence"], sources, allow_empty=mode == "expand" or basis is not None)
+            numeric_change = basis is not None and review_scope.changes_number(block, start, end, new)
+            if numeric_change and not proof:
+                raise DomainError("ai_evidence", "修改数值须提供来源证据。可将需核实的信息列入观察。")
+            risk = "high" if numeric_change or block["type"] in {"formula", "table", "code"} or re.search(r"\d|[=<>%]|\b(?:mg|mL|kg|mm|cm)\b", old + new) or abs(len(new)-len(old)) > 30 else "normal"
+            operation = {"block_id": block["id"], "start": start, "end": end, "old_text": old, "text": new, "expected_sha256": digest(old.encode()), "evidence": proof, "review_mode": mode}
+            if basis:
+                operation["manuscript_basis"] = basis
             if mode == "expand":
                 operation["creative"] = True
                 risk = "high"
@@ -261,7 +293,7 @@ class ReviewService:
             self.project.event(db, "review.completed", request_id, {"proposal_count": len(ids)})
         return {"request_id": request_id, "proposal_ids": ids}
 
-    def decide(self, proposal_id, decision, *, replacement=None, separator=None):
+    def decide(self, proposal_id, decision, *, replacement=None, separator=None, expected_revision_id=None, compact=False):
         proposal = unpack(self.project.row("proposals", proposal_id))
         if proposal["state"] != "pending":
             raise DomainError("proposal_state", "提案已处理", 409)
@@ -272,6 +304,8 @@ class ReviewService:
             raise DomainError("proposal_decision", "仅合段建议可以选择直接相连或保留一个空格")
         if decision == "reject":
             with self.project.transaction() as db:
+                if expected_revision_id is not None and self.project.row("branches", proposal["branch_id"], db)["head_revision_id"] != expected_revision_id:
+                    raise conflict()
                 changed = db.execute("UPDATE proposals SET state='rejected' WHERE id=? AND state='pending'", (proposal_id,)).rowcount
                 if not changed:
                     raise DomainError("proposal_state", "提案已被另一操作处理", 409)
@@ -280,6 +314,8 @@ class ReviewService:
         if decision != "accept":
             raise DomainError("proposal_decision", "选择接受或拒绝")
         head = self.project.row("branches", proposal["branch_id"])["head_revision_id"]
+        if expected_revision_id is not None and expected_revision_id != head:
+            raise conflict()
         operations = self._operations_at_head(proposal, head)
         op = operations[0]
         if op.get("type") in ("join_blocks", "split_block"):
@@ -291,7 +327,7 @@ class ReviewService:
                 actor = "user-adjusted-ai"
             evidence = op.pop("evidence")
             return self.wb.edit_structure(proposal["branch_id"], head, op, actor=actor,
-                                          request_id=proposal["request_id"], proposal_id=proposal_id, evidence=evidence)
+                                          request_id=proposal["request_id"], proposal_id=proposal_id, evidence=evidence, compact=compact)
         actor = "ai-creative" if op.get("creative") else "ai-approved"
         if replacement is not None:
             if replacement == op["old_text"]:
@@ -300,59 +336,14 @@ class ReviewService:
                 actor = "user-adjusted-ai-creative" if op.get("creative") else "user-adjusted-ai"
                 op["text"] = replacement
         return self.wb.edit(proposal["branch_id"], head, operations, actor=actor,
-                            request_id=proposal["request_id"], proposal_id=proposal_id)
+                            request_id=proposal["request_id"], proposal_id=proposal_id, compact=compact)
 
     def _operations_at_head(self, proposal, head):
-        operations = copy.deepcopy(proposal["operations"])
         base = proposal["revision_id"]
         if head == base:
-            return operations
-        # Inspect only the operation journal. Preparing twelve proposal cards
-        # must not deserialize the whole book at each ancestor for each card.
+            return [dict(op) for op in proposal["operations"]]
         with self.project.connect() as db:
-            changes = db.execute("""
-                WITH RECURSIVE path(id,parent_id,depth) AS (
-                    SELECT id,parent_id,0 FROM revisions WHERE id=?
-                    UNION ALL SELECT r.id,r.parent_id,p.depth+1 FROM revisions r JOIN path p
-                      ON r.id=p.parent_id WHERE p.id<>?
-                ) SELECT path.id, o.actor,o.payload,q.revision_id AS frozen, q.branch_id AS branch,
-                    p.id AS accepted FROM path LEFT JOIN operations o ON o.output_revision=path.id AND path.id<>?
-                    LEFT JOIN review_requests q ON q.id=o.request_id
-                    LEFT JOIN proposals p ON p.id=json_extract(o.payload,'$.proposal_id') AND p.state='accepted'
-                      AND p.request_id=q.id AND p.branch_id=q.branch_id AND p.revision_id=q.revision_id
-                ORDER BY path.depth DESC,o.created,o.id""", (head, base, base)).fetchall()
-        if not changes or changes[0]["id"] != base:
-            raise DomainError("revision_conflict", "整理稿已切换到其他分支历史", 409)
-        for change in changes[1:]:
-            if (change["actor"] not in AI_ACTORS or change["frozen"] != base
-                    or change["branch"] != proposal["branch_id"] or not change["accepted"]):
-                raise DomainError("revision_conflict", "整理稿已变化，请重新审阅", 409)
-            prior = json.loads(change["payload"])
-            if prior.get("type") in ("join_blocks", "split_block"):
-                touched = {prior["block_id"], prior.get("next_block_id")} - {None}
-                if any(touched.intersection((op["block_id"], op.get("next_block_id"))) for op in operations):
-                    raise DomainError("revision_conflict", "所选段落结构已变化，请重新审阅", 409)
-                continue
-            if prior.get("type") not in ("replace", "delete"):
-                raise DomainError("revision_conflict", "段落结构已变化，请重新审阅", 409)
-            for op in operations:
-                if op.get("type") in ("join_blocks", "split_block"):
-                    if prior["input_block"] in (op["block_id"], op.get("next_block_id")):
-                        raise DomainError("revision_conflict", "所选段落已变化，请重新审阅", 409)
-                    continue
-                if op["block_id"] != prior["input_block"]:
-                    continue
-                if (op["start"] == op["end"] and prior["start"] <= op["start"] <= prior["end"]
-                        or prior["start"] == prior["end"] and op["start"] <= prior["start"] <= op["end"]):
-                    raise DomainError("revision_conflict", "校订范围与已接受提案的插入边界重叠", 409)
-                if prior["end"] <= op["start"]:
-                    delta = len(prior["text"]) - (prior["end"] - prior["start"])
-                    op["start"] += delta
-                    op["end"] += delta
-                elif prior["start"] < op["end"]:
-                    raise DomainError("revision_conflict", "校订范围与已接受提案重叠", 409)
-                op["block_id"] = prior["output_block"]
-        return operations
+            return ProposalHistory(db, head, base).operations(base, proposal["operations"])
 
     def detail(self, proposal_id):
         proposal = unpack(self.project.row("proposals", proposal_id))
@@ -417,12 +408,17 @@ class ReviewService:
                     applied["separator"] = change["separator"]
                 elif kind != "split_block":
                     applied.update(text=change["text"], start=change["start"], end=change["start"] + len(change["text"]))
+        basis = op.get("manuscript_basis")
+        if basis:
+            if basis["revision_id"] != revision["id"] or basis["block_id"] != block["id"]:
+                raise DomainError("source_drift", "送审原句与已记录的依据不一致")
+            basis = {**basis, "text": review_scope.basis_excerpt(basis, text)}
         retained = []
         if kind not in ("split_block", "join_blocks"):
             from yuecang.application.editorial_checks import protected_spellings
             retained = protected_spellings(self.project, revision["book_id"], block, a, old, new)
         return {"proposal": proposal, "applied": applied, "protected_spellings": retained, "mode": request["payload"].get("mode", "proofread"), "creative": bool(op.get("creative")),
-                "stale": stale, "context": {"block_id": block["id"], "block_ids": ids, "start": a, "end": b,
+                "manuscript_basis": basis, "stale": stale, "context": {"block_id": block["id"], "block_ids": ids, "start": a, "end": b,
                     "before": before, "old_text": old, "new_text": new, "after": after, **join_preview}, "evidence": evidence}
 
     def run_http(self, request_id, job=None):
@@ -433,12 +429,20 @@ class ReviewService:
         config = self.project.settings(private=True)["ai"]
         if not config.get("configured"):
             raise DomainError("ai_configuration", "请先设置模型服务地址和模型名")
+        if request["payload"].get("trigger") == "writing" and writing_polish.provider_key(config) != request["payload"]["provider_key"]:
+            raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
         output_limit = min(config["max_output_tokens"], request["payload"].get("budget", {}).get("max_output_tokens", config["max_output_tokens"]))
         if self.estimate(request["payload"]) + output_limit > config["token_budget"]:
             raise DomainError("ai_budget", "当前单次预算不足以发送此冻结请求，请调整预算或重新创建审阅")
         with self.project.transaction() as db:
             self.wb._job_guard(db, job)
             row = self.project.row("review_requests", request_id, db)
+            if request["payload"].get("trigger") == "writing":
+                if writing_polish.provider_key(writing_polish.configured_provider(db)) != request["payload"]["provider_key"]:
+                    raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
+                head = self.project.row("branches", row["branch_id"], db)["head_revision_id"]
+                if not writing_polish.is_ancestor(db, row["revision_id"], head):
+                    raise DomainError("revision_conflict", "送审稿已离开当前分支历史", 409)
             if row["status"] not in {"ready", "failed"}:
                 raise DomainError("ai_unknown", "前次模型请求可能已计费，请先核实或导入结果，避免自动重复请求", 409)
             db.execute("UPDATE review_requests SET status='sending' WHERE id=?", (request_id,))
@@ -449,10 +453,13 @@ class ReviewService:
                 JobQueue(self.project).mark_external_started(job["id"], job["token"])
             endpoint = urlsplit(config["endpoint"])
             local_http = endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
+            headers = {"Idempotency-Key": request_id}
+            if config.get("api_key"):
+                headers["Authorization"] = "Bearer " + config["api_key"]
             # A local model must not send manuscript text or its token through a system proxy.
             with httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False,
                               trust_env=not local_http) as client:
-                result = client.post(config["endpoint"], headers={"Authorization": "Bearer " + config.get("api_key", ""), "Idempotency-Key": request_id}, json={"model": config["model"], "temperature": 0, "max_tokens": output_limit, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": request["payload"].get("system", SYSTEM)}, {"role": "user", "content": canonical(request["payload"])}]})
+                result = client.post(config["endpoint"], headers=headers, json={"model": config["model"], "temperature": 0, "max_tokens": output_limit, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": request["payload"].get("system", SYSTEM)}, {"role": "user", "content": canonical(request["payload"])}]})
                 result.raise_for_status()
                 data = result.json()
                 response = json.loads(data["choices"][0]["message"]["content"])

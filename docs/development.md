@@ -27,6 +27,8 @@ cd ..
 
 `tests/ui/acceptance.py` 使用 Playwright 对已运行的本机服务执行交互流程；参数见脚本帮助。需要独立空书库与浏览器环境。实际浏览器验收和 HTTP 模拟模型测试应分别记录，模拟服务不能冒充真实模型。
 
+`tests/ui/original_writing_acceptance.py` 使用真实浏览器和可暂缓响应的本机 HTTP 模型替身，覆盖新建原创稿、连续保存、段旁建议和人工采纳。模型只接收合成段落。
+
 `tests/luna_scenario.py` 生成合成离线审阅请求并校验返回提案，用于有明确授权的真实模型验收。它不会调用云服务或读取现有书库。
 
 `tests/test_encoding_recovery.py`、`test_source_analysis.py`、`test_v020_integration.py` 覆盖编码恢复、混书提醒、同版对齐和请求持久化。`tests/test_legacy_doc.py` 包含真实 LibreOffice 转换用例及进程生命周期检查；缺少平台或转换器时会明确跳过，应单独报告未验证范围。`tests/ui/v020_acceptance.py` 可自启一次性服务，使用现有 Playwright 与 LibreOffice 验证新功能界面，执行参数见 `--help`。测试仅生成合成书籍，不下载真实图书。

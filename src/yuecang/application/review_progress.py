@@ -2,6 +2,7 @@
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
+from .proposal_positions import Position, RevisionStep
 from .review_scope import MODES, chapters
 from yuecang.storage.project import DomainError
 
@@ -21,34 +22,14 @@ def union(ranges):
 @dataclass
 class Pending:
     request_id: str
-    generation: int
-    base: str
-    depth: int
-    start: int | None
-    end: int | None
-    changed_at: int = -1
-
-    def after_edit(self, op, depth):
-        if self.start is None:
-            self.changed_at = depth
-            return
-        a, b = op["start"], op["end"]
-        new_end = a + len(op["text"])
-        delta = new_end - b
-        at_boundary = (self.start == self.end and a <= self.start <= b) or (a == b and self.start <= a <= self.end)
-        if not at_boundary and b <= self.start:
-            self.start += delta
-            self.end += delta
-        elif at_boundary or a < self.end:
-            self.changed_at = depth
-            self.start = min(self.start, a)
-            self.end = max(new_end, self.end + delta)
+    position: Position
 
 
 @dataclass
 class BlockProgress:
     coverage: list = field(default_factory=list)
     requests: set = field(default_factory=set)
+    waiting: dict = field(default_factory=dict)
     proposals: dict = field(default_factory=dict)
     changed: bool = False
     rechecks: dict = field(default_factory=dict)
@@ -75,13 +56,11 @@ def edit_coverage(progress, op, approved):
     progress.coverage = union(next_ranges)
 
 
-def apply_history(state, operation, actor, depth):
+def apply_history(state, operation, actor):
     kind = operation.get("type")
     if kind in ("replace", "delete"):
         info = state.pop(operation["input_block"], None)
         if info:
-            for pending in info.proposals.values():
-                pending.after_edit(operation, depth)
             info.rechecks.clear()
             edit_coverage(info, operation, actor in AI_ACTORS)
             state[operation["output_block"]] = info
@@ -90,10 +69,6 @@ def apply_history(state, operation, actor, depth):
         if kind == "join_blocks":
             inputs.append(operation["next_block_id"])
         histories = [state.pop(i) for i in inputs if i in state]
-        for old in histories:
-            for pending in old.proposals.values():
-                pending.changed_at = depth
-                pending.start = pending.end = None
         outputs = operation.get("output_blocks") or [operation["output_block"]]
         for block_id in outputs:
             info = BlockProgress(changed=bool(histories))
@@ -135,26 +110,32 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
         ids = [row[0] for row in db.execute(history + "SELECT id FROM history ORDER BY depth DESC", (revision_id,))]
         for row in db.execute(history + "SELECT q.* FROM review_requests q JOIN history h ON h.id=q.revision_id WHERE q.branch_id=? ORDER BY q.created,q.id", (revision_id, branch_id)):
             by_revision[row["revision_id"]].append(row)
-        for row in db.execute(history + "SELECT o.actor,o.payload,o.output_revision,q.revision_id AS frozen FROM operations o JOIN history h ON h.id=o.output_revision LEFT JOIN review_requests q ON q.id=o.request_id ORDER BY o.created,o.id", (revision_id,)):
-            changes[row["output_revision"]].append((json.loads(row["payload"]), row["actor"], row["frozen"]))
+        for row in db.execute(history + "SELECT o.actor,o.payload,o.output_revision FROM operations o JOIN history h ON h.id=o.output_revision ORDER BY o.rowid", (revision_id,)):
+            changes[row["output_revision"]].append((json.loads(row["payload"]), row["actor"]))
         for row in db.execute(history + "SELECT p.id,p.request_id,p.operations,p.reason,p.risk,p.revision_id FROM proposals p JOIN history h ON h.id=p.revision_id WHERE p.branch_id=? AND p.state='pending'", (revision_id, branch_id)):
             proposals[row["request_id"]].append((row["id"], json.loads(row["operations"])[0]))
             pending_details[row["id"]] = {"proposal_id": row["id"], "request_id": row["request_id"],
                                           "revision_id": row["revision_id"], "reason": row["reason"], "risk": row["risk"]}
-    state, requests, generation, manual_depth = {}, {}, 0, -1
-    last_approved = {}
+    state, requests = {}, {}
     for depth, rev in enumerate(ids):
         matched = defaultdict(list)
-        for op, actor, frozen in changes[rev]:
-            if actor not in AI_ACTORS or not frozen:
-                generation += 1
-                manual_depth = depth
-            else:
-                last_approved[frozen] = depth
+        step = RevisionStep(op for op, _ in changes[rev])
+        # A join proposal belongs to two blocks, but must advance only once.
+        affected = {}
+        for block_id in state.keys() if step.unknown else step.touched:
+            if block_id in state:
+                info = state[block_id]
+                affected.update(info.proposals)
+                for targets in info.waiting.values():
+                    for target in targets:
+                        target.advance(step, depth)
+        for entry in affected.values():
+            entry.position.advance(step, depth)
+        for op, actor in changes[rev]:
             if op.get("type") == "replace_match":
                 matched[(op["input_block"], op["output_block"])].append(op)
             else:
-                apply_history(state, op, actor, depth)
+                apply_history(state, op, actor)
         # Each match uses coordinates in the same immutable input. Apply from
         # right to left so a length change cannot move an unprocessed match.
         for (original_id, result_id), operations in matched.items():
@@ -162,8 +143,6 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
             if info:
                 info.rechecks.clear()
                 for op in sorted(operations, key=lambda op: op["start"], reverse=True):
-                    for pending in info.proposals.values():
-                        pending.after_edit(op, depth)
                     edit_coverage(info, op, approved=False)
                 state[result_id] = info
         for row in by_revision[rev]:
@@ -171,41 +150,39 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
             if mode is not None and payload.get("mode", "proofread") != mode:
                 continue
             request = row["id"]
-            requests[request] = (row["status"], generation, row["created"])
+            requests[request] = (row["status"], row["created"])
             for target in payload["blocks"]:
                 block = state.setdefault(target["id"], BlockProgress())
                 block.requests.add(request)
-                if row["status"] == "completed" and not payload.get("boundary_only"):
-                    interval = target.get("start", 0), target.get("end", len(target["text"]))
+                interval = target.get("start", 0), target.get("end", len(target["text"]))
+                if row["status"] != "completed":
+                    block.waiting.setdefault(request, []).append(Position(target["id"], None, *interval))
+                elif not payload.get("boundary_only"):
                     block.coverage.append(interval)
                     if block.proposals:
                         block.rechecks.setdefault(depth, []).append(interval)
             for proposal_id, op in proposals[request]:
-                entry = Pending(request, generation, rev, depth, op.get("start"), op.get("end"))
+                entry = Pending(request, Position.from_op(op))
                 for block_id in (op["block_id"], op.get("next_block_id")):
                     if block_id in state:
                         state[block_id].proposals[proposal_id] = entry
-    last_two = sorted(last_approved.items(), key=lambda it: it[1], reverse=True)[:2]
-
-    def stale_since(entry):
-        mixed = max((when for base, when in last_two if when > entry.depth and base != entry.base), default=-1)
-        return max(entry.changed_at, manual_depth if entry.generation != generation else -1, mixed)
-
     result = chapters(revision["blocks"])
     lengths = {b["id"]: len(b["text"]) for b in revision["blocks"]}
     for chapter in result:
         remaining, stale, pending, considered, reviewed = [], [], {}, set(), 0
+        waiting_ids = set()
         for block_id in chapter["block_ids"]:
             info = state.get(block_id, BlockProgress())
+            waiting_ids.update(r for r, targets in info.waiting.items() if any(t.changed_at < 0 for t in targets))
             length = lengths[block_id]
             missing = uncovered(info.coverage, length)
             for entry in info.proposals.values():
-                threshold = stale_since(entry)
+                position = entry.position
+                threshold = position.changed_at
                 if threshold < 0:
                     continue
-                # The frozen proposal cannot be accepted, even when the human
-                # changed only another chapter. Recheck its current location once.
-                left, right = (0, length) if entry.start is None else (entry.start, entry.end)
+                left, right = ((0, length) if position.start is None or position.block_id != block_id
+                               else (position.start, position.end))
                 checked = [span for when, spans in info.rechecks.items() if when >= threshold for span in spans]
                 if left == right and not any(a <= left <= b for a, b in checked):
                     missing.append((left, right))
@@ -214,14 +191,14 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
             missing = union(missing)
             remaining.extend({"block_id": block_id, "start": a, "end": b} for a, b in missing)
             reviewed += not missing
-            if missing and (info.changed or any(stale_since(p) >= 0 for p in info.proposals.values())):
+            if missing and (info.changed or any(p.position.changed_at >= 0 for p in info.proposals.values())):
                 stale.append(block_id)
             considered.update(info.requests)
             pending.update(info.proposals)
-        fresh = [p for p in pending if stale_since(pending[p]) < 0]
-        obsolete = [p for p in pending if stale_since(pending[p]) >= 0]
-        ordered = sorted(considered, key=lambda r: (-requests[r][2], r))
-        waiting = [r for r in ordered if requests[r][0] != "completed" and requests[r][1] == generation]
+        fresh = [p for p in pending if pending[p].position.changed_at < 0]
+        obsolete = [p for p in pending if pending[p].position.changed_at >= 0]
+        ordered = sorted(considered, key=lambda r: (-requests[r][1], r))
+        waiting = [r for r in ordered if r in waiting_ids]
         next_requests = [pending[p].request_id for p in fresh] + waiting + [pending[p].request_id for p in obsolete]
         if any(requests[r][0] in ("needs_attention", "failed") for r in waiting):
             status = "needs_attention"

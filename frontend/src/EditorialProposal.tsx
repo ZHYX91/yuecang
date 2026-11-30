@@ -51,6 +51,7 @@ export default function EditorialProposal({
   const op = proposal.operations?.[0] || proposal.correction || {};
   const protectedSpellings: string[] = detail?.protected_spellings ?? [];
   const ctx = detail?.context;
+  const basis = detail?.manuscript_basis;
   const original = ctx?.old_text ?? op.old_text ?? '';
   const suggested = ctx?.new_text ?? op.text ?? '';
   const proposed =
@@ -106,7 +107,7 @@ export default function EditorialProposal({
       </div>
       <div className="diff-grid">
         <div className="diff-before">
-          <span>原文</span>
+          <span>{basis ? '文字依据 · 送审时保存的原句' : '原文'}</span>
           <p>
             {ctx?.before}
             <del>{visibleWhitespace(original) || '（插入处）'}</del>
@@ -189,8 +190,19 @@ export default function EditorialProposal({
         </div>
         <div className="button-group">
           {from && (
-            <button className="button small" onClick={() => openRevision(from, focus)}>
-              定位整理稿原文
+            <button
+              className="button small"
+              onClick={() =>
+                basis
+                  ? openRevision(basis.revision_id, {
+                      blockId: basis.block_id,
+                      start: basis.start,
+                      end: basis.end,
+                    })
+                  : openRevision(from, focus)
+              }
+            >
+              {basis ? '定位送审原句' : '定位整理稿原文'}
             </button>
           )}
           {applied?.revision_id && (
