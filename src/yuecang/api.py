@@ -32,6 +32,7 @@ def create_app(project_root, *, start_worker=True):
 
     @contextlib.asynccontextmanager
     async def lifespan(app):
+        app.state.stopping = False
         process = stop_writer = None
         if start_worker:
             from yuecang.worker import worker_main
@@ -50,6 +51,7 @@ def create_app(project_root, *, start_worker=True):
         try:
             yield
         finally:
+            app.state.stopping = True
             if stop_writer is not None:
                 stop_writer.close()
                 await asyncio.to_thread(process.join, 4)
@@ -64,6 +66,7 @@ def create_app(project_root, *, start_worker=True):
 
     app = FastAPI(title="阅藏", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.workbench = wb
+    app.state.stopping = False
     from yuecang.application.txt_preview import TxtPreviews
     txt_previews = TxtPreviews()
 
@@ -131,7 +134,7 @@ def create_app(project_root, *, start_worker=True):
 
         async def stream():
             after = cursor
-            while not await request.is_disconnected():
+            while not app.state.stopping and not await request.is_disconnected():
                 with project.connect() as db:
                     rows = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 100", (after,)).fetchall()
                 for row in rows:

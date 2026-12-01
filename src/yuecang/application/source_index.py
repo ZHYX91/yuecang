@@ -70,7 +70,10 @@ class AnchorWindow:
                 return False
             for sha, original in self.objects.items():
                 if sha not in verified:
-                    verified[sha] = _file_identity(wb.project.object_path(sha).stat())
+                    # Match checked_file's handle-based identity: path stat can
+                    # report different metadata on Windows for the same file.
+                    with wb.project.object_path(sha).open("rb") as file:
+                        verified[sha] = _file_identity(os.fstat(file.fileno()))
                 if verified[sha] != original:
                     return False
         return True

@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -48,7 +49,9 @@ def database_schema(root):
 
 
 def test_upgrade_backups_can_restore_earliest_v1_schema_and_its_content(tmp_path):
-    root = tmp_path / "旧版 #1?"
+    # Exercise SQLite URI escaping with characters valid on both platforms.
+    # A literal query marker is only a valid filename character on POSIX.
+    root = tmp_path / ("旧版 #1%25" + ("?" if os.name != "nt" else ""))
     marker, sha = legacy_project(root)
     project = Project(root)
     assert project.meta("schema_version") == "2" and marker_at(root)["id"] == marker["id"]

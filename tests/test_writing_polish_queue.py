@@ -172,11 +172,16 @@ def test_recovered_preparation_reuses_frozen_batches_after_budget_change(manuscr
     wb, draft = manuscript
     queue = JobQueue(wb.project)
     monkeypatch.setattr("yuecang.ai.MAX_TARGET_CHARS", 8)
+    request_numbers = iter(range(100, 0, -1))
+    monkeypatch.setattr("yuecang.ai.uid", lambda: f"{next(request_numbers):032x}")
     edit(wb, draft, 1, "山中的溪水安静地流着。" * 4, auto_polish=MODEL)
     preparer = queue.claim()
     prepared = dispatch(wb.project, preparer)
-    if legacy_checkpoint:
-        with wb.project.transaction() as db:
+    with wb.project.transaction() as db:
+        # Coarse clocks can give all children the same timestamp. Deliberately
+        # reverse their identifiers so clock/ID order cannot equal batch order.
+        db.execute("UPDATE review_requests SET created=1234")
+        if legacy_checkpoint:
             db.execute("UPDATE jobs SET checkpoint=json_remove(checkpoint,'$.review_request_ids') WHERE id=?", (preparer["id"],))
     calls = install_model(monkeypatch)
     # A second worker can already deliver a child while the first worker has
@@ -188,6 +193,7 @@ def test_recovered_preparation_reuses_frozen_batches_after_budget_change(manuscr
     recovered = queue.claim()
     assert recovered["id"] == preparer["id"] and recovered["token"] != preparer["token"]
     assert dispatch(wb.project, recovered) == prepared
+    assert queue.get(preparer["id"])["checkpoint"]["review_request_ids"] == prepared["request_ids"]
     queue.finish(recovered["id"], recovered["token"], prepared)
     while queue.run_one() is not None:
         pass

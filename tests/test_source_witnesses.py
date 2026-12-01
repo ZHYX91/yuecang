@@ -123,6 +123,7 @@ def test_reverse_pagination_and_api_validate_source_boundaries(tmp_path):
 
 def test_reverse_index_reuses_window_for_other_targets_and_checks_history(tmp_path, monkeypatch):
     import pytest
+    from pathlib import Path
     from yuecang.application import source_witnesses as witnesses
     from yuecang.storage import DomainError
 
@@ -139,8 +140,24 @@ def test_reverse_index_reuses_window_for_other_targets_and_checks_history(tmp_pa
     assert manuscript_locations(wb, rid, sid, bids[0], 0, 1)["items"][0]["role"] == "original"
     old_file = wb.project.object_path(draft["revision"]["document_sha"])
     with monkeypatch.context() as patch:
+        # Windows path and handle stat APIs can expose different file identities.
+        # Exercise that difference even when this regression runs on POSIX.
+        original_stat = Path.stat
+        class PathIdentity:
+            def __init__(self, stat):
+                self.stat = stat
+                self.st_ino = stat.st_ino + 1
+
+            def __getattr__(self, name):
+                return getattr(self.stat, name)
+
+        def differing_path_stat(path, *args, **kwargs):
+            stat = original_stat(path, *args, **kwargs)
+            return PathIdentity(stat) if path == old_file else stat
+
         def should_hit(*args):
             raise AssertionError("repeated lookup must reuse indexed anchors")
+        patch.setattr(Path, "stat", differing_path_stat)
         patch.setattr(witnesses, "_trace_reader", should_hit)
         [use] = manuscript_locations(wb, rid, sid, bids[1])["items"]
         assert (use["number"], use["text"], use["role"]) == (2, "第二段。", "copy")

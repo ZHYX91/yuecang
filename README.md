@@ -6,7 +6,11 @@
 
 ## 开始使用
 
-Windows 便携包解压后运行 `start.cmd`，浏览器打开 `http://127.0.0.1:8765`。包内自带 Python 和管理界面。在启动窗口按 Ctrl+C 可正常停止服务，正在执行的本地任务转为可继续状态；异常退出由下次启动检查租约后恢复。
+Windows x64 候选包由验证工作流生成，保留期为 30 天。打开一次近期成功的运行，在 Artifacts 下载 `yuecang-windows-x64-提交号前12位`。下载后先解压外层文件，核对其中 `yuecang-版本-windows-x64.zip` 的 SHA-256 与 `SHA256SUMS.txt`，再解压安装 ZIP。[打开验证工作流](https://github.com/ZHYX91/yuecang/actions/workflows/verify.yml)
+
+便携包中自带 Python 和管理界面。双击 `start.cmd`，浏览器会打开 `http://127.0.0.1:8765`。在启动窗口按 Ctrl+C 可正常停止服务，正在执行的本地任务转为可继续状态，异常退出由下次启动检查租约后恢复。
+
+正式版本的说明与安装附件以发布页为准。候选包的源码提交和文件清单记录在 `build-manifest.json`，可据此核对下载对应的代码。[打开发布页](https://github.com/ZHYX91/yuecang/releases)
 
 默认书库在 Windows 的 `%LOCALAPPDATA%\YueCang\Library`。指定其他盘或目录：
 
@@ -14,7 +18,7 @@ Windows 便携包解压后运行 `start.cmd`，浏览器打开 `http://127.0.0.1
 .\start.cmd --project D:\Books\MyLibrary serve
 ```
 
-从源码安装、运行和构建见[开发指南](docs/development.md)。
+从源码安装、运行和构建见开发指南，应用更新与书库恢复见存储指南。[开发指南](docs/development.md) · [更新与恢复](docs/storage.md)
 
 ## 整理一本书
 

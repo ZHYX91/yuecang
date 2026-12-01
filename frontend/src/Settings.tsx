@@ -38,7 +38,7 @@ export default function Settings() {
             <span className="local-chip">按需调用</span>
           </div>
           <p className="muted">
-            只在你发起模型审阅时发送当前任务所需的文本与证据。没有模型连接，也可手动整理和离线审阅。
+            手动发起模型审阅时发送所选范围及其证据。开启“边写边润色”后，保存时发送本次新增或改动的普通正文段落。你也可以手动整理和使用离线审阅。
           </p>
           <form
             className="stack-form"
