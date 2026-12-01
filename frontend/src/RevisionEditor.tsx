@@ -29,7 +29,7 @@ import {
   type ReviewMode,
 } from './editorial';
 import './editorial.css';
-import { WritingSuggestion, WritingToggle, useWritingSuggestions } from './WritingAssistant';
+import { WritingSuggestion, WritingToggle, useWritingSuggestions, type Suggestion } from './WritingAssistant';
 import RevisionAdvanced from './RevisionAdvanced';
 import RevisionHistory from './RevisionHistory';
 
@@ -62,6 +62,7 @@ export default function RevisionEditor({
   const [chapter, setChapter] = useState({ id: '', title: '' });
   const [checked, setChecked] = useState<{ id: string; number: number; length: number }[]>([]);
   const checkedIds = useMemo(() => checked.map(b => b.id), [checked]);
+  const [suggestionDraft, setSuggestionDraft] = useState<{ item: Suggestion; text: string } | null>(null);
   const [writingConsent, setWritingConsent] = useState<string | null>(null);
   const appended = useRef<{ revision: string; index: number } | null>(null);
   const [emptyText, setEmptyText] = useState('');
@@ -106,14 +107,14 @@ export default function RevisionEditor({
   }, [revisionId]);
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
-      if (Object.keys(edits).length || emptyText || advancedDirty) {
+      if (Object.keys(edits).length || emptyText || advancedDirty || suggestionDraft) {
         event.preventDefault();
         event.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
-  }, [edits, emptyText, advancedDirty]);
+  }, [edits, emptyText, advancedDirty, suggestionDraft]);
   const bookId = revision?.book_id;
   const branches = useCollection(
     'branches',
@@ -237,7 +238,15 @@ export default function RevisionEditor({
     (scope === 'selected' && selectionValid) ||
     (scope === 'blocks' && checked.length > 0);
   const textDirty = Object.keys(edits).length;
-  const dirty = textDirty + Number(!!emptyText);
+  const dirty = textDirty + Number(!!emptyText) + Number(!!suggestionDraft);
+  const visibleDraft = suggestionDraft && suggestions.items.some(item => item.id === suggestionDraft.item.id
+    && (!compareSource || item.block_id === reading?.id));
+  const editSuggestion = (item: Suggestion, text: string | null) => {
+    setSuggestionDraft(previous => {
+      if (text !== null) return { item, text };
+      return previous?.item.id === item.id ? null : previous;
+    });
+  };
   useEffect(() => {
     setHasUnsavedEdits(dirty > 0 || advancedDirty);
     return () => setHasUnsavedEdits(false);
@@ -252,7 +261,7 @@ export default function RevisionEditor({
     if (status === 'no_paragraphs') notify('已保存。本次修改没有可润色的普通正文段落。');
   };
   const save = async () => {
-    if (!revision || !branch) return;
+    if (!revision || !branch || suggestionDraft) return;
     if (emptyText && !textDirty) {
       await applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText });
       return;
@@ -273,7 +282,7 @@ export default function RevisionEditor({
   };
   const applyStructure = async (operation: RecordData) => {
     const addingDraft = operation.type === 'insert_block' && operation.before_block_id === null && operation.text === emptyText;
-    if (!isHead || !branch || textDirty || (emptyText && !addingDraft) || advancedDirty) return false;
+    if (!isHead || !branch || suggestionDraft || textDirty || (emptyText && !addingDraft) || advancedDirty) return false;
     const result = await run('块结构已保存为新修订。', () =>
       post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation, ...(operation.type === 'insert_block' && polishOption) }),
     );
@@ -454,7 +463,7 @@ export default function RevisionEditor({
           </button>
           <button
             className="button primary"
-            disabled={!dirty || busy > 0 || !isHead || advancedDirty}
+            disabled={!dirty || !!suggestionDraft || busy > 0 || !isHead || advancedDirty}
             onClick={() => void save()}
           >
             保存修改{dirty ? `（${dirty}）` : ''}
@@ -496,12 +505,13 @@ export default function RevisionEditor({
       )}
       {dirty > 0 && (
         <div className="inline-banner warm">
-          <span>{dirty} 处修改尚未保存。保存前，修订切换和AI校订暂不可用。</span>
+          <span>{suggestionDraft ? '建议调整尚未保存，请在该建议上采纳或取消调整。' : `${dirty} 处修改尚未保存。保存前，修订切换和AI校订暂不可用。`}</span>
           <button
             className="text-button"
             onClick={() => {
               setEdits({});
               setEmptyText('');
+              setSuggestionDraft(null);
               notify('已放弃本次未保存修改。');
             }}
           >
@@ -509,6 +519,12 @@ export default function RevisionEditor({
           </button>
         </div>
       )}
+      {suggestionDraft && !visibleDraft && <div className="editorial-operation" aria-label="保留的建议调整">
+        <p>这条建议当前未显示在段落旁，调整文字已保留。可返回对应段落核对，或复制后取消调整。</p>
+        <button className="text-button" onClick={() => setJump({ blockId: suggestionDraft.item.block_id })}>定位对应段落</button>
+        <WritingSuggestion item={suggestionDraft.item} revisionId={revisionId} disabled open={selectHistory}
+          replacement={suggestionDraft.text} onReplacement={text => editSuggestion(suggestionDraft.item, text)} />
+      </div>}
       <Issues issues={revision.issues} />
       {branch && <RevisionHistory
         key={'history/' + revision.id + '/' + branch.id} revision={revision} branchId={branch.id} isHead={isHead}
@@ -742,7 +758,7 @@ export default function RevisionEditor({
                 fields.current[block.id] = el;
               }}
               onFocus={() => rememberReading(branch?.id, block.id)}
-              readOnly={!isHead || busy > 0 || !!emptyText || advancedDirty}
+              readOnly={!isHead || busy > 0 || !!emptyText || !!suggestionDraft || advancedDirty}
               onSelect={(e) => {
                 const el = e.currentTarget,
                   text = edits[block.id]?.text ?? textOf(block);
@@ -797,7 +813,9 @@ export default function RevisionEditor({
             )}
             {suggestions.items.filter(item => item.block_id === block.id).map(item =>
               <WritingSuggestion key={item.id} item={item} revisionId={revisionId}
-                disabled={!!dirty || advancedDirty} open={selectHistory} />)}
+                disabled={!!textDirty || !!emptyText || advancedDirty || (!!suggestionDraft && suggestionDraft.item.id !== item.id)}
+                replacement={suggestionDraft?.item.id === item.id ? suggestionDraft.text : null}
+                onReplacement={text => editSuggestion(item, text)} open={selectHistory} />)}
             <BlockChanges changes={data?.changes || []} blockId={block.id} />
             <Provenance block={block} metadata={revision.metadata} />
           </article>
@@ -814,7 +832,7 @@ export default function RevisionEditor({
         size={40} onChange={n => suggestions.setOffset(n * 40)} />}
       {(isHead || !!emptyText) && total > 0 && revision.metadata?.writing_mode === 'original' && (
         <div className="editorial-operation">
-          <label>写下一段<textarea value={emptyText} readOnly={!isHead || busy > 0 || !!textDirty || advancedDirty}
+          <label>写下一段<textarea value={emptyText} readOnly={!isHead || busy > 0 || !!textDirty || !!suggestionDraft || advancedDirty}
             onChange={event => setEmptyText(event.target.value)} /></label>
           <button className="button small" disabled={!isHead || !emptyText || busy > 0 || !!textDirty || advancedDirty}
             onClick={() => void save()}>保存新段落</button>

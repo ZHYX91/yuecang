@@ -317,3 +317,21 @@ def test_old_frozen_style_requests_keep_their_original_evidence_policy(tmp_path,
     target, = legacy["blocks"]
     with pytest.raises(DomainError, match="证据"):
         review.receive(req["id"], {"corrections": [correction(target, 3, 5, "", [])]})
+
+
+@pytest.mark.parametrize(("original", "formatted", "unit_changed", "quantity_changed"), [
+    ("记录值为3.5mg。", "记录值为3.5 mg。", "记录值为3.5 kg。", "记录值为35 mg。"),
+    ("比例为50 %。", "比例为50%。", "比例为50‰。", "比例为500%。"),
+])
+def test_style_can_format_number_unit_spacing_without_changing_quantity(tmp_path, original, formatted, unit_changed, quantity_changed):
+    wb, review, draft = book(tmp_path, original)
+    req = review.create(draft["revision_id"], mode="polish")
+    target, = req["payload"]["blocks"]
+    for altered in (unit_changed, quantity_changed):
+        with pytest.raises(DomainError, match="数值"):
+            review.receive(req["id"], {"corrections": [correction(target, 0, len(original), altered, [])]})
+    pid, = review.receive(req["id"], {"corrections": [correction(target, 0, len(original), formatted, [])]})["proposal_ids"]
+    saved = review.decide(pid, "accept")["revision"]
+    assert saved["blocks"][0]["text"] == formatted
+    assert saved["changes"][0]["payload"]["manuscript_basis"]["revision_id"] == draft["revision_id"]
+    wb.validate_revision(saved)
