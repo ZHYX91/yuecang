@@ -49,11 +49,13 @@ def test_preview_import_and_preserve_coordinates(tmp_path):
     assert queue.get(fallback["id"])["result"]["source_id"] != source["id"]
 
 
-def test_checked_replacements_keep_intervening_source_and_branch_history(tmp_path):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_checked_replacements_keep_intervening_source_and_branch_history(tmp_path, newline):
     app = create_app(tmp_path / "project", start_worker=False)
     wb = app.state.workbench
     path = tmp_path / "稿.txt"
-    path.write_text("😀己甲己乙己。\n\n末尾己。")
+    # Keep source bytes independent of the host's text-mode newline translation.
+    path.write_bytes(("😀己甲己乙己。" + newline * 2 + "末尾己。").encode("utf-8"))
     src = wb.source(wb.import_file(path)["source_id"])
     book = wb.create_book("稿")
     draft = wb.assemble(book["id"], [{"source_id":src["id"],"block_id":b["id"]} for b in src["blocks"]])
@@ -64,7 +66,7 @@ def test_checked_replacements_keep_intervening_source_and_branch_history(tmp_pat
     other = fork_revision(wb,base,"另一支")
     updated = replace_matches(wb,branch,base,"己","自己",selected)
     blocks = updated["revision"]["blocks"]
-    assert blocks[0]["text"] == "😀自己甲己乙自己。\n\n"
+    assert blocks[0]["text"] == "😀自己甲己乙自己。" + newline * 2
     assert blocks[1]["text"] == "末尾自己。"
     assert any(e["kind"] == "copy" and e["start"] == 2 and e["end"] == 5 for e in blocks[0]["provenance"])
     wb.validate_revision(updated["revision"])

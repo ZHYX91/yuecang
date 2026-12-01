@@ -52,7 +52,7 @@ jobs:
           npm test --prefix frontend
           npm run build --prefix frontend
       - name: Python tests
-        run: uv run --no-sync python -m pytest
+        run: uv run --no-sync python -m pytest -ra --durations=8
       - name: Build distribution
         run: uv build
       - name: Install wheel outside the checkout

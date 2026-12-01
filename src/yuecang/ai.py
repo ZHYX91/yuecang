@@ -52,12 +52,16 @@ class ReviewService:
                     # Older versions registered the children without a result
                     # checkpoint. Recover those exact requests once on retry.
                     binding = saved_job["payload"]
-                    previous = db.execute("SELECT id,payload_sha FROM review_requests WHERE revision_id=? AND branch_id=? AND provider=? ORDER BY created,id",
+                    previous = db.execute("SELECT id,payload_sha FROM review_requests WHERE revision_id=? AND branch_id=? AND provider=?",
                                           (binding["revision_id"], binding["branch_id"], provider))
+                    batches = []
                     for row in previous:
                         payload = self.project.read_json(row["payload_sha"])
                         if payload.get("trigger") == "writing" and payload.get("provider_key") == binding["provider_key"]:
-                            ids.append(row["id"])
+                            batches.append((payload["batch"]["index"], row["id"]))
+                    # The frozen sequence remains authoritative even when
+                    # multiple requests share a coarse wall-clock timestamp.
+                    ids = [request_id for _, request_id in sorted(batches)]
                     if ids:
                         self.wb._job_guard(db, saved_job)
                         checkpoint["review_request_ids"] = ids
