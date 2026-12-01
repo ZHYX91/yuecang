@@ -94,3 +94,42 @@ def test_source_archive_identity_has_version_without_claiming_a_git_revision(sou
     identity = portable["source_identity"](source)
     version = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     assert identity == {"version": version, "source_revision": None, "source_dirty": None}
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    root = tmp_path / "runtime"
+    for name in ("python.exe", "python312.dll", "LICENSE.txt", "Lib/encodings/__init__.py"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(("synthetic runtime: " + name).encode())
+    return root
+
+
+def emulate_links(monkeypatch, paths):
+    # Exercise the copy policy on Windows runners without requiring permission
+    # to create symlinks. Actual copytree traversal and file copying still run.
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path in paths or original(path))
+
+
+def test_portable_runtime_omits_only_root_version_aliases(runtime, tmp_path, monkeypatch):
+    aliases = {runtime / "python3.exe", runtime / "Python3.12.EXE"}
+    for alias in aliases:
+        alias.write_bytes(b"must not enter portable runtime")
+    emulate_links(monkeypatch, aliases)
+    output = tmp_path / "portable"
+    portable["copy_runtime"](runtime, output)
+    assert not any((output / alias.name).exists() for alias in aliases)
+    for name in ("python.exe", "python312.dll", "LICENSE.txt", "Lib/encodings/__init__.py"):
+        assert (output / name).read_bytes() == (runtime / name).read_bytes()
+    assert (output / "python312._pth").is_file()
+
+
+@pytest.mark.parametrize("name", ["python.exe", "python312.dll", "unexpected.exe", "Lib/python3.exe"])
+def test_portable_runtime_still_rejects_required_unknown_and_nested_links(runtime, tmp_path, monkeypatch, name):
+    link = runtime / name
+    link.write_bytes(b"must not copy a linked runtime entry")
+    emulate_links(monkeypatch, {link})
+    with pytest.raises(ValueError, match="linked_runtime_entry"):
+        portable["copy_runtime"](runtime, tmp_path / "rejected")

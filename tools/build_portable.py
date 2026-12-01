@@ -28,6 +28,9 @@ from urllib.parse import unquote, urlsplit
 REPOSITORY = Path(__file__).resolve().parents[1]
 IGNORED_NAMES = {"site-packages", "__pycache__", "test", "tests", ".git", ".pytest_cache"}
 RUNTIME_ROOT_IGNORES = {"include", "libs", "Scripts", "tcl"}
+# setup-python may add versioned links. The launcher only uses python.exe;
+# omit these root aliases without following them or accepting other links.
+RUNTIME_ROOT_ALIASES = {"python3.exe", "python3.12.exe"}
 STDLIB_IGNORES = {"idlelib", "tkinter", "turtledemo", "ensurepip"}
 
 
@@ -67,7 +70,7 @@ def copy_runtime(source, target):
             lower = name.lower()
             if name in IGNORED_NAMES or lower.endswith((".pyc", ".pyo", ".pdb")):
                 excluded.add(name)
-            elif directory == source and name in RUNTIME_ROOT_IGNORES:
+            elif directory == source and (name in RUNTIME_ROOT_IGNORES or lower in RUNTIME_ROOT_ALIASES):
                 excluded.add(name)
             elif directory == source / "Lib" and name in STDLIB_IGNORES:
                 excluded.add(name)
