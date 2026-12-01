@@ -2,7 +2,14 @@
 
 ## 运行
 
-需要 Python 3.12 或更高版本。使用明确的解释器创建专用环境；可用 uv 按 uv.lock 安装，也可用 pip 安装带哈希锁定的运行依赖：
+需要 Git、Python 3.12 或更高版本，以及 Node.js 和 npm。先取得源码，在项目根目录运行后续命令。以下示例使用 Windows PowerShell。
+
+```powershell
+git clone https://github.com/ZHYX91/yuecang.git
+cd yuecang
+```
+
+使用明确的 Python 解释器创建专用环境。可用 uv 按 uv.lock 安装，也可用 pip 安装带哈希锁定的运行依赖。
 
 ```powershell
 python -m venv .venv
@@ -10,7 +17,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --no-deps -e .
 ```
 
-前端使用 Node.js。构建会把静态文件写入 Python 包的 web/dist，运行时不需要 Node：
+构建前端会把静态文件写入 Python 包的 web/dist，然后启动本机服务。
 
 ```powershell
 cd frontend
@@ -23,7 +30,12 @@ cd ..
 
 ## 检查
 
-安装开发依赖后执行 `.\.venv\Scripts\python.exe -m pytest`。测试全用临时目录和合成材料，涵盖内容哈希、来源区间、并发编辑、提案校验、任务租约、格式安全、导出、备份恢复和缓存保护。
+安装开发依赖并执行测试。测试使用临时目录和合成材料，涵盖内容哈希、来源区间、并发编辑、提案校验、任务租约、格式安全、导出、备份恢复和缓存保护。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\python.exe -m pytest
+```
 
 `tests/ui/acceptance.py` 使用 Playwright 对已运行的本机服务执行交互流程；参数见脚本帮助。需要独立空书库与浏览器环境。实际浏览器验收和 HTTP 模拟模型测试应分别记录，模拟服务不能冒充真实模型。
 
@@ -58,7 +70,11 @@ cd ..
 
 `tools/build_portable.py` 使用显式指定的已有 Windows CPython 运行时，按锁文件构建自包含目录。输出必须为新的目录；不复用维护者私有环境，不自动下载 Python，不从源码目录外寻找用户资料。打包前先构建前端，详见脚本 `--help`。
 
-发布候选应从仓库外启动，以包内 Python 验证安装、原生依赖、工作台、导入导出及恢复。构建、自动测试、交互验收和对外发布是不同事实；运行成功不代表已发布。
+`.github/workflows/verify.yml` 在拉取请求和主分支更新时执行，也可从 Actions 手动运行。在 Linux 与 Windows 上执行 Python 测试、前端检查与构建，然后从仓库外验证独立安装的 wheel，包括原生依赖、导入、编辑、导出、关闭服务、备份与恢复。Windows 便携包另外经过迁移安装目录后的同类验收，并执行真实 Chromium 写作流程。
+
+通过的 Windows 构建上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。其中包含 `yuecang-版本-windows-x64.zip`、`SHA256SUMS.txt` 和本次包内验收的 `smoke-report.json`。安装 ZIP 内的 `build-manifest.json` 记录版本、完整源码提交号和文件校验值。发布时从已验证的提交选择包，在发布说明记录对应提交、校验值、可选组件和已验证的平台。
+
+本地构建候选也应从仓库外启动，以包内 Python 验证安装、原生依赖、工作台、导入导出及恢复。
 
 ## 修改原则
 

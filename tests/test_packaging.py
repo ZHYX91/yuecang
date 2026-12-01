@@ -1,0 +1,96 @@
+"""A distributable must contain the browser entry point and its referenced assets."""
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import tomllib
+import zipfile
+
+import pytest
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+portable = runpy.run_path(str(REPOSITORY / "tools" / "build_portable.py"))
+
+
+@pytest.fixture
+def source(tmp_path):
+    root = tmp_path / "source"
+    (root / "tools").mkdir(parents=True)
+    (root / "src" / "yuecang").mkdir(parents=True)
+    for name in ("pyproject.toml", "setup.py", "MANIFEST.in", "tools/build_portable.py", "src/yuecang/__init__.py"):
+        shutil.copyfile(REPOSITORY / name, root / name)
+    return root
+
+
+def frontend(root):
+    dist = root / "src" / "yuecang" / "web" / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text('<script type="module" src="/assets/app.js"></script><link rel="stylesheet" href="/assets/app.css">', encoding="utf-8")
+    (dist / "assets" / "app.css").write_text("body { color: black; }", encoding="utf-8")
+    return dist
+
+
+def build(root, output, kind="wheel"):
+    output.mkdir(exist_ok=True)
+    return subprocess.run([sys.executable, "-c", f"from setuptools.build_meta import build_{kind}; build_{kind}({str(output)!r})"],
+                          cwd=root, capture_output=True, text=True, timeout=60)
+
+
+def test_wheel_requires_built_frontend_while_editable_install_can_precede_it(source, tmp_path):
+    result = build(source, tmp_path / "wheels")
+    assert result.returncode != 0 and "built_frontend_missing" in result.stderr
+    assert not list((tmp_path / "wheels").glob("*.whl"))
+    editable = build(source, tmp_path / "editable", "editable")
+    assert editable.returncode == 0, editable.stderr
+    assert len(list((tmp_path / "editable").glob("*.whl"))) == 1
+
+
+@pytest.mark.parametrize("builder", ["setuptools", "portable"])
+def test_build_checks_the_index_references_and_preserves_their_bytes(source, tmp_path, builder):
+    dist = frontend(source)
+    output = tmp_path / "wheels"
+    output.mkdir()
+    if builder == "portable":
+        with pytest.raises(ValueError, match="frontend_asset_missing"):
+            portable["project_wheel"](source, output)
+    else:
+        rejected = build(source, output)
+        assert rejected.returncode != 0 and "frontend_asset_missing" in rejected.stderr
+    script = b'console.log("synthetic release browser asset");'
+    (dist / "assets" / "app.js").write_bytes(script)
+    if builder == "portable":
+        wheel, _ = portable["project_wheel"](source, output)
+    else:
+        accepted = build(source, output)
+        assert accepted.returncode == 0, accepted.stderr
+        wheel, = output.glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read("yuecang/web/dist/assets/app.js") == script
+        assert archive.read("yuecang/web/dist/index.html") == (dist / "index.html").read_bytes()
+        assert "yuecang/web/dist/assets/app.css" in archive.namelist()
+
+
+def test_sdist_keeps_the_builder_and_built_frontend_for_a_fresh_wheel(source, tmp_path):
+    dist = frontend(source)
+    (dist / "assets" / "app.js").write_text("console.log('ready');", encoding="utf-8")
+    output = tmp_path / "sdist"
+    result = build(source, output, "sdist")
+    assert result.returncode == 0, result.stderr
+    packed, = output.glob("*.tar.gz")
+    extracted = tmp_path / "extracted"
+    extracted.mkdir()
+    with tarfile.open(packed) as archive:
+        archive.extractall(extracted, filter="data")
+    shutil.rmtree(source)
+    unpacked, = extracted.iterdir()
+    assert (unpacked / "tools" / "build_portable.py").is_file()
+    result = build(unpacked, tmp_path / "rebuilt-wheel")
+    assert result.returncode == 0, result.stderr
+
+
+def test_source_archive_identity_has_version_without_claiming_a_git_revision(source):
+    identity = portable["source_identity"](source)
+    version = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    assert identity == {"version": version, "source_revision": None, "source_dirty": None}

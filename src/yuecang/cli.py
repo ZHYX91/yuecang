@@ -37,10 +37,27 @@ def main(argv=None):
             from yuecang.api import create_app
             port = getattr(args, "port", 8765)
             app = create_app(args.project)
-            if not getattr(args, "no_browser", False):
-                threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
-            uvicorn.run(app, host="127.0.0.1", port=port, access_log=False)
-            return 0
+
+            class WorkbenchServer(uvicorn.Server):
+                async def startup(self, sockets=None):
+                    await super().startup(sockets)
+                    if self.started and not getattr(args, "no_browser", False):
+                        bound_port = self.servers[0].sockets[0].getsockname()[1]
+                        threading.Thread(target=webbrowser.open, args=(f"http://127.0.0.1:{bound_port}",),
+                                         daemon=True).start()
+
+                async def shutdown(self, sockets=None):
+                    # End persistent event feeds before Uvicorn waits for open
+                    # responses, so the worker can reach its lifespan shutdown.
+                    app.state.stopping = True
+                    await super().shutdown(sockets)
+
+            server = WorkbenchServer(uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False))
+            try:
+                server.run()
+            except KeyboardInterrupt:
+                pass
+            return 0 if server.started else 1
         from yuecang.storage import maintenance
         if args.command == "restore":
             result = maintenance.restore_project(args.snapshot, args.project)

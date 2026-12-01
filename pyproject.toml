@@ -15,7 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8,<10",
+  "pytest>=8,<10", "setuptools>=75",
 ]
 
 [tool.setuptools.packages.find]

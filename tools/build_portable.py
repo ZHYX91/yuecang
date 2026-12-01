@@ -9,11 +9,12 @@ import argparse
 import base64
 import csv
 import hashlib
+from html.parser import HTMLParser
 import importlib.metadata
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ import sys
 import time
 import tomllib
 import zipfile
+from urllib.parse import unquote, urlsplit
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -83,6 +85,37 @@ def copy_runtime(source, target):
     (target / "python312._pth").write_text(".\nLib\nDLLs\nLib/site-packages\nimport site\n", encoding="utf-8")
 
 
+class FrontendReferences(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.styles = []
+
+    def handle_starttag(self, tag, attributes):
+        values = dict(attributes)
+        if tag == "script" and values.get("src"):
+            self.scripts.append(values["src"])
+        if tag == "link" and "stylesheet" in values.get("rel", "").split() and values.get("href"):
+            self.styles.append(values["href"])
+
+
+def validate_frontend(files):
+    """Require the entry point and its local scripts/styles in the same artifact."""
+    if "index.html" not in files:
+        raise ValueError("built_frontend_missing: run npm ci and npm run build in frontend before packaging")
+    references = FrontendReferences()
+    references.feed(files["index.html"].decode("utf-8"))
+    if not references.scripts:
+        raise ValueError("built_frontend_missing: index.html has no built script")
+    for reference in references.scripts + references.styles:
+        url = urlsplit(reference)
+        path = PurePosixPath(unquote(url.path).lstrip("/"))
+        if url.scheme or url.netloc or ".." in path.parts or "\\" in str(path) or str(path) not in files:
+            raise ValueError(f"frontend_asset_missing: {reference}")
+    if any(not urlsplit(reference).path.endswith(".js") for reference in references.scripts):
+        raise ValueError("built_frontend_missing: scripts must be compiled JavaScript")
+
+
 def project_wheel(repository, target):
     config = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     name = re.sub(r"[-_.]+", "_", config["name"])
@@ -99,8 +132,9 @@ def project_wheel(repository, target):
             raise ValueError(f"linked_source_entry: {relative}")
         if path.suffix == ".py" or relative.startswith("yuecang/web/dist/"):
             entries[relative] = path.read_bytes()
-    if "yuecang/web/dist/index.html" not in entries or not any(k.startswith("yuecang/web/dist/assets/") for k in entries):
-        raise ValueError("built_frontend_missing: build web/dist before packaging")
+    frontend_prefix = "yuecang/web/dist/"
+    validate_frontend({name[len(frontend_prefix):]: content for name, content in entries.items()
+                       if name.startswith(frontend_prefix)})
     metadata = ["Metadata-Version: 2.3", f"Name: {config['name']}", f"Version: {version}",
                 f"Summary: {config.get('description', '')}", f"Requires-Python: {config['requires-python']}",
                 *(f"Requires-Dist: {value}" for value in config.get("dependencies", [])), "", ""]
@@ -149,6 +183,16 @@ def license_inventory(output, site):
     return packages
 
 
+def source_identity(repository):
+    version = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    identity = {"version": version, "source_revision": None, "source_dirty": None}
+    if (repository / ".git").exists() and shutil.which("git"):
+        revision = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=repository, text=True).strip()
+        changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"], cwd=repository, text=True)
+        identity.update(source_revision=revision, source_dirty=bool(changed))
+    return identity
+
+
 def build(options):
     if os.name != "nt":
         raise ValueError("windows_build_host_required")
@@ -186,7 +230,7 @@ def build(options):
     run([*common, wheel])
     wheel.unlink()
     shutil.copyfile(lock, output / "requirements.lock")
-    launcher = '@echo off\r\nsetlocal\r\nset "PYTHONHOME="\r\nset "PYTHONPATH="\r\nset "PYTHONNOUSERSITE=1"\r\nset "PYTHONDONTWRITEBYTECODE=1"\r\n"%~dp0runtime\\python.exe" -I -B -m yuecang.cli %*\r\nexit /b %errorlevel%\r\n'
+    launcher = '@echo off\r\nsetlocal\r\nset "PYTHONHOME="\r\nset "PYTHONPATH="\r\nset "PYTHONNOUSERSITE=1"\r\nset "PYTHONDONTWRITEBYTECODE=1"\r\n"%~dp0runtime\\python.exe" -I -B -X utf8 -m yuecang.cli %*\r\nexit /b %errorlevel%\r\n'
     (output / "start.cmd").write_bytes(launcher.encode("ascii"))
     (output / "README.txt").write_text("阅藏本地图书整理工作台\n\n双击 start.cmd 打开本机管理界面。\n指定书库：start.cmd --project \"D:\\Books\\MyLibrary\"\n验证书库：start.cmd --project \"D:\\Books\\MyLibrary\" verify\n书库默认位于当前用户的 LocalAppData/YueCang/Library，产品目录不存放图书。\n此目录自带 Python 与所需 Python 依赖；运行时无需共享基础设施、uv 或网络安装。\n可选 OCR 依赖 Tesseract 及语言包，尚未打包；无组件时显示问题并保留原件。\nAI 需在应用设置填写自己的服务地址/模型；不包含密钥。\n", encoding="utf-8")
     for documentation in (repository / "README.md", repository / "docs"):
@@ -205,7 +249,8 @@ def build(options):
     files = [{"path": p.relative_to(output).as_posix(), "bytes": p.stat().st_size, "sha256": sha256(p)}
              for p in sorted(output.rglob("*")) if p.is_file() and p.name != "BUILD-INCOMPLETE.txt"]
     manifest = {"schema_version": 1, "kind": "yuecang-windows-portable", "complete": True,
-                "python": runtime_info, "requirements_sha256": sha256(lock), "source_files": source_hashes,
+                **source_identity(repository), "python": runtime_info,
+                "requirements_sha256": sha256(lock), "source_files": source_hashes,
                 "packages": packages, "files": files, "file_count": len(files),
                 "bytes": sum(f["bytes"] for f in files), "elapsed_seconds": round(time.time() - started, 2)}
     (output / "build-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
