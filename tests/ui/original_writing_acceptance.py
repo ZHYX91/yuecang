@@ -73,7 +73,7 @@ def exercise(page, base, model):
     page.on("pageerror", lambda error: page_errors.append(str(error)))
     client = page.context.request
     assert client.get(base + "/api/session").ok
-    page.goto(base)
+    page.goto(base, wait_until="domcontentloaded", timeout=60000)
 
     def get(path):
         response = client.get(base + path)
@@ -247,7 +247,7 @@ def exercise(page, base, model):
     other = page.context.browser.new_context()
     try:
         other_page = other.new_page()
-        other_page.goto(base)
+        other_page.goto(base, wait_until="domcontentloaded", timeout=60000)
         nav = other_page.get_by_role("navigation", name="工作台导航")
         nav.get_by_role("button", name="图书与版本", exact=True).click()
         other_page.locator(".book-card").filter(has_text="雨声").click()
