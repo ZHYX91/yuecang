@@ -173,6 +173,20 @@ def exercise(page, base, model):
     location.get_by_role("button", name="调整后采纳").click()
     replacement = location.get_by_role("textbox", name="调整建议文字")
     replacement.fill("院檐上")
+    expect(page.get_by_role("button", name="保存修改", exact=False)).to_be_disabled()
+    expect(page.get_by_label("查看修订", exact=True)).to_be_disabled()
+    expect(rhythm.get_by_role("button", name="采纳", exact=True)).to_be_disabled()
+    # Reading another paragraph may unmount the edited suggestion card. Its
+    # replacement remains available, and returning restores the same draft.
+    reading = page.get_by_role("navigation", name="整理稿阅读导航")
+    reading.get_by_role("button", name="对照原件", exact=True).click()
+    reading.get_by_role("button", name="上一块", exact=True).click()
+    held = page.get_by_label("保留的建议调整", exact=True)
+    expect(held.get_by_role("textbox", name="调整建议文字")).to_have_value("院檐上")
+    held.get_by_role("button", name="定位对应段落", exact=True).click()
+    expect(held).to_have_count(0)
+    expect(replacement).to_have_value("院檐上")
+    reading.get_by_role("button", name="收起原件对照", exact=True).click()
     location_id = proposal_for("屋檐上")["id"]
     clicked_post(location.get_by_role("button", name="保存并采纳"), f"/api/proposals/{location_id}/decide")
     adjusted = head()
@@ -180,10 +194,26 @@ def exercise(page, base, model):
     assert adjusted["changes"][0]["actor"] == "user-adjusted-ai"
     assert adjusted["changes"][0]["payload"]["manuscript_basis"]["revision_id"] == second["revision_id"]
 
-    # The author edits across the other pending span. Stale advice can still be dismissed.
+    # Another window edits the proposal's original sentence while a replacement
+    # is being drafted here. Keep the draft available until it is discarded.
+    rhythm.get_by_role("button", name="调整后采纳").click()
+    rhythm.get_by_role("textbox", name="调整建议文字").fill("缓缓地落")
     new_second = prefix + SECOND.replace("屋檐上", "院檐上").replace("还在落", "停了")
-    second_input.fill(new_second)
-    clicked_post(page.get_by_role("button", name="保存修改", exact=False), branch + "/edits")
+    other_writer = page.context.browser.new_context()
+    try:
+        remote = other_writer.request
+        headers = {"X-Yuecang-CSRF": remote.get(base + "/api/session").json()["csrf_token"]}
+        current = head()
+        response = remote.post(base + branch + "/edits", headers=headers, data={
+            "expected_revision_id": current["id"], "operations": [{"block_id": current["blocks"][1]["id"], "text": new_second}]})
+        assert response.ok, response.text()
+        expect(held.get_by_role("textbox", name="调整建议文字")).to_have_value("缓缓地落", timeout=20000)
+        expect(page.get_by_role("button", name="查看当前稿", exact=True)).to_be_disabled()
+        expect(held.get_by_role("button", name="保存并采纳")).to_be_disabled()
+        held.get_by_role("button", name="取消调整", exact=True).click()
+        page.get_by_role("button", name="查看当前稿", exact=True).click()
+    finally:
+        other_writer.close()
     expect(rhythm).to_contain_text("原句已改变")
     expect(rhythm.get_by_role("button", name="采纳", exact=True)).to_be_disabled()
     before_reject = head()["id"]
@@ -245,6 +275,45 @@ def exercise(page, base, model):
         expect(page.get_by_label(f"编辑第 {number} 块", exact=True)).to_have_value(text)
     expect(page.get_by_role("navigation", name="整理稿阅读导航")).to_contain_text("13 / 13")
     assert len(head()["blocks"]) == 13 and not page_errors
+
+    # An edited suggestion survives a manuscript page change and also a remote
+    # dismissal of that proposal. The author can still copy or discard the draft.
+    current = head()
+    target = current["blocks"][0]
+    headers = {"X-Yuecang-CSRF": get("/api/session")["csrf_token"]}
+    response = client.post(base + "/api/revisions/" + current["id"] + "/review", headers=headers, data={
+        "provider": "offline", "mode": "polish", "branch_id": book["branch_id"],
+        "ranges": [{"block_id": target["id"], "start": 0, "end": len(target["text"])}]})
+    assert response.ok, response.text()
+    request = response.json()
+    start = target["text"].index("门口")
+    response = client.post(base + "/api/review-requests/" + request["id"] + "/response", headers=headers, data={
+        "corrections": [{"block_id": target["id"], "start": start, "end": start + 2, "old_text": "门口",
+                         "new_text": "门前", "reason": "门口措辞", "evidence": []},
+                        {"block_id": target["id"], "start": 0, "end": 1, "old_text": "他",
+                         "new_text": "他便", "reason": "连接措辞", "evidence": []}]})
+    assert response.ok, response.text()
+    page.locator(".revision-editor > .pager").get_by_role("button", name="上一页", exact=True).click()
+    wording = row.get_by_label("段落润色建议", exact=True).filter(has_text="门口措辞")
+    expect(wording).to_be_visible()
+    wording.get_by_role("button", name="调整后采纳").click()
+    wording.get_by_role("textbox", name="调整建议文字").fill("门边")
+    other_wording = row.get_by_label("段落润色建议", exact=True).filter(has_text="连接措辞")
+    other_id = proposal_for("他")["id"]
+    clicked_post(other_wording.get_by_role("button", name="驳回"), f"/api/proposals/{other_id}/decide")
+    expect(wording.get_by_role("textbox", name="调整建议文字")).to_have_value("门边")
+    page.locator(".revision-editor > .pager").get_by_role("button", name="下一页", exact=True).click()
+    expect(held.get_by_role("textbox", name="调整建议文字")).to_have_value("门边")
+    proposal_id = proposal_for("门口")["id"]
+    response = client.post(base + "/api/proposals/" + proposal_id + "/decide", headers=headers, data={"decision": "reject"})
+    assert response.ok, response.text()
+    page.locator(".revision-editor > .pager").get_by_role("button", name="上一页", exact=True).click()
+    expect(held.get_by_role("textbox", name="调整建议文字")).to_have_value("门边")
+    expect(page.get_by_label("查看修订", exact=True)).to_be_disabled()
+    held.get_by_role("button", name="取消调整", exact=True).click()
+    expect(held).to_have_count(0)
+    expect(page.get_by_label("查看修订", exact=True)).to_be_enabled()
+    assert not page_errors
 
 
 if __name__ == "__main__":

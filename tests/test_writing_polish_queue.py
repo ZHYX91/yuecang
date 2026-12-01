@@ -165,3 +165,63 @@ def test_provider_or_branch_change_prevents_unintended_delivery(manuscript, monk
     if when == "before_preparation":
         assert not wb.state()["review_requests"]
     assert queue.claim() is None
+
+
+@pytest.mark.parametrize("legacy_checkpoint", [False, True])
+def test_recovered_preparation_reuses_frozen_batches_after_budget_change(manuscript, monkeypatch, legacy_checkpoint):
+    wb, draft = manuscript
+    queue = JobQueue(wb.project)
+    monkeypatch.setattr("yuecang.ai.MAX_TARGET_CHARS", 8)
+    edit(wb, draft, 1, "山中的溪水安静地流着。" * 4, auto_polish=MODEL)
+    preparer = queue.claim()
+    prepared = dispatch(wb.project, preparer)
+    if legacy_checkpoint:
+        with wb.project.transaction() as db:
+            db.execute("UPDATE jobs SET checkpoint=json_remove(checkpoint,'$.review_request_ids') WHERE id=?", (preparer["id"],))
+    calls = install_model(monkeypatch)
+    # A second worker can already deliver a child while the first worker has
+    # registered the batches but has not yet finished its preparation job.
+    assert queue.run_one()["state"] == "succeeded" and len(calls) == 1
+    wb.project.save_settings({"ai": {"max_output_tokens": 2000}})
+    with wb.project.transaction() as db:
+        db.execute("UPDATE jobs SET lease_until=0 WHERE id=?", (preparer["id"],))
+    recovered = queue.claim()
+    assert recovered["id"] == preparer["id"] and recovered["token"] != preparer["token"]
+    assert dispatch(wb.project, recovered) == prepared
+    queue.finish(recovered["id"], recovered["token"], prepared)
+    while queue.run_one() is not None:
+        pass
+    assert len(wb.state()["review_requests"]) == len(calls) == prepared["batch_count"]
+    assert {r["id"] for r in wb.state()["review_requests"]} == set(prepared["request_ids"])
+
+
+def test_old_provider_failure_does_not_change_retry_status(manuscript, monkeypatch):
+    wb, draft = manuscript
+    queue = JobQueue(wb.project)
+    review = ReviewService(wb)
+    edit(wb, draft, 1, "暮雨又落在灯下。", auto_polish=MODEL)
+    prepared = queue.run_one()
+    request_id, = prepared["result"]["request_ids"]
+    sending = queue.claim()
+    events_before_failure = None
+
+    def reply(incoming):
+        nonlocal events_before_failure
+        queue.cancel(sending["id"])
+        queue.retry(sending["id"], acknowledge_external=True)
+        replacement = queue.claim()
+        assert replacement["id"] == sending["id"] and replacement["token"] != sending["token"]
+        # The replacement worker has begun its own authorized provider call.
+        with wb.project.transaction() as db:
+            db.execute("UPDATE review_requests SET status='sending' WHERE id=?", (request_id,))
+        queue.mark_external_started(replacement["id"], replacement["token"])
+        events_before_failure = wb.state()["event_id"]
+        return httpx.Response(503)
+
+    client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **options: client(transport=httpx.MockTransport(reply), **options))
+    with pytest.raises(DomainError) as failed:
+        review.run_http(request_id, job=sending)
+    assert failed.value.code == "stale_job"
+    assert review.get(request_id)["status"] == "sending"
+    assert wb.state()["event_id"] == events_before_failure

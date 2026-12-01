@@ -16,7 +16,8 @@ STYLE_MODES = {"polish", "condense"}
 STYLE_TEXT = {"paragraph", "heading", "list", "footnote"}
 # Compare numeric literals in context so replacing a decimal point or removing a
 # percent sign cannot silently change a value in a wording-only proposal.
-NUMBERS = re.compile(r"[+−-]?\d+(?:[.,，．:：/-]\d+)*(?:[ \t]*(?:[%％‰]|(?:mg|[kcm]?g|[cmk]?m|[mµμ]?L|[mk]?Hz)(?![a-zA-Z])))?")
+# Capture value and unit separately so their spacing remains a formatting edit.
+NUMBERS = re.compile(r"([+−-]?\d+(?:[.,，．:：/-]\d+)*)(?:[ \t]*([%％‰]|(?:mg|[kcm]?g|[cmk]?m|[mµμ]?L|[mk]?Hz)(?![a-zA-Z])))?")
 
 
 STRUCTURE_PROMPT = """

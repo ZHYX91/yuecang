@@ -42,6 +42,28 @@ class ReviewService:
     def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None, saved_job=None):
         if provider not in {"offline", "http"}:
             raise DomainError("provider", "未知模型服务类型")
+        if saved_job is not None:
+            with self.project.transaction() as db:
+                self.wb._job_guard(db, saved_job)
+                current_job = self.project.row("jobs", saved_job["id"], db)
+                checkpoint = json.loads(current_job["checkpoint"])
+                ids = checkpoint.get("review_request_ids", [])
+                if not ids and current_job["attempt"] > 1:
+                    # Older versions registered the children without a result
+                    # checkpoint. Recover those exact requests once on retry.
+                    binding = saved_job["payload"]
+                    previous = db.execute("SELECT id,payload_sha FROM review_requests WHERE revision_id=? AND branch_id=? AND provider=? ORDER BY created,id",
+                                          (binding["revision_id"], binding["branch_id"], provider))
+                    for row in previous:
+                        payload = self.project.read_json(row["payload_sha"])
+                        if payload.get("trigger") == "writing" and payload.get("provider_key") == binding["provider_key"]:
+                            ids.append(row["id"])
+                    if ids:
+                        self.wb._job_guard(db, saved_job)
+                        checkpoint["review_request_ids"] = ids
+                        db.execute("UPDATE jobs SET checkpoint=? WHERE id=?", (canonical(checkpoint), saved_job["id"]))
+            if ids:
+                return {**self.get(ids[0]), "request_ids": ids, "batch_count": len(ids)}
         revision = self.wb.revision(revision_id)
         branch_id = branch_id or revision["branch_id"]
         if not branch_id or (saved_job is None and self.project.row("branches", branch_id)["head_revision_id"] != revision_id):
@@ -202,6 +224,13 @@ class ReviewService:
                 if saved_job is not None:
                     from yuecang.jobs import JobQueue
                     JobQueue(self.project).enqueue("review", {"request_id": request_id}, "review:" + request_id, db=db)
+            if saved_job is not None:
+                # Freeze this preparation result with its children. Recovering a
+                # worker after this commit must not rebuild batches from changed
+                # settings and send the same author text a second time.
+                checkpoint = json.loads(self.project.row("jobs", saved_job["id"], db)["checkpoint"])
+                checkpoint["review_request_ids"] = request_ids
+                db.execute("UPDATE jobs SET checkpoint=? WHERE id=?", (canonical(checkpoint), saved_job["id"]))
         return {**self.get(request_ids[0]), "request_ids": request_ids, "batch_count": len(request_ids)}
 
     @staticmethod
@@ -470,6 +499,7 @@ class ReviewService:
                 return received
         except Exception as exc:
             with self.project.transaction() as db:
+                self.wb._job_guard(db, job)
                 db.execute("UPDATE review_requests SET status='needs_attention' WHERE id=? AND status='sending'", (request_id,))
                 self.project.event(db, "review.status", request_id)
             if isinstance(exc, DomainError):

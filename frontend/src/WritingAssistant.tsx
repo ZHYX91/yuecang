@@ -20,7 +20,7 @@ export function WritingToggle({ config, enabled, toggle }: {
   );
 }
 
-type Suggestion = {
+export type Suggestion = {
   id: string; block_id: string; old_text: string; new_text: string; reason: string; risk: string; stale: boolean;
 };
 
@@ -51,11 +51,11 @@ export function useWritingSuggestions(revisionId: string, branchId: string, bloc
     setOffset: (next: number) => setPage({ scope, offset: next }) };
 }
 
-export function WritingSuggestion({ item, revisionId, disabled, open }: {
+export function WritingSuggestion({ item, revisionId, disabled, open, replacement, onReplacement }: {
   item: Suggestion; revisionId: string; disabled: boolean; open: (id: string) => void;
+  replacement: string | null; onReplacement: (text: string | null) => void;
 }) {
   const { run, busy } = useWorkbench();
-  const [replacement, setReplacement] = useState<string | null>(null);
   const accept = !disabled && !item.stale && !busy;
   const decide = async (apply: boolean) => {
     const result = await run(apply ? '已将建议保存为新修订。' : '已驳回建议。', () =>
@@ -64,7 +64,10 @@ export function WritingSuggestion({ item, revisionId, disabled, open }: {
         ...(apply && { expected_revision_id: revisionId }),
         ...(apply && replacement !== null && { replacement }),
       }));
-    if (apply && result?.revision_id) open(result.revision_id);
+    if (result) {
+      onReplacement(null);
+      if (apply && result.revision_id) open(result.revision_id);
+    }
   };
   return <aside className="writing-suggestion" aria-label="段落润色建议">
     <strong>润色建议</strong> {item.risk === 'high' && <span className="unsaved">高风险，请核对原句</span>}
@@ -72,12 +75,12 @@ export function WritingSuggestion({ item, revisionId, disabled, open }: {
     <p>建议　{item.new_text || '（删除所选文字）'}</p>
     <p className="muted">{item.reason}</p>
     {item.stale && <p role="status">原句已改变，请重新审阅。</p>}
-    {replacement !== null && <label>调整建议文字<textarea value={replacement}
-      onChange={e => setReplacement(e.target.value)} /></label>}
+    {replacement !== null && <label>调整建议文字<textarea value={replacement} readOnly={!!busy}
+      onChange={e => onReplacement(e.target.value)} /></label>}
     <div className="button-row">
       <button className="button small" disabled={!accept} onClick={() => void decide(true)}>
         {replacement === null ? '采纳' : '保存并采纳'}</button>
-      <button className="button small" disabled={!accept} onClick={() => setReplacement(replacement === null ? item.new_text : null)}>
+      <button className="button small" disabled={replacement === null ? !accept : !!busy} onClick={() => onReplacement(replacement === null ? item.new_text : null)}>
         {replacement === null ? '调整后采纳' : '取消调整'}</button>
       <button className="text-button" disabled={!!busy} onClick={() => void decide(false)}>驳回</button>
     </div>
