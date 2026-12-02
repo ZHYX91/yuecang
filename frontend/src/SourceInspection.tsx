@@ -44,6 +44,7 @@ export default function SourceInspection({
   add?: (spans: SelectedSpan[]) => void;
 }) {
   const { state, run, busy, notify } = useWorkbench();
+  const [open, setOpen] = useState(false);
   const [report, setReport] = useState<RecordData | null>(null);
   const [analysisLoading, setAnalysisLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState('');
@@ -71,7 +72,7 @@ export default function SourceInspection({
     matches.setPage(0);
   };
   useVisibleEffect(() => {
-    if (report?.source_id === source.id) return;
+    if (!open || report?.source_id === source.id) return;
     const controller = new AbortController();
     setAnalysisLoading(true);
     setAnalysisError('');
@@ -84,15 +85,17 @@ export default function SourceInspection({
         if (!controller.signal.aborted) acceptReport(result);
       })
       .catch((error) => {
-        if (error.name !== 'AbortError') setAnalysisError(error.message);
+        if (!controller.signal.aborted) setAnalysisError(error.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setAnalysisLoading(false);
       });
     return () => controller.abort();
-  }, [source.id]);
+  }, [source.id, open]);
   useVisibleEffect(() => {
+    if (!open) return;
     const controller = new AbortController();
+    setReviewError('');
     void api(`/api/sources/${source.id}/boundary-reviews`, { signal: controller.signal })
       .then((result) => {
         if (controller.signal.aborted) return;
@@ -104,10 +107,10 @@ export default function SourceInspection({
         ]);
       })
       .catch((error) => {
-        if (error.name !== 'AbortError') setReviewError(error.message);
+        if (!controller.signal.aborted) setReviewError(error.message);
       });
     return () => controller.abort();
-  }, [source.id]);
+  }, [source.id, open]);
   const inspect = async () => {
     setReport(null);
     const result = await run('', () => post(`/api/sources/${source.id}/inspect`));
@@ -189,10 +192,10 @@ export default function SourceInspection({
         <Issues issues={['来源检查未覆盖全部内容，以下线索并非完整结果；其余范围仍需核对。']} />
       )}
       <Issues issues={analysisError ? [analysisError] : []} />
-      <details className="source-tools">
+      <details className="source-tools" onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
           混书线索与已知图书匹配
-          {analysisLoading && ' · 正在本地检查…'}
+          {open && analysisLoading && ' · 正在本地检查…'}
           {staleReport && ' · 需重新检查'}
           {report && !staleReport && ` · ${pendingCount} 处待核查`}
         </summary>

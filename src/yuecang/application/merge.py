@@ -1,18 +1,19 @@
 """Bounded textual three-way merging; unsupported structure stays unresolved."""
 from __future__ import annotations
 
-import json
-import time
+from collections import defaultdict
+from itertools import batched
 
 from yuecang.core.hashing import sha256_json, sha256_text
 from yuecang.core.text_diff import compare_texts
-from yuecang.storage.project import DomainError, canonical, uid
+from yuecang.storage.project import DomainError, uid
 
 FIELDS = {"title", "author", "language", "edition", "translator"}
 TEXT_TYPES = {"paragraph", "heading", "code", "footnote"}
 BLOCK_BUDGET = 200_000
 TOTAL_BUDGET = 2_000_000
 CHANGE_BUDGET = 256
+HISTORY_LIMIT = 10_000
 
 
 def _head(wb, branch_id, expected):
@@ -23,11 +24,15 @@ def _head(wb, branch_id, expected):
 
 
 def fork_revision(wb, revision_id, name):
-    revision = wb.revision(revision_id)
     if not isinstance(name, str) or not name.strip() or len(name) > 200:
         raise DomainError("branch_name", "请填写200字以内的分支名称")
+    try:
+        name.encode("utf-8")
+    except UnicodeError as exc:
+        raise DomainError("branch_name", "分支名称包含无效字符") from exc
     branch_id = uid()
     with wb.project.transaction() as db:
+        revision = wb.project.row("revisions", revision_id, db)
         db.execute("INSERT INTO branches VALUES(?,?,?,?,0)", (branch_id, revision["book_id"], name.strip(), revision_id))
         wb.project.event(db, "branch.forked", branch_id, {"revision_id": revision_id})
     return wb.project.row("branches", branch_id)
@@ -40,59 +45,56 @@ def edit_metadata(wb, branch_id, expected_revision_id, changes):
         raise DomainError("metadata_fields", "只可修改题名、作者、语言、版本标签和译者")
     if any(not isinstance(v, str) or len(v) > 1000 for v in changes.values()) or any(k in changes and not changes[k].strip() for k in ("title", "language")):
         raise DomainError("metadata_value", "元数据必须为有限长度文字，题名和语言不能为空")
+    try:
+        for value in changes.values():
+            value.encode("utf-8")
+    except UnicodeError as exc:
+        raise DomainError("metadata_value", "元数据包含无效字符") from exc
     metadata = {**revision["metadata"], **changes}
     if metadata == revision["metadata"]:
         return {"revision_id": expected_revision_id, "branch_id": branch_id, "unchanged": True, "revision": revision}
-    new_id = uid()
-    with wb.project.transaction() as db:
-        current = wb.project.row("branches", branch_id, db)
-        if current["head_revision_id"] != expected_revision_id or current["version"] != branch["version"]:
-            raise DomainError("revision_conflict", "分支已经变化，元数据未保存", 409)
-        db.execute("INSERT INTO revisions VALUES(?,?,?,?,?,?,?,?,?)", (new_id, revision["book_id"], revision["edition_id"], expected_revision_id,
-                   revision["document_sha"], canonical(metadata), "draft", canonical(revision["issues"]), time.time()))
-        db.execute("UPDATE branches SET head_revision_id=?,version=version+1 WHERE id=?", (new_id, branch_id))
-        wb._revision_refs(db, new_id, revision["document_sha"], revision["blocks"])
-        db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?,?)", (uid(), expected_revision_id, new_id, "user", None,
-                   canonical({"type": "metadata", "before": revision["metadata"], "after": metadata}), time.time()))
-        wb.project.event(db, "revision.metadata_edited", new_id)
-    return {"revision_id": new_id, "branch_id": branch_id, "revision": wb.revision(new_id)}
+    operation = {"id": uid(), "type": "metadata", "before": revision["metadata"], "after": metadata}
+    return wb._commit_edits(branch, revision, None, [operation], "user", None, None, metadata=metadata)
 
 
-def _chain(wb, revision):
-    result = {}
-    while revision:
-        if revision["id"] in result or len(result) >= 10000:
-            raise DomainError("merge_history", "修订历史存在循环或超过比较上限")
-        result[revision["id"]] = revision
-        # History traversal loads relation rows, not a copy of every full book.
-        revision = wb.project.row("revisions", revision["parent_id"]) if revision.get("parent_id") else None
-    return result
+def _chain(db, revision_id):
+    rows = db.execute("""WITH RECURSIVE path(id,parent_id,depth) AS (
+        SELECT id,parent_id,0 FROM revisions WHERE id=?
+        UNION ALL SELECT r.id,r.parent_id,depth+1 FROM revisions r JOIN path p ON r.id=p.parent_id
+        WHERE depth<?
+    ) SELECT id,parent_id FROM path ORDER BY depth""", (revision_id, HISTORY_LIMIT - 1)).fetchall()
+    if not rows or rows[-1]["parent_id"] is not None:
+        raise DomainError("merge_history", "修订历史不完整、存在循环或超过比较上限")
+    return {row["id"]: row["parent_id"] for row in rows}
 
 
-def _lineage(wb, base, chain, tip):
+def _lineage(db, base, chain, tip):
     mapping = {b["id"]: b["id"] for b in base["blocks"]}
-    path, current = [], tip
-    while current["id"] != base["id"]:
+    path, current = [], tip["id"]
+    while current != base["id"]:
         path.append(current)
-        current = chain[current["parent_id"]]
+        current = chain[current]
     order = [b["id"] for b in base["blocks"]]
-    for revision in reversed(path):
-        with wb.project.connect() as db:
-            operations = db.execute("SELECT payload FROM operations WHERE output_revision=? ORDER BY created,id", (revision["id"],)).fetchall()
-        processed_matches = set()
-        for row in operations:
-            operation = json.loads(row["payload"])
-            if operation.get("type") == "metadata":
-                continue
-            if operation.get("type") == "replace_match":
-                pair = (operation.get("input_block"), operation.get("output_block"))
-                if pair in processed_matches:
+    for revisions in batched(reversed(path), 128):
+        operations = defaultdict(list)
+        params = ",".join("?" for _ in revisions)
+        for out, kind, input_block, output_block in db.execute(f"""SELECT output_revision,
+                json_extract(payload,'$.type'), json_extract(payload,'$.input_block'), json_extract(payload,'$.output_block')
+            FROM operations WHERE output_revision IN ({params}) ORDER BY created,id""", revisions):
+            operations[out].append((kind, input_block, output_block))
+        for revision_id in revisions:
+            processed_matches = set()
+            for kind, input_block, output_block in operations[revision_id]:
+                if kind == "metadata":
                     continue
-                processed_matches.add(pair)
-            if operation.get("type") not in {"replace", "delete", "replace_match", "restore_block"} or operation.get("input_block") not in mapping:
-                return None
-            identity = mapping.pop(operation["input_block"])
-            mapping[operation["output_block"]] = identity
+                if kind == "replace_match":
+                    pair = (input_block, output_block)
+                    if pair in processed_matches:
+                        continue
+                    processed_matches.add(pair)
+                if kind not in {"replace", "delete", "replace_match", "restore_block"} or input_block not in mapping:
+                    return None
+                mapping[output_block] = mapping.pop(input_block)
     if [mapping.get(b["id"]) for b in tip["blocks"]] != order:
         return None
     return {mapping[b["id"]]: b for b in tip["blocks"]}
@@ -180,16 +182,18 @@ def merge_branch(wb, branch_id, expected_revision_id, other_revision_id, resolut
     left, right = wb.revision(expected_revision_id), wb.revision(other_revision_id)
     if left["book_id"] != right["book_id"] or left["edition_id"] != right["edition_id"]:
         raise DomainError("merge_edition", "只能合并同一本书、同一版本的整理稿")
-    lchain, rchain = _chain(wb, left), _chain(wb, right)
-    base_id = next((key for key in lchain if key in rchain), None)
-    if base_id is None:
-        return {"merged": False, "conflicts": [], "unresolved": [{"code": "no_common_ancestor"}]}
-    base = wb.revision(base_id)
-    binding = {"base_revision_id": base_id, "left_revision_id": left["id"], "right_revision_id": right["id"]}
-    different_fields = [k for k in FIELDS if left["metadata"].get(k) != right["metadata"].get(k)]
-    if different_fields:
-        return {**binding, "merged": False, "conflicts": [], "unresolved": [{"code": "metadata_difference", "fields": sorted(different_fields)}]}
-    lblocks, rblocks = _lineage(wb, base, lchain, left), _lineage(wb, base, rchain, right)
+    with wb.project.connect() as db:
+        db.execute("BEGIN")
+        lchain, rchain = _chain(db, left["id"]), _chain(db, right["id"])
+        base_id = next((key for key in lchain if key in rchain), None)
+        if base_id is None:
+            return {"merged": False, "conflicts": [], "unresolved": [{"code": "no_common_ancestor"}]}
+        binding = {"base_revision_id": base_id, "left_revision_id": left["id"], "right_revision_id": right["id"]}
+        different_fields = [k for k in FIELDS if left["metadata"].get(k) != right["metadata"].get(k)]
+        if different_fields:
+            return {**binding, "merged": False, "conflicts": [], "unresolved": [{"code": "metadata_difference", "fields": sorted(different_fields)}]}
+        base = {"id": base_id, "blocks": wb.project.read_json(wb.project.row("revisions", base_id, db)["document_sha"])}
+        lblocks, rblocks = _lineage(db, base, lchain, left), _lineage(db, base, rchain, right)
     if lblocks is None or rblocks is None:
         return {**binding, "merged": False, "conflicts": [], "unresolved": [{"code": "unsupported_structure_change"}]}
     operations, conflicts, unresolved, used, budget = [], [], [], set(), 0

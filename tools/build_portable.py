@@ -26,6 +26,7 @@ from urllib.parse import unquote, urlsplit
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+FRONTEND_NOTICES = "THIRD-PARTY-NOTICES.txt"
 IGNORED_NAMES = {"site-packages", "__pycache__", "test", "tests", ".git", ".pytest_cache"}
 RUNTIME_ROOT_IGNORES = {"include", "libs", "Scripts", "tcl"}
 # setup-python may add versioned links. The launcher only uses python.exe;
@@ -49,7 +50,11 @@ def is_link(path):
 def safe_path(path):
     path = Path(path).expanduser().absolute()
     for current in (path, *path.parents):
-        if current.exists() and is_link(current):
+        try:
+            linked = is_link(current)
+        except FileNotFoundError:
+            continue
+        if linked:
             raise ValueError(f"linked_path_not_allowed: {current}")
     return path.resolve()
 
@@ -117,6 +122,8 @@ def validate_frontend(files):
             raise ValueError(f"frontend_asset_missing: {reference}")
     if any(not urlsplit(reference).path.endswith(".js") for reference in references.scripts):
         raise ValueError("built_frontend_missing: scripts must be compiled JavaScript")
+    if not files.get(FRONTEND_NOTICES, b"").strip():
+        raise ValueError("frontend_notices_missing: run npm run build in frontend before packaging")
 
 
 def project_wheel(repository, target):
@@ -178,6 +185,7 @@ def license_inventory(output, site):
                          "license_files": sorted(set(licenses))})
     notice = ["YueCang Windows 便携运行候选", "", "CPython 许可证：runtime/LICENSE.txt", "",
               "第三方依赖许可证随各软件包原样保留。完整文件位置见 licenses.json。",
+              "浏览器界面第三方声明：runtime/Lib/site-packages/yuecang/web/dist/THIRD-PARTY-NOTICES.txt。",
               "OCR 可选组件 Tesseract 未打包；需要时安装并提供 eng/chi_sim 语言包。未安装会显示明确问题。", "",
               "DOC 转换器 LibreOffice / Word / WPS 未打包；默认仅使用已安装的 LibreOffice。", "",
               *(f"{p['name']}=={p['version']}" for p in packages), ""]
@@ -208,8 +216,9 @@ def build(options):
     if not (runtime / "python.exe").is_file() or not (runtime / "python312.dll").is_file():
         raise ValueError("explicit_cpython_312_directory_required")
     runtime_info = json.loads(subprocess.check_output([str(runtime / "python.exe"), "-I", "-B", "-c",
-        "import sys,struct,json; print(json.dumps({'version':sys.version.split()[0], 'bits':struct.calcsize('P')*8, 'platform':sys.platform}))"], text=True))
-    if not runtime_info["version"].startswith("3.12.") or runtime_info["bits"] != 64 or runtime_info["platform"] != "win32":
+        "import json, struct, sys, sysconfig; print(json.dumps({'version': sys.version.split()[0], "
+        "'bits': struct.calcsize('P') * 8, 'platform': sys.platform, 'target': sysconfig.get_platform()}))"], text=True))
+    if not runtime_info["version"].startswith("3.12.") or runtime_info["target"] != "win-amd64":
         raise ValueError("cpython_312_windows_x64_required")
     if output.exists() or output.is_relative_to(runtime) or output.is_relative_to(repository):
         raise ValueError("output_must_be_new_and_outside_runtime_and_repository")

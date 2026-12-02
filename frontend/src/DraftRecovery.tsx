@@ -1,41 +1,59 @@
+import { useState } from 'react';
 import { date } from './components';
 import type { DraftEntry } from './manuscriptDraft';
 
-export default function DraftRecovery({ entries, revision, busy, restore, discard }: {
-  entries: DraftEntry[];
-  revision: string;
+type DraftActions = {
   busy: boolean;
   restore: (entry: DraftEntry) => void;
   discard: (entry: DraftEntry) => void;
+};
+
+export default function DraftRecovery({ entries, revision, ...actions }: DraftActions & {
+  entries: DraftEntry[];
+  revision: string;
 }) {
   if (!entries.length) return null;
   return (
     <section className="writing-recovery" aria-label="可恢复的本地草稿">
       <h3>本浏览器有未保存草稿</h3>
       <ul>
-        {entries.map(entry => {
-          const edits = Object.values(entry.draft.edits).sort((a, b) => a.number - b.number);
-          const stale = entry.draft.revision !== revision;
-          return <li key={entry.key}>
-            <p>{date(entry.draft.updated)} · {edits.length + Number(!!entry.draft.append)} 段
-              {stale && ' · 基于旧版本'}</p>
-            <div className="timeline-actions">
-              {!stale && <button type="button" className="button small" disabled={busy}
-                onClick={() => restore(entry)}>恢复草稿</button>}
-              <button type="button" className="text-button" disabled={busy}
-                onClick={() => discard(entry)}>丢弃此草稿</button>
-            </div>
-            <details>
-              <summary>{stale ? '查看并复制草稿文字' : '预览草稿'}</summary>
-              {stale && <p>当前稿已变化，可复制文字后在当前稿中重新编辑。</p>}
-              {edits.map(edit => <label key={edit.number}>原稿第 {edit.number} 块
-                <textarea readOnly rows={3} value={edit.text} /></label>)}
-              {entry.draft.append && <label>待新增正文
-                <textarea readOnly rows={3} value={entry.draft.append} /></label>}
-            </details>
-          </li>;
-        })}
+        {entries.map(entry => <DraftOffer key={`${entry.key}/${entry.draft.updated}`}
+          entry={entry} stale={entry.draft.revision !== revision} {...actions} />)}
       </ul>
     </section>
   );
+}
+
+function DraftOffer({ entry, stale, busy, restore, discard }: DraftActions & {
+  entry: DraftEntry;
+  stale: boolean;
+}) {
+  const [preview, setPreview] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const { edits, append, updated } = entry.draft;
+  const editIds = Object.keys(edits);
+  const canRestore = !stale && (!append || !editIds.length);
+  return <li>
+    <p>{date(updated)} · {editIds.length + Number(!!append)} 段{stale && ' · 基于旧版本'}</p>
+    <div className="timeline-actions">
+      {canRestore && <button type="button" className="button small" disabled={busy}
+        onClick={() => restore(entry)}>恢复草稿</button>}
+      {confirming ? <>
+        <button type="button" className="button small" disabled={busy}
+          onClick={() => discard(entry)}>确认丢弃</button>
+        <button type="button" className="text-button" onClick={() => setConfirming(false)}>取消</button>
+      </> : <button type="button" className="text-button" disabled={busy}
+        onClick={() => setConfirming(true)}>丢弃此草稿</button>}
+    </div>
+    <details onToggle={event => setPreview(event.currentTarget.open)}>
+      <summary>{canRestore ? '预览草稿' : '查看并复制草稿文字'}</summary>
+      {preview && <>
+        {!canRestore && <p>可复制下方文字，在当前稿中继续编辑。</p>}
+        {editIds.sort((a, b) => edits[a].number - edits[b].number).map(id => <label key={id}>
+          原稿第 {edits[id].number} 块<textarea readOnly rows={3} value={edits[id].text} />
+        </label>)}
+        {append && <label>待新增正文<textarea readOnly rows={3} value={append} /></label>}
+      </>}
+    </details>
+  </li>;
 }

@@ -53,10 +53,16 @@ export default function Sources({
   const [encoding, setEncoding] = useState('auto');
   const [txtLayout, setTxtLayout] = useState('paragraphs');
   const [converter, setConverter] = useState('auto');
+  const [ocr, setOcr] = useState(false);
+  const importing = useRef(false);
   const [importOptions, setImportOptions] = useState<RecordData | null>(null);
   const [optionsError, setOptionsError] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const preview = useRef<HTMLElement>(null);
+  const showPreview = (id: string) => {
+    setSelected(id);
+    preview.current?.focus();
+  };
   useVisibleEffect(() => {
     if (importOptions) return;
     const controller = new AbortController();
@@ -86,25 +92,40 @@ export default function Sources({
       );
     }
   };
-  const importFiles = async (files: FileList | File[] | null, layout = txtLayout) => {
-    if (!files?.length) return false;
+  const importFiles = async (
+    files: FileList | File[] | null,
+    layout = txtLayout,
+    enableOcr = ocr,
+  ) => {
+    if (!files?.length || busy > 0 || importing.current) return false;
+    if (files.length > 100) {
+      notify('单次最多导入 100 个文件，请分批选择。', 'error');
+      return false;
+    }
+    if (Array.from(files).some((file) => file.size > 256 * 1024 * 1024)) {
+      notify('有文件超过 256 MiB 的单文件上限，请调整本批文件。', 'error');
+      return false;
+    }
+    importing.current = true;
     const form = new FormData();
     Array.from(files).forEach((file) => form.append('files', file));
     form.append('encoding', encoding);
     form.append('doc_converter', converter);
+    if (enableOcr) form.append('ocr', 'true');
     if (layout !== 'paragraphs') form.append('txt_layout', layout);
-    const result = await run(`${files.length} 个文件已提交，提取状态会自动更新。`, () =>
-      api('/api/imports', { method: 'POST', body: form }),
-    );
-    if (input.current) input.current.value = '';
-    return !!result;
+    try {
+      const result = await run(`${files.length} 个文件已提交，提取状态会自动更新。`, () =>
+        api('/api/imports', { method: 'POST', body: form }),
+      );
+      return !!result;
+    } finally {
+      importing.current = false;
+    }
   };
   return (
     <>
       <SectionHeading
-        eyebrow="SOURCE LIBRARY"
-        title="从每一份来源开始"
-        description="原件保留，结构提取。把散落的文件，整理成可信的图书。"
+        title="来源与导入"
         actions={
           <button
             className="button primary"
@@ -120,15 +141,20 @@ export default function Sources({
         ref={input}
         type="file"
         multiple
-        className="visually-hidden"
+        hidden
         aria-label="导入来源文件"
-        onChange={(event) => void importFiles(event.target.files)}
+        onChange={(event) => {
+          const files = Array.from(event.currentTarget.files || []);
+          event.currentTarget.value = '';
+          void importFiles(files);
+        }}
       />
       <div
         className={`import-strip ${dragging ? 'dragging' : ''}`}
         onDragOver={(event) => {
           event.preventDefault();
-          setDragging(true);
+          event.dataTransfer.dropEffect = busy > 0 ? 'none' : 'copy';
+          if (busy === 0) setDragging(true);
         }}
         onDragLeave={() => setDragging(false)}
         onDrop={(event) => {
@@ -143,16 +169,19 @@ export default function Sources({
         <div>
           <strong>
             将文件拖到这里，或
-            <button className="text-button" onClick={() => input.current?.click()}>
+            <button
+              className="text-button"
+              disabled={busy > 0}
+              onClick={() => input.current?.click()}
+            >
               选择文件
             </button>
           </strong>
           <p>TXT、Markdown、EPUB、DOC、DOCX、PDF、图片 · 原件与处理结果分别保存</p>
         </div>
-        <span className="local-chip">原件保留在本地</span>
       </div>
       <details className="import-options">
-        <summary>导入选项 · 文本编码与旧版 DOC 转换</summary>
+        <summary>导入选项 · 编码、DOC 转换与 OCR</summary>
         <div className="option-grid">
           <label>
             TXT / Markdown 编码
@@ -175,6 +204,7 @@ export default function Sources({
               aria-label="直接导入 TXT 分段方式"
               value={txtLayout}
               onChange={(e) => setTxtLayout(e.target.value)}
+              disabled={busy > 0}
             >
               <option value="paragraphs">按空行分段</option>
               <option value="lines">每个非空行作为一段</option>
@@ -206,8 +236,17 @@ export default function Sources({
             </select>
           </label>
         </div>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={ocr}
+            disabled={busy > 0}
+            onChange={(event) => setOcr(event.target.checked)}
+          />
+          对扫描 PDF 和图片启用 OCR
+        </label>
         <p className="field-help">
-          这些选项仅应用于本批相应格式。DOC 需要本机已安装的转换器；不会自动下载。
+          选项仅用于相应格式。DOC 需要本机转换器；OCR 需要本机 Tesseract 和语言包。
         </p>
         {(importOptions?.converters || [])
           .filter((option: RecordData) => !option.available && option.reason)
@@ -221,11 +260,9 @@ export default function Sources({
       <TxtLayoutPreview
         encoding={encoding}
         disabled={busy > 0}
-        onImport={(file, layout) => importFiles([file], layout)}
+        onImport={(file, layout) => importFiles([file], layout, false)}
       />
-      <p className="format-note">
-        Markdown 配图需要作为关联资源提供，缺失时会明确标记；扫描 PDF 的文字识别需要本机 OCR 工具。
-      </p>
+      <p className="format-note">Markdown 配图缺失时会在提取结果中标记。</p>
       <div className="sources-layout">
         <section className="card source-list-card">
           <div className="card-heading">
@@ -287,9 +324,10 @@ export default function Sources({
                   <button
                     data-source-id={source.id}
                     className={`source-list-row ${selected === source.id ? 'active' : ''}`}
+                    aria-pressed={selected === source.id}
                     onClick={() => {
                       remember('sources', [source]);
-                      setSelected(source.id);
+                      showPreview(source.id);
                     }}
                   >
                     <span className="file-type">
@@ -325,9 +363,14 @@ export default function Sources({
             onChange={pagination.setPage}
           />
         </section>
-        <section className="card source-preview" ref={preview}>
+        <section
+          className="card source-preview"
+          ref={preview}
+          tabIndex={-1}
+          aria-labelledby="source-preview-heading"
+        >
           <div className="card-heading">
-            <h2>来源预览</h2>
+            <h2 id="source-preview-heading">来源预览</h2>
             {selected && (
               <button
                 className="button small"
@@ -361,7 +404,7 @@ export default function Sources({
                     </span>
                     <button
                       className="button small"
-                      onClick={() => setSelected(candidate.other_source_id)}
+                      onClick={() => showPreview(candidate.other_source_id)}
                     >
                       查看来源
                     </button>
@@ -388,8 +431,7 @@ export default function Sources({
           sourceIds={organizationIds}
           onOpenSource={(id, name) => {
             remember('sources', [{ id, name }]);
-            setSelected(id);
-            preview.current?.scrollIntoView({ block: 'start' });
+            showPreview(id);
           }}
         />
       </Screen>

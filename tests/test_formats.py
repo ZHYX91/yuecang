@@ -57,6 +57,28 @@ def test_markdown_table_formula_footnote_local_and_remote_resource(tmp_path):
     assert len(resources) == 1 and Path(resources[0]["path"]).read_bytes() == _png()
 
 
+def test_markdown_nested_images_stay_with_their_top_level_blocks(tmp_path):
+    (tmp_path / "cover.png").write_bytes(_png())
+    text = (
+        "> 引用 ![图](cover.png#quote)\r\n\r\n"
+        "- 第一项 ![图](cover.png#list-one)\r\n"
+        "  - 第二层 ![图](cover.png#list-two)\r\n\r\n"
+        "普通段落 ![图](cover.png#paragraph)\r\n"
+    )
+    source = tmp_path / "book.md"
+    source.write_bytes(text.encode("utf-8"))
+    result = extract(source, resource_dir=tmp_path / "resources")
+
+    assert "".join(block["text"] for block in result.blocks) == text
+    assert [(block["attributes"]["markdown_block_type"],
+             [resource["original_reference"] for resource in block["resources"]])
+            for block in result.blocks if block["resources"]] == [
+        ("blockquote_open", ["cover.png#quote"]),
+        ("bullet_list_open", ["cover.png#list-one", "cover.png#list-two"]),
+        ("paragraph_open", ["cover.png#paragraph"]),
+    ]
+
+
 def test_ambiguous_encoding_and_unknown_format_are_explicit(tmp_path):
     source = tmp_path / "gb18030.txt"
     source.write_bytes("中文说明".encode("gb18030"))
@@ -138,6 +160,31 @@ def test_text_pdf_and_scanned_pdf_are_distinguished(tmp_path):
     assert any(i["code"] == "ocr_required" and i["page"] == 2 for i in result.issues)
     assert "pdf_layout_requires_review" in _codes(result)
     assert any(r["mime"] == "application/pdf" for b in result.blocks for r in b["resources"])
+
+
+def test_pdf_renders_multiple_scans_with_one_document(tmp_path, monkeypatch):
+    import pypdfium2
+    from pypdf import PdfWriter
+
+    source = tmp_path / "scans.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(64, 64)
+    writer.add_blank_page(64, 64)
+    writer.write(source)
+    opened = []
+    render = pypdfium2.PdfDocument
+
+    def open_document(path):
+        opened.append(path)
+        return render(path)
+
+    monkeypatch.setattr(pypdfium2, "PdfDocument", open_document)
+    monkeypatch.setattr("yuecang.formats.pdf._ocr_image", lambda *args: None)
+    result = extract(source, ocr=True, resource_dir=tmp_path / "resources")
+    assert opened == [str(source)]
+    assert [block["locator"]["page"] for block in result.blocks if block["type"] == "figure"] == [1, 2]
+    original = Path(result.blocks[0]["resources"][0]["path"])
+    assert original.read_bytes() == source.read_bytes()
 
 
 def test_image_without_ocr_tool_retains_original_and_reports_unavailable(tmp_path):

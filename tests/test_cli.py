@@ -2,6 +2,7 @@
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -21,14 +22,14 @@ def without_worker(monkeypatch):
 
 def test_browser_opens_only_after_its_actual_listener_is_ready(tmp_path, monkeypatch):
     without_worker(monkeypatch)
-    run = uvicorn.Server.run
+    serve = uvicorn.Server.serve
     server = None
     outcomes = []
 
-    def record_server(instance):
+    async def record_server(instance, **options):
         nonlocal server
         server = instance
-        return run(instance)
+        return await serve(instance, **options)
 
     def open_browser(url):
         try:
@@ -40,24 +41,36 @@ def test_browser_opens_only_after_its_actual_listener_is_ready(tmp_path, monkeyp
         finally:
             server.should_exit = True
 
-    monkeypatch.setattr(uvicorn.Server, "run", record_server)
+    monkeypatch.setattr(uvicorn.Server, "serve", record_server)
     monkeypatch.setattr(cli.webbrowser, "open", open_browser)
     assert cli.main(["--project", str(tmp_path / "library"), "serve", "--port", "0"]) == 0
     assert outcomes == [200]
 
 
 def test_failed_bind_never_opens_another_services_page(tmp_path, monkeypatch):
-    without_worker(monkeypatch)
+    library = tmp_path / "library"
     opened = threading.Event()
     monkeypatch.setattr(cli.webbrowser, "open", lambda url: opened.set())
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
         port = occupied.getsockname()[1]
-        with pytest.raises(SystemExit) as failed:
-            cli.main(["--project", str(tmp_path / "library"), "serve", "--port", str(port)])
-        assert failed.value.code != 0
-        assert not opened.wait(1.2)
+        assert cli.main(["--project", str(library), "serve", "--port", str(port)]) == 1
+        assert not library.exists()
+        assert not opened.is_set()
+
+
+def reset_windows_event_feed(port, cookie):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall((f"GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Cookie: yuecang-session={cookie}\r\n\r\n").encode("ascii"))
+        response = bytearray()
+        while b": heartbeat" not in response:
+            chunk = client.recv(4096)
+            assert chunk, response
+            response.extend(chunk)
+        # Abort the connected stream as a browser can do while closing a tab.
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("HH", 1, 0))
 
 
 def test_console_shutdown_closes_the_server_with_a_workbench_event_feed_open(tmp_path):
@@ -83,6 +96,8 @@ def test_console_shutdown_closes_the_server_with_a_workbench_event_feed_open(tmp
                     time.sleep(.05)
                 else:
                     pytest.fail("Server startup timed out: " + log.read_text())
+                if os.name == "nt":
+                    reset_windows_event_feed(port, client.cookies["yuecang-session"])
                 with client.stream("GET", "/api/events") as response:
                     assert response.status_code == 200
                     lines = response.iter_lines()
@@ -92,7 +107,9 @@ def test_console_shutdown_closes_the_server_with_a_workbench_event_feed_open(tmp
                     # Uvicorn re-raises Ctrl+Break after graceful Windows shutdown.
                     if os.name != "nt":
                         assert code == 0
-            assert "Application shutdown complete" in log.read_text()
+            shutdown_log = log.read_text()
+            assert "Application shutdown complete" in shutdown_log
+            assert "Exception in callback _ProactorBasePipeTransport" not in shutdown_log
         finally:
             if process.poll() is None:
                 process.kill()

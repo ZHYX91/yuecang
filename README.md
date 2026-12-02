@@ -6,7 +6,7 @@
 
 ## 开始使用
 
-Windows x64 候选包由验证工作流生成，保留期为 30 天。打开一次近期成功的运行，在 Artifacts 下载 `yuecang-windows-x64-提交号前12位`。下载后先解压外层文件，核对其中 `yuecang-版本-windows-x64.zip` 的 SHA-256 与 `SHA256SUMS.txt`，再解压安装 ZIP。[打开验证工作流](https://github.com/ZHYX91/yuecang/actions/workflows/verify.yml)
+Windows x64 候选包由验证工作流生成，保留期为 30 天。打开一次 `main` 分支的近期成功运行，在 Artifacts 下载 `yuecang-windows-x64-提交号前12位`。解压外层文件后，在该目录用 PowerShell 的 `Get-FileHash .\yuecang-*-windows-x64.zip -Algorithm SHA256` 计算安装 ZIP 的哈希值。确认结果与 `SHA256SUMS.txt` 一致后再解压安装 ZIP。[打开验证工作流](https://github.com/ZHYX91/yuecang/actions/workflows/verify.yml)
 
 便携包中自带 Python 和管理界面。双击 `start.cmd`，浏览器会打开 `http://127.0.0.1:8765`。在启动窗口按 Ctrl+C 可正常停止服务，正在执行的本地任务转为可继续状态，异常退出由下次启动检查租约后恢复。
 
@@ -44,7 +44,7 @@ Windows x64 候选包由验证工作流生成，保留期为 30 天。打开一�
 | PDF | 文本页提取；扫描页可选择 OCR |
 | PNG / JPEG / TIFF 等图片 | 保留原图，可选择 OCR |
 
-OCR 需要另行安装 Tesseract 和相应语言包，不自动下载。复杂排版、公式、扫描件不能保证无损还原；问题会保留在来源或导出报告中。当前单文件上限 256 MiB，压缩包展开上限 512 MiB。Markdown 引用的外部配图不会自动从其他目录搜集，缺失会提示。
+OCR 需要另行安装 Tesseract 和相应语言包，并在导入时启用。复杂排版、公式、扫描件不能保证无损还原；问题会保留在来源或导出报告中。当前单文件上限 256 MiB，压缩包展开上限 512 MiB。Markdown 引用的外部配图不会自动从其他目录搜集，缺失会提示。[导入选项](docs/usage.md#导入文件与扫描件)
 
 DOC 默认仅自动选用 LibreOffice，转换器不随产品打包。编码恢复单次上限 16 MiB，确认后生成独立新来源，原件及已有整理稿保留。
 

@@ -88,7 +88,7 @@ def exercise(page, base, model):
         return response.json()
 
     def navigate(name):
-        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=name, exact=True).click()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=name, exact=True).click()
 
     # This acceptance test owns its disposable provider settings and manuscript.
     assert get("/api/state")["totals"]["books"] == 0, "Use a fresh test project."
@@ -248,6 +248,17 @@ def exercise(page, base, model):
     assert not state["sources"] and not page_errors
 
     # Reconfiguring the service while typing must revoke automatic sends to the new model.
+    page.get_by_role("button", name="AI 校订", exact=True).click()
+    page.get_by_label("审阅方式", exact=True).select_option("http")
+    create_review = page.get_by_role("button", name="创建审阅请求", exact=True)
+    expect(create_review).to_be_enabled()
+    settings_headers = {"X-Yuecang-CSRF": get("/api/session")["csrf_token"]}
+    response = client.post(base + "/api/settings", headers=settings_headers, data={"ai": {"model": "updated-during-review"}})
+    assert response.ok, response.text()
+    expect(create_review).to_be_disabled(timeout=20000)
+    page.get_by_role("button", name="使用", exact=False).filter(has_text="updated-during-review").click()
+    expect(create_review).to_be_enabled()
+    page.locator(".review-request-form").get_by_role("button", name="取消", exact=True).click()
     switch.check()
     local_only = "作者保留在本页的另一段草稿。"
     append.fill(local_only)
@@ -258,21 +269,21 @@ def exercise(page, base, model):
     expect(switch).not_to_be_checked()
     expect(append).to_have_value(local_only)
 
-    # A second browser saves to the same branch. The old tab must keep the text
-    # available to copy and block navigation until the author explicitly discards it.
+    # A second browser saves to the same branch. Keep a copy of the old draft
+    # while opening the branch head, including a failed local backup and retry.
     other = page.context.browser.new_context()
     try:
         other_page = other.new_page()
         other_page.goto(base, wait_until="domcontentloaded", timeout=60000)
         nav = other_page.get_by_role("navigation", name="工作台导航")
-        nav.get_by_role("button", name="图书与版本", exact=True).click()
+        nav.get_by_role("link", name="图书与版本", exact=True).click()
         other_page.locator(".book-card").filter(has_text="雨声").click()
         other_page.locator(".branch-row").first.click()
         other_page.get_by_role("textbox", name="写下一段").fill("另一窗口保存的段落。")
         other_page.get_by_role("button", name="保存新段落").click()
         expect(other_page.get_by_label("编辑第 4 块", exact=True)).to_have_value("另一窗口保存的段落。")
         expect(page.get_by_role("button", name="查看当前稿")).to_be_disabled(timeout=20000)
-        expect(page.get_by_role("button", name="恢复此修订")).to_be_disabled()
+        expect(page.get_by_role("button", name="在时间线中恢复")).to_be_disabled()
         expect(append).to_have_value(local_only)
         expect(page.get_by_role("button", name="保存新段落")).to_be_disabled()
         with page.expect_popup() as popup:
@@ -280,7 +291,7 @@ def exercise(page, base, model):
         stale = popup.value
         try:
             stale.wait_for_load_state("domcontentloaded")
-            stale.get_by_role("navigation", name="工作台导航").get_by_role("button", name="图书与版本", exact=True).click()
+            stale.get_by_role("navigation", name="工作台导航").get_by_role("link", name="图书与版本", exact=True).click()
             stale.locator(".book-card").filter(has_text="雨声").click()
             stale.locator(".branch-row").first.click()
             offer = stale.get_by_role("region", name="可恢复的本地草稿")
@@ -290,9 +301,29 @@ def exercise(page, base, model):
             expect(offer.get_by_role("textbox", name="待新增正文")).to_have_value(local_only)
         finally:
             stale.close()
-        page.get_by_role("button", name="放弃本次修改").click()
-        page.get_by_role("button", name="查看当前稿").click()
+        keep = page.get_by_role("button", name="保留草稿，打开新稿", exact=True)
+        page.evaluate("""() => {
+            window.originalSave = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key, value) {
+                if (key.startsWith('yuecang:draft:')) throw new DOMException('synthetic', 'QuotaExceededError');
+                return window.originalSave.call(this, key, value);
+            };
+        }""")
+        keep.click()
+        expect(page.get_by_text("此浏览器无法更新本地草稿", exact=False)).to_be_visible()
+        expect(append).to_have_value(local_only)
+        page.evaluate("""() => {
+            Storage.prototype.setItem = window.originalSave;
+            delete window.originalSave;
+        }""")
+        keep.click()
         expect(page.get_by_label("编辑第 4 块", exact=True)).to_have_value("另一窗口保存的段落。")
+        offer = page.get_by_role("region", name="可恢复的本地草稿")
+        offer.get_by_text("查看并复制草稿文字", exact=True).click()
+        expect(offer.get_by_role("textbox", name="待新增正文")).to_have_value(local_only)
+        offer.get_by_role("button", name="丢弃此草稿", exact=True).click()
+        offer.get_by_role("button", name="确认丢弃", exact=True).click()
+        expect(offer).to_have_count(0)
         assert len(get("/api/state")["review_requests"]) == len(payloads) == 2
     finally:
         other.close()
@@ -306,6 +337,30 @@ def exercise(page, base, model):
         expect(page.get_by_label(f"编辑第 {number} 块", exact=True)).to_have_value(text)
     expect(page.get_by_role("navigation", name="整理稿阅读导航")).to_contain_text("13 / 13")
     assert len(head()["blocks"]) == 13 and not page_errors
+
+    # A page read failure must leave visible edits and their save/discard controls available.
+    last_field = page.get_by_label("编辑第 13 块", exact=True)
+    last_field.fill("分页暂时不可用时保留的草稿。")
+
+    def fail_previous(route):
+        url = urlsplit(route.request.url)
+        if url.path.endswith("/blocks") and "offset=0" in url.query:
+            route.fulfill(status=503, json={"error": {"message": "合成分页读取失败"}})
+        else:
+            route.continue_()
+
+    page.route("**/api/revisions/**", fail_previous)
+    page.locator(".revision-editor > .pager").get_by_role("button", name="上一页", exact=True).click()
+    expect(page.get_by_text("合成分页读取失败", exact=True)).to_be_visible()
+    expect(last_field).to_have_value("分页暂时不可用时保留的草稿。")
+    expect(page.get_by_role("button", name="保存修改", exact=False)).to_be_enabled()
+    page.unroute("**/api/revisions/**", fail_previous)
+    page.get_by_role("button", name="重试加载内容", exact=True).click()
+    expect(page.get_by_label("编辑第 1 块", exact=True)).to_be_visible()
+    page.locator(".revision-editor > .pager").get_by_role("button", name="下一页", exact=True).click()
+    expect(last_field).to_have_value("分页暂时不可用时保留的草稿。")
+    page.get_by_role("button", name="放弃本次修改", exact=True).click()
+    expect(last_field).to_have_value(head()["blocks"][-1]["text"])
 
     # An edited suggestion survives a manuscript page change and also a remote
     # dismissal of that proposal. The author can still copy or discard the draft.

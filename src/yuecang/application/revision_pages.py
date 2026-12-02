@@ -216,23 +216,3 @@ class RevisionPages:
         revision = self.wb.revision(revision_id, summary=True)
         blocks = self.wb.project.read_json(revision["document_sha"])
         return [{"id": b["id"], "type": b["type"], "text": b["text"]} for b in blocks]
-
-
-def revision_pages_router(wb):
-    from fastapi import APIRouter
-    pages = wb.document_pages
-    router = APIRouter(prefix="/api/revisions/{revision_id}")
-
-    @router.get("/blocks")
-    def blocks(revision_id: str, offset: int = 0, limit: int = 12, block_id: str | None = None):
-        return pages.page(revision_id, offset, limit, block_id)
-
-    @router.get("/block-targets")
-    def targets(revision_id: str, number: int = 0, query: str = "", exclude: str = ""):
-        return pages.targets(revision_id, number, query, exclude)
-
-    @router.get("/search-text")
-    def search_text(revision_id: str):
-        return pages.search_text(revision_id)
-
-    return router

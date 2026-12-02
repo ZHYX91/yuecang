@@ -37,6 +37,7 @@ def extract_epub(path: Path, resource_dir: Path | None) -> ExtractionResult:
         if not spine:
             raise ExtractionError("epub_spine_empty")
         used_members = set()
+        images = {}
         for spine_index, itemref in enumerate(spine):
             item = manifest.get(itemref.get("idref"))
             if not item or not item["path"] or item["path"] not in names:
@@ -73,10 +74,9 @@ def extract_epub(path: Path, resource_dir: Path | None) -> ExtractionResult:
                     elif image_member not in names:
                         result.issue("resource_missing", "EPUB 图片资源缺失", reference=href, member=member)
                     else:
-                        resource = resource_bytes(archive.read(image_member), image_member, resource_dir)
-                        resource["original_reference"] = href
-                        resource["alt"] = image.get("alt", "")
-                        resources.append(resource)
+                        if image_member not in images:
+                            images[image_member] = resource_bytes(archive.read(image_member), image_member, resource_dir)
+                        resources.append({**images[image_member], "original_reference": href, "alt": image.get("alt", "")})
                         used_members.add(image_member)
                 references = element.xpath(".//*[local-name()='a']/@href")
                 if references:

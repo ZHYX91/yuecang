@@ -6,10 +6,11 @@ import os
 import shutil
 import subprocess
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 from .common import (ExtractionError, ExtractionResult, MAX_INPUT_BYTES, MAX_MEMBER_BYTES,
-                     ResourceBudgetExceeded, resource_bytes, temporary_workspace)
+                     ResourceBudgetExceeded, resource_bytes, resource_file, temporary_workspace)
 
 MAX_PAGES = 2000
 MAX_RENDER_PIXELS = 40_000_000
@@ -126,7 +127,7 @@ def _ocr_image(path: Path, result: ExtractionResult, locator: dict, resource_dir
 def extract_image(path: Path, *, ocr: bool, resource_dir: Path | None) -> ExtractionResult:
     from PIL import Image
     result = ExtractionResult(path.stem, parser="image-tesseract-v1", metadata={"source_format": "image"})
-    original = resource_bytes(path.read_bytes(), path.name, resource_dir, max_bytes=MAX_INPUT_BYTES)
+    original = resource_file(path, path.name, resource_dir, max_bytes=MAX_INPUT_BYTES)
     with Image.open(path) as image:
         if image.width * image.height > MAX_RENDER_PIXELS:
             raise ExtractionError("image_pixel_limit")
@@ -147,8 +148,13 @@ def extract_image(path: Path, *, ocr: bool, resource_dir: Path | None) -> Extrac
 
 def extract_pdf(path: Path, *, ocr: bool, resource_dir: Path | None) -> ExtractionResult:
     from pypdf import PdfReader
+    # Passing the open file avoids pypdf copying a pathname input into BytesIO.
+    with path.open("rb") as stream, PdfReader(stream, strict=False) as reader, ExitStack() as renderers:
+        return _extract_pdf(reader, path, ocr, resource_dir, renderers)
+
+
+def _extract_pdf(reader, path, ocr, resource_dir, renderers):
     result = ExtractionResult(path.stem, parser="pypdf-tesseract-v1", metadata={"source_format": "pdf"})
-    reader = PdfReader(str(path), strict=False)
     if reader.is_encrypted:
         result.issue("encrypted_pdf_unsupported", "受保护 PDF 不在当前提取范围内", severity="error")
         return result
@@ -158,9 +164,10 @@ def extract_pdf(path: Path, *, ocr: bool, resource_dir: Path | None) -> Extracti
         result.title = str(reader.metadata.title or path.stem)
         result.metadata["author"] = str(reader.metadata.author or "")
     result.metadata["pages"] = len(reader.pages)
-    original = resource_bytes(path.read_bytes(), path.name, resource_dir, mime="application/pdf", max_bytes=MAX_INPUT_BYTES)
+    original = resource_file(path, path.name, resource_dir, mime="application/pdf", max_bytes=MAX_INPUT_BYTES)
     result.add("unknown", "", {"role": "original_pdf"}, resources=[original], attributes={"role": "attachment_inventory"})
     result.issue("pdf_layout_requires_review", "PDF 按页提取；多栏顺序、表格、公式和脚注须对照原页核对，原 PDF 已保留")
+    render_document = None
     for page_index, page in enumerate(reader.pages):
         locator = {"page": page_index + 1, "width": float(page.mediabox.width), "height": float(page.mediabox.height),
                    "rotation": page.rotation, "coordinate_space": "pdf_points"}
@@ -195,24 +202,22 @@ def extract_pdf(path: Path, *, ocr: bool, resource_dir: Path | None) -> Extracti
                 continue
             maximum = _png_limit(pixels)
             with temporary_workspace(resource_dir, maximum=maximum, prefix="page-") as directory:
-                document = pypdfium2.PdfDocument(str(path))
+                if render_document is None:
+                    render_document = renderers.enter_context(pypdfium2.PdfDocument(str(path)))
+                pdfpage = render_document[page_index]
                 try:
-                    pdfpage = document[page_index]
+                    bitmap = pdfpage.render(scale=2)
                     try:
-                        bitmap = pdfpage.render(scale=2)
-                        try:
-                            with bitmap.to_pil() as image:
-                                if image.width * image.height > MAX_RENDER_PIXELS:
-                                    raise ResourceBudgetExceeded("page_render_pixel_limit")
-                                rendered = directory / "page.png"
-                                _write_png(image, rendered, maximum)
-                        finally:
-                            bitmap.close()
+                        with bitmap.to_pil() as image:
+                            if image.width * image.height > MAX_RENDER_PIXELS:
+                                raise ResourceBudgetExceeded("page_render_pixel_limit")
+                            rendered = directory / "page.png"
+                            _write_png(image, rendered, maximum)
                     finally:
-                        pdfpage.close()
+                        bitmap.close()
                 finally:
-                    document.close()
-                resource = resource_bytes(rendered.read_bytes(), f"page-{page_index + 1}.png", resource_dir)
+                    pdfpage.close()
+                resource = resource_file(rendered, f"page-{page_index + 1}.png", resource_dir)
                 result.add("figure", "", {**locator, "render_scale": 2}, resources=[resource])
                 _ocr_image(rendered, result, {"page": page_index + 1, "render_scale": 2}, resource_dir)
     return result

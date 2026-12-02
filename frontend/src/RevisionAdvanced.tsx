@@ -53,18 +53,22 @@ export default function RevisionAdvanced({
     setResult(null);
     setResolutions({});
     setOther('');
-  }, [revision.id]);
+  }, [revision.id, branch?.id]);
   const changed = Object.fromEntries(
     Object.entries(metadata).filter(([key, value]) => value !== (revision.metadata?.[key] || '')),
   );
   const metadataDirty = Object.keys(changed).length > 0;
+  const mergeDirty = Object.values(resolutions).some(resolution => !!resolution.choice);
   useEffect(() => {
-    onDirtyChange(metadataDirty);
+    onDirtyChange(metadataDirty || mergeDirty);
     return () => onDirtyChange(false);
-  }, [metadataDirty, onDirtyChange]);
+  }, [metadataDirty, mergeDirty, onDirtyChange]);
   const disabled = busy > 0 || textDirty;
+  const canFork = !disabled && !metadataDirty && !mergeDirty && !!name.trim();
+  const canMerge = !disabled && !metadataDirty && isHead && !!branch && !!other;
+  const canSaveMetadata = !disabled && isHead && !!branch && !mergeDirty && metadataDirty;
   const merge = async () => {
-    if (!branch || !other) return;
+    if (!branch || !canMerge) return;
     const data = await run('', () =>
       post(`/api/branches/${branch.id}/merge`, {
         expected_revision_id: revision.id,
@@ -75,6 +79,7 @@ export default function RevisionAdvanced({
     if (!data) return;
     setResult(data);
     if (data.merged) {
+      setResolutions({});
       notify(
         data.unchanged ? '两个版本没有需要合入的文字差异。' : '已合并为新修订，来源和旧版本保留。',
         'success',
@@ -95,6 +100,7 @@ export default function RevisionAdvanced({
         className="advanced-row"
         onSubmit={async (event) => {
           event.preventDefault();
+          if (!canFork) return;
           const data = await run('整理分支已创建。', () =>
             post(`/api/revisions/${revision.id}/fork`, { name }),
           );
@@ -110,7 +116,7 @@ export default function RevisionAdvanced({
             onChange={(event) => setName(event.target.value)}
           />
         </label>
-        <button className="button" disabled={disabled || metadataDirty || !name.trim()}>
+        <button className="button" disabled={!canFork}>
           从当前稿创建分支
         </button>
       </form>
@@ -128,7 +134,7 @@ export default function RevisionAdvanced({
           <select
             aria-label="合入其他修订"
             value={other}
-            disabled={disabled || metadataDirty || !isHead}
+            disabled={disabled || metadataDirty || mergeDirty || !isHead}
             onChange={(event) => {
               setOther(event.target.value);
               setResult(null);
@@ -150,7 +156,7 @@ export default function RevisionAdvanced({
         </label>
         <button
           className="button"
-          disabled={disabled || metadataDirty || !isHead || !other}
+          disabled={!canMerge || mergeDirty}
           onClick={() => void merge()}
         >
           比较并合并
@@ -206,15 +212,17 @@ export default function RevisionAdvanced({
                   <select
                     aria-label={`解决冲突 ${shortId(id)}`}
                     value={resolutions[id]?.choice || ''}
-                    onChange={(event) =>
+                    disabled={!canMerge}
+                    onChange={(event) => {
+                      const choice = event.target.value;
                       setResolutions((previous) => ({
                         ...previous,
                         [id]: {
-                          choice: event.target.value,
-                          ...(event.target.value === 'custom' ? { text: conflict.left } : {}),
+                          choice,
+                          ...(choice === 'custom' ? { text: conflict.left } : {}),
                         },
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     <option value="">请选择</option>
                     <option value="left">保留当前稿</option>
@@ -226,6 +234,7 @@ export default function RevisionAdvanced({
                   <textarea
                     aria-label={`自定义冲突 ${shortId(id)}`}
                     value={resolutions[id].text}
+                    readOnly={!canMerge}
                     onChange={(event) =>
                       setResolutions((previous) => ({
                         ...previous,
@@ -237,22 +246,15 @@ export default function RevisionAdvanced({
               </article>
             );
           })}
-          {!!result.conflicts?.length && (
-            <button
-              className="button primary"
-              disabled={
-                disabled ||
-                metadataDirty ||
-                !isHead ||
-                result.conflicts.some(
-                  (c: RecordData) => !resolutions[c.id || c.conflict_id]?.choice,
-                )
-              }
-              onClick={() => void merge()}
-            >
-              应用冲突选择并合并
-            </button>
-          )}
+          {!!result.conflicts?.length && <div className="button-group">
+            <button className="button primary"
+              disabled={!canMerge || result.conflicts.some(
+                (c: RecordData) => !resolutions[c.id || c.conflict_id]?.choice,
+              )}
+              onClick={() => void merge()}>应用冲突选择并合并</button>
+            {mergeDirty && <button className="text-button" disabled={busy > 0}
+              onClick={() => setResolutions({})}>放弃冲突选择</button>}
+          </div>}
           <JsonDetails title="查看合并报告" value={result} />
         </section>
       )}
@@ -260,7 +262,7 @@ export default function RevisionAdvanced({
         className="stack-form"
         onSubmit={async (event) => {
           event.preventDefault();
-          if (!branch) return;
+          if (!branch || !canSaveMetadata) return;
           const data = await run('元数据已保存到新修订。', () =>
             post(`/api/branches/${branch.id}/metadata`, {
               expected_revision_id: revision.id,
@@ -280,7 +282,7 @@ export default function RevisionAdvanced({
                 maxLength={1000}
                 required={key === 'title' || key === 'language'}
                 value={metadata[key] || ''}
-                readOnly={!isHead || textDirty}
+                readOnly={!isHead || disabled || mergeDirty}
                 onChange={(event) =>
                   setMetadata((previous) => ({ ...previous, [key]: event.target.value }))
                 }
@@ -289,13 +291,14 @@ export default function RevisionAdvanced({
           ))}
         </div>
         <div className="button-group">
-          <button className="button primary" disabled={disabled || !isHead || !metadataDirty}>
+          <button className="button primary" disabled={!canSaveMetadata}>
             保存整理稿元数据
           </button>
           {metadataDirty && (
             <button
               className="text-button"
               type="button"
+              disabled={busy > 0}
               onClick={() =>
                 setMetadata(
                   Object.fromEntries(

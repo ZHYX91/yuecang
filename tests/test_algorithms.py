@@ -7,7 +7,7 @@ import pytest
 from yuecang.core.fingerprints import build_fingerprint, compare_fingerprints, validate_fingerprint
 from yuecang.core.hashing import canonical_json, iter_canonical_json, sha256_json, sha256_text
 from yuecang.core.parsing import chapter_heading_ordinal, parse_chinese_number, parse_source_name
-from yuecang.core.text_diff import compare_stories, compare_texts, iter_difference_pages
+from yuecang.core.text_diff import _bounded_lines, common_edges, compare_stories, compare_texts, iter_difference_pages
 
 
 def test_stable_json_is_unicode_sorted_and_rejects_nan():
@@ -71,6 +71,20 @@ def test_diff_codepoints_and_full_difference_coverage():
         _assert_difference_coverage(left, right, comparison)
     assert compare_texts("same", "same")["automatic_equivalence"] is True
     assert compare_texts("", "a")["automatic_equivalence"] is False
+
+
+def test_common_edges_preserve_long_unicode_offsets_without_overlap():
+    prefix = "文字😀" * 1500
+    suffix = "另一个段落" * 1550
+    assert common_edges(prefix + "原文" + suffix, prefix + "改写片段" + suffix) == (len(prefix), len(suffix))
+    assert common_edges(prefix + suffix, prefix + "补字" + suffix) == (len(prefix), len(suffix))
+    assert common_edges(prefix, prefix + "补字") == (len(prefix), 0)
+
+
+def test_bounded_line_allocation_preserves_unicode_and_crlf_rules():
+    assert _bounded_lines("a\r\nb\u2028c\x85", 3) == ["a\r\n", "b\u2028", "c\x85"]
+    assert _bounded_lines("a\r\nb\u2028c", 3) == ["a\r\n", "b\u2028", "c"]
+    assert _bounded_lines("a\r\nb\u2028c", 2) is None
 
 
 def test_layout_and_html_views_never_authorize_equivalence():

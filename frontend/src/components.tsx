@@ -134,12 +134,10 @@ export function Empty({
   );
 }
 export function SectionHeading({
-  eyebrow,
   title,
   description,
   actions,
 }: {
-  eyebrow?: string;
   title: string;
   description?: string;
   actions?: ReactNode;
@@ -147,7 +145,6 @@ export function SectionHeading({
   return (
     <header className="section-heading">
       <div>
-        {eyebrow && <div className="eyebrow">{eyebrow}</div>}
         <h1>{title}</h1>
         {description && <p>{description}</p>}
       </div>

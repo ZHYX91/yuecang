@@ -10,6 +10,8 @@ from yuecang.application.source_analysis import SourceAnalysis
 from yuecang.core.source_analysis import AnalysisLimits, identifier, span
 from yuecang.storage.project import DomainError, canonical, digest, uid
 
+from .source_spans import AUTO_USED
+
 
 MAX_SOURCES = 20
 MAX_BLOCKS = 4096
@@ -19,7 +21,6 @@ MAX_CANDIDATES = 300
 MAX_GROUP_SPANS = 100
 MAX_PLAN_SPANS = 4096
 STRUCTURED = {"figure", "unknown", "formula", "table"}
-AUTO_USED = "已关联图书"
 SPAN_FIELDS = ("source_id", "block_id", "start", "end")
 TARGET_FIELDS = ("book_id", "edition_id")
 EVIDENCE_LIMITS = {"reference_budget", "reference_fragment_budget", "reference_loading_budget",
@@ -370,12 +371,7 @@ class Organization:
         book = target["new_book"]
         key = book["key"]
         if key not in created:
-            book_id, edition_id = uid(), uid()
-            db.execute("INSERT INTO books(id,title,author,language,created) VALUES(?,?,?,?,?)",
-                       (book_id, book["title"], book["author"], book["language"], time.time()))
-            db.execute("INSERT INTO editions(id,book_id,label,language) VALUES(?,?,?,?)",
-                       (edition_id, book_id, book["edition"], book["language"]))
-            self.project.event(db, "book.created", book_id)
+            book_id, edition_id = self.wb._insert_book(db, book["title"], book["author"], book["language"], book["edition"])
             created[key] = {"key": key, "book_id": book_id, "edition_id": edition_id}
         return created[key]
 

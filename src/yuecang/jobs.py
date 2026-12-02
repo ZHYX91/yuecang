@@ -13,6 +13,7 @@ from multiprocessing.connection import wait as wait_connections
 import os
 import signal
 import socket
+import sqlite3
 from pathlib import Path
 import threading
 import time
@@ -25,6 +26,11 @@ TERMINAL = {"succeeded", "failed", "cancelled", "needs_attention"}
 KINDS = {"import", "analyze", "export", "review", "backup", "assignment_plan", "curation_plan", "writing_polish"}
 
 
+def review_response_unknown(job):
+    return job is not None and (job["state"] == "needs_attention" or
+                                (job["state"] == "cancelled" and job["error"] == "external_outcome_unknown"))
+
+
 def _process_stamp(pid):
     host = socket.gethostname()
     if os.name == "nt":
@@ -34,20 +40,21 @@ def _process_stamp(pid):
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.OpenProcess.restype = wintypes.HANDLE
         kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.OpenProcess(0x1000, False, pid)
+        handle = kernel.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         if not handle:
             if ctypes.get_last_error() in {87, 1168}:
                 return None
             raise OSError("process_identity_unavailable")
         try:
             times = [wintypes.FILETIME() for _ in range(4)]
-            code = wintypes.DWORD()
-            if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)) or not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+            waited = kernel.WaitForSingleObject(handle, 0)
+            if waited not in {0, 258} or not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
                 raise OSError("process_identity_unavailable")
             born = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-            return {"host": host, "pid": pid, "birth": str(born), "running": code.value == 259}
+            return {"host": host, "pid": pid, "birth": str(born), "running": waited == 258}
         finally:
             kernel.CloseHandle(handle)
     try:
@@ -72,8 +79,10 @@ def _task_has_running_process(task_pid, *, include_other_groups=False):
     return False
 
 
-def _attempt_stopped(stamp):
-    if not isinstance(stamp, dict) or stamp.get("host") != socket.gethostname() or type(stamp.get("pid")) is not int:
+def _attempt_stopped(stamp, *, include_task_tree=True):
+    if (not isinstance(stamp, dict) or stamp.get("host") != socket.gethostname()
+            or type(stamp.get("pid")) is not int or stamp["pid"] <= 0
+            or not isinstance(stamp.get("birth"), str) or not stamp["birth"]):
         return False
     try:
         current = _process_stamp(stamp["pid"])
@@ -81,9 +90,17 @@ def _attempt_stopped(stamp):
             return False
         # Windows's task Job Object closes with its owning task process. Linux
         # also tracks the DOC supervisor's separate group within this session.
-        return os.name == "nt" or not _task_has_running_process(stamp["pid"], include_other_groups=True)
+        return not include_task_tree or os.name == "nt" or not _task_has_running_process(stamp["pid"], include_other_groups=True)
     except (OSError, ValueError, IndexError):
         return False
+
+
+def process_reservation_owner():
+    try:
+        stamp = _process_stamp(os.getpid())
+    except (OSError, ValueError, IndexError):
+        stamp = None
+    return "process:" + canonical(stamp) if stamp else "process-unverified:" + uid()
 
 
 def _unpack(row):
@@ -119,8 +136,8 @@ class JobQueue:
             if not isinstance(payload.get("asset_sha"), str) or not payload.get("name"):
                 raise DomainError("job_import", "导入任务必须引用已保存的原件和文件名")
             refs.add(payload["asset_sha"])
-        now = self.clock()
         with (self.project.transaction() if db is None else nullcontext(db)) as db:
+            now = self.clock()
             old = db.execute("SELECT * FROM jobs WHERE kind=? AND input_key=? ORDER BY created DESC LIMIT 1", (kind, key)).fetchone()
             if old:
                 if old["payload"] != encoded:
@@ -142,25 +159,35 @@ class JobQueue:
 
     @staticmethod
     def _guard(row, token, now):
-        if row["state"] != "running" or row["token"] != token or (row["lease_until"] or 0) <= now:
+        if not row or row["state"] != "running" or not token or row["token"] != token or (row["lease_until"] or 0) <= now:
             raise DomainError("stale_job", "任务租约失效，旧执行者不能继续提交", 409)
+
+    @staticmethod
+    def require_lease(db, job):
+        if job is not None:
+            row = db.execute("SELECT state,token,lease_until FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            JobQueue._guard(row, job["token"], time.time())
+            return row["lease_until"]
 
     def claim(self, worker_id=None, *, lease_seconds=30):
         if not 1 <= lease_seconds <= 3600:
             raise ValueError("lease_seconds")
-        now = self.clock()
         with self.project.transaction() as db:
-            self._recover_expired(db, now)
-            row = db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created,id LIMIT 1").fetchone()
-            if row is None:
-                return None
-            checkpoint = json.loads(row["checkpoint"])
-            checkpoint["worker_id"] = worker_id or f"worker-{os.getpid()}"
-            token = uid()
-            db.execute("UPDATE jobs SET state='running',token=?,lease_until=?,attempt=attempt+1,checkpoint=?,updated=? WHERE id=? AND state='queued'",
-                       (token, now + lease_seconds, canonical(checkpoint), now, row["id"]))
-            self.project.event(db, "job.running", row["id"], {"attempt": row["attempt"] + 1})
-            return _unpack(self.project.row("jobs", row["id"], db))
+            self._recover_expired(db, self.clock())
+            for row in db.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created,rowid"):
+                checkpoint = json.loads(row["checkpoint"])
+                previous_process = checkpoint.get("task_process")
+                if previous_process and not _attempt_stopped(previous_process):
+                    continue
+                checkpoint.pop("task_process", None)
+                checkpoint["worker_id"] = worker_id or f"worker-{os.getpid()}"
+                token = uid()
+                now = self.clock()
+                db.execute("UPDATE jobs SET state='running',token=?,lease_until=?,attempt=attempt+1,checkpoint=?,updated=? WHERE id=? AND state='queued'",
+                           (token, now + lease_seconds, canonical(checkpoint), now, row["id"]))
+                self.project.event(db, "job.running", row["id"], {"attempt": row["attempt"] + 1})
+                return _unpack(self.project.row("jobs", row["id"], db))
+            return None
 
     def heartbeat(self, job_id, token, *, lease_seconds=30, progress=None, checkpoint=None):
         if not 1 <= lease_seconds <= 3600:
@@ -169,8 +196,8 @@ class JobQueue:
             raise DomainError("job_progress", "任务进度必须在0到1之间")
         if checkpoint is not None and not isinstance(checkpoint, dict):
             raise DomainError("job_checkpoint", "检查点必须为对象")
-        now = self.clock()
         with self.project.transaction() as db:
+            now = self.clock()
             row = self.project.row("jobs", job_id, db)
             self._guard(row, token, now)
             saved = json.loads(row["checkpoint"])
@@ -187,9 +214,11 @@ class JobQueue:
     def mark_external_finished(self, job_id, token):
         return self.heartbeat(job_id, token, checkpoint={"external_finished": True})
 
-    def _external_unknown(self, db, row):
+    @staticmethod
+    def _external_unknown(db, row):
         # The provider response can be durably committed just before a worker
         # dies. A completed review is safe to replay: run_http returns it locally.
+        request = None
         if row["kind"] == "review":
             request_id = json.loads(row["payload"]).get("request_id")
             request = db.execute("SELECT status FROM review_requests WHERE id=?", (request_id,)).fetchone()
@@ -198,13 +227,10 @@ class JobQueue:
         checkpoint = json.loads(row["checkpoint"])
         if checkpoint.get("external_started") and not checkpoint.get("external_finished"):
             return True
-        if row["kind"] == "review":
-            request_id = json.loads(row["payload"]).get("request_id")
-            request = db.execute("SELECT status FROM review_requests WHERE id=?", (request_id,)).fetchone()
-            return bool(request and request[0] in {"sending", "needs_attention"})
-        return False
+        return bool(request and request[0] in {"sending", "needs_attention"})
 
-    def _terminal(self, db, row, state, now, *, result=None, error=None):
+    @staticmethod
+    def _terminal(db, row, state, now, *, result=None, error=None):
         # Failed inputs remain reclaimable only after explicit forget/cancel;
         # ordinary GC must honor job_retry refs just like all other owners.
         if state in {"failed", "needs_attention"}:
@@ -214,11 +240,21 @@ class JobQueue:
         db.execute("DELETE FROM object_refs WHERE owner='job' AND owner_id=?", (row["id"],))
         db.execute("UPDATE jobs SET state=?,token=NULL,lease_until=NULL,result=?,error=?,progress=?,updated=? WHERE id=?",
                    (state, canonical(result) if result is not None else None, error, 1 if state == "succeeded" else row["progress"], now, row["id"]))
-        self.project.event(db, "job." + state, row["id"], {"error": error} if error else {})
+        Project.event(db, "job." + state, row["id"], {"error": error} if error else {})
+
+    def reconcile_review(self, db, job_id, result):
+        """Settle an uncertain task in the transaction that commits its recovered response."""
+        row = self.project.row("jobs", job_id, db)
+        request_id = result["request_id"]
+        if (row["kind"] != "review" or not review_response_unknown(row)
+                or json.loads(row["payload"]).get("request_id") != request_id
+                or not self.project.row("review_requests", request_id, db)["response_sha"]):
+            raise DomainError("review_delivery", "没有与已取得响应对应的待核实任务", 409)
+        self._terminal(db, row, "succeeded", self.clock(), result=result)
 
     def finish(self, job_id, token, result):
-        now = self.clock()
         with self.project.transaction() as db:
+            now = self.clock()
             row = self.project.row("jobs", job_id, db)
             self._guard(row, token, now)
             self._terminal(db, row, "succeeded", now, result=result)
@@ -229,28 +265,52 @@ class JobQueue:
         error = str(error)[:100]
         if not all(c.isalnum() or c in "_.-" for c in error):
             error = "task_failed"
-        now = self.clock()
         with self.project.transaction() as db:
+            now = self.clock()
             row = self.project.row("jobs", job_id, db)
             self._guard(row, token, now)
             state = "needs_attention" if self._external_unknown(db, row) else "failed"
             self._terminal(db, row, state, now, error=error)
             return _unpack(self.project.row("jobs", job_id, db))
 
-    def pause(self, job_id):
-        now = self.clock()
+    def pause(self, job_id, *, token=None):
         with self.project.transaction() as db:
+            now = self.clock()
             row = self.project.row("jobs", job_id, db)
+            if token is not None:
+                self._guard(row, token, now)
             if row["state"] == "paused":
                 return _unpack(row)
             if row["state"] not in {"queued", "running"}:
                 raise DomainError("job_state", "此状态的任务不能暂停", 409)
-            if self._external_unknown(db, row):
-                self._terminal(db, row, "needs_attention", now, error="external_outcome_unknown")
-            else:
-                db.execute("UPDATE jobs SET state='paused',token=NULL,lease_until=NULL,updated=? WHERE id=?", (now, job_id))
-                self.project.event(db, "job.paused", job_id)
+            self._suspend(db, row, now)
             return _unpack(self.project.row("jobs", job_id, db))
+
+    @classmethod
+    def _suspend(cls, db, row, now):
+        if cls._external_unknown(db, row):
+            cls._terminal(db, row, "needs_attention", now, error="external_outcome_unknown")
+            return False
+        db.execute("UPDATE jobs SET state='paused',token=NULL,lease_until=NULL,updated=? WHERE id=?", (now, row["id"]))
+        Project.event(db, "job.paused", row["id"])
+        return True
+
+    @classmethod
+    def suspend_restored(cls, db):
+        now = time.time()
+        paused = unresolved = 0
+        for row in db.execute("SELECT * FROM jobs WHERE state IN ('queued','running','paused')").fetchall():
+            if row["state"] == "paused" and not cls._external_unknown(db, row):
+                continue
+            if cls._suspend(db, row, now):
+                paused += 1
+            else:
+                unresolved += 1
+        db.execute("""UPDATE jobs SET checkpoint=json_remove(checkpoint,'$.worker_id','$.task_process','$.attempt_processes')
+                      WHERE json_type(checkpoint,'$.worker_id') IS NOT NULL OR json_type(checkpoint,'$.task_process') IS NOT NULL
+                         OR json_type(checkpoint,'$.attempt_processes') IS NOT NULL""")
+        db.execute("DELETE FROM reservations")
+        return paused, unresolved
 
     def resume(self, job_id):
         with self.project.transaction() as db:
@@ -322,14 +382,23 @@ class JobQueue:
         # A terminal/cancelled task can also outlive a killed coordinator. Only
         # release an exact attempt whose recorded native identity is now gone.
         for reservation in db.execute("SELECT DISTINCT owner FROM reservations").fetchall():
-            parts = reservation["owner"].split(":")
+            owner = reservation["owner"]
+            if owner.startswith("process:"):
+                try:
+                    stamp = json.loads(owner.removeprefix("process:"))
+                except ValueError:
+                    continue
+                if _attempt_stopped(stamp, include_task_tree=False):
+                    db.execute("DELETE FROM reservations WHERE owner=?", (owner,))
+                continue
+            parts = owner.split(":")
             if len(parts) != 2 or any(len(p) != 32 or any(c not in "0123456789abcdef" for c in p) for p in parts):
                 continue
             old_job = db.execute("SELECT checkpoint FROM jobs WHERE id=?", (parts[0],)).fetchone()
             if old_job:
                 stamp = json.loads(old_job["checkpoint"]).get("attempt_processes", {}).get(parts[1])
                 if _attempt_stopped(stamp):
-                    db.execute("DELETE FROM reservations WHERE owner=?", (reservation["owner"],))
+                    db.execute("DELETE FROM reservations WHERE owner=?", (owner,))
         for raw in db.execute("SELECT * FROM jobs WHERE state='running' AND coalesce(lease_until,0)<=?", (now,)).fetchall():
             row = dict(raw)
             stamp = json.loads(row["checkpoint"]).get("task_process")
@@ -358,7 +427,11 @@ class JobQueue:
             db.execute("DELETE FROM reservations WHERE owner=?", (job["id"] + ":" + job["token"],))
             current = self.project.row("jobs", job["id"], db)
             checkpoint = json.loads(current["checkpoint"])
-            checkpoint.get("attempt_processes", {}).pop(job["token"], None)
+            attempts = checkpoint.get("attempt_processes", {})
+            if attempts.pop(job["token"], None) == checkpoint.get("task_process"):
+                checkpoint.pop("task_process", None)
+            if not attempts:
+                checkpoint.pop("attempt_processes", None)
             db.execute("UPDATE jobs SET checkpoint=? WHERE id=?", (canonical(checkpoint), job["id"]))
         return True
 
@@ -401,7 +474,7 @@ def dispatch(project: Project, job):
     wb = Workbench(project)
     payload = job["payload"]
     if job["kind"] == "import":
-        return wb.import_file(project.object_path(payload["asset_sha"]), name=payload["name"], ocr=bool(payload.get("ocr", False)),
+        return wb.import_file(project.object_path(payload["asset_sha"]), name=payload["name"], ocr=payload.get("ocr", False),
                               encoding=payload.get("encoding", "auto"), repair=payload.get("repair", "none"),
                               doc_converter=payload.get("doc_converter", "auto"), txt_layout=payload.get("txt_layout", "paragraphs"), derived_from=payload.get("derived_from"),
                               expected_blocks_sha=payload.get("expected_blocks_sha"), job=job)
@@ -414,7 +487,7 @@ def dispatch(project: Project, job):
         from yuecang.application.curation import Curation
         return {"plan_id": Curation(wb).create(**payload, job=job)["id"]}
     if job["kind"] == "export":
-        return wb.export(payload["revision_id"], format=payload.get("format", "markdown"), allow_draft=bool(payload.get("allow_draft", False)), job=job)
+        return wb.export(payload["revision_id"], format=payload.get("format", "markdown"), allow_draft=payload.get("allow_draft", False), job=job)
     if job["kind"] == "writing_polish":
         from yuecang.ai import ReviewService
         review = ReviewService(wb).create(payload["revision_id"], branch_id=payload["branch_id"],
@@ -500,16 +573,18 @@ def _watch_task_owner(project, job, stop, parent_id):
         kernel.WaitForSingleObject.restype = wintypes.DWORD
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         parent_handle = kernel.OpenProcess(0x100000, False, parent_id)  # SYNCHRONIZE
+    lease_until = job["lease_until"]
     try:
         while not stop.wait(0.4):
             alive = (bool(parent_handle) and kernel.WaitForSingleObject(parent_handle, 0) == 258) if os.name == "nt" else os.getppid() == parent_id
             if alive:
                 try:
                     with project.connect() as db:
-                        row = project.row("jobs", job["id"], db)
-                        JobQueue._guard(row, job["token"], time.time())
+                        lease_until = JobQueue.require_lease(db, job)
                 except DomainError:
                     alive = False
+                except sqlite3.OperationalError:
+                    alive = time.time() < lease_until
             if not alive:
                 if os.name != "nt":
                     os.killpg(os.getpid(), signal.SIGKILL)
@@ -539,6 +614,15 @@ def _child_execute(root, job, sender, parent_id, gate, callback=None):
         sender.close()
 
 
+def _fail_attempt(queue, job, error):
+    try:
+        return queue.fail(job["id"], job["token"], error)
+    except DomainError as exc:
+        if exc.code != "stale_job":
+            raise
+        return queue.get(job["id"])
+
+
 def run_isolated_one(queue: JobQueue, *, max_seconds=3600, stop_reader=None, callback=None):
     """Claim one job and execute in a bounded, killable spawned process."""
     job = queue.claim()
@@ -549,18 +633,21 @@ def run_isolated_one(queue: JobQueue, *, max_seconds=3600, stop_reader=None, cal
     gate = context.Event()
     process = context.Process(target=_child_execute, args=(str(queue.project.root), job, sender, os.getpid(), gate, callback), daemon=True)
     started = time.monotonic()
-    process.start()
-    sender.close()
     outcome = None
     stamp = None
     try:
-        stamp = _process_stamp(process.pid)
-        if stamp is None:
-            raise DomainError("worker_process_identity", "任务进程未能启动")
-        attempts = dict(job["checkpoint"].get("attempt_processes", {}))
-        attempts[job["token"]] = stamp
-        queue.heartbeat(job["id"], job["token"], checkpoint={"task_process": stamp, "attempt_processes": attempts})
-        gate.set()
+        try:
+            process.start()
+            sender.close()
+            stamp = _process_stamp(process.pid)
+            if stamp is None:
+                raise DomainError("worker_process_identity", "任务进程未能启动")
+            attempts = dict(job["checkpoint"].get("attempt_processes", {}))
+            attempts[job["token"]] = stamp
+            queue.heartbeat(job["id"], job["token"], checkpoint={"task_process": stamp, "attempt_processes": attempts})
+            gate.set()
+        except (OSError, RuntimeError, DomainError) as exc:
+            return _fail_attempt(queue, job, exc.code if isinstance(exc, DomainError) else "worker_process_start")
         while True:
             if receiver.poll(0.5):
                 try:
@@ -571,7 +658,11 @@ def run_isolated_one(queue: JobQueue, *, max_seconds=3600, stop_reader=None, cal
             if not process.is_alive():
                 break
             if stop_reader is not None and wait_connections([stop_reader], timeout=0):
-                queue.pause(job["id"])
+                try:
+                    queue.pause(job["id"], token=job["token"])
+                except DomainError as exc:
+                    if exc.code != "stale_job":
+                        raise
                 return queue.get(job["id"])
             if time.monotonic() - started > max_seconds:
                 outcome = {"ok": False, "error": "task_timeout"}
@@ -589,41 +680,40 @@ def run_isolated_one(queue: JobQueue, *, max_seconds=3600, stop_reader=None, cal
                 if exc.code != "stale_job":
                     raise
                 return queue.get(job["id"])
-        try:
-            return queue.fail(job["id"], job["token"], (outcome or {}).get("error", "worker_process_lost"))
-        except DomainError as exc:
-            if exc.code != "stale_job":
-                raise
-            return queue.get(job["id"])
+        return _fail_attempt(queue, job, (outcome or {}).get("error", "worker_process_lost"))
     finally:
-        if os.name != "nt":
-            try:
-                # The child called setsid before dispatch, so this is its own
-                # process group, never the coordinator's or another task's.
-                if os.getpgid(process.pid) == process.pid:
-                    os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        if process.is_alive():
-            process.terminate()
-        process.join(timeout=5)
-        if process.is_alive():
-            process.kill()
-            process.join(timeout=2)
-        if os.name != "nt" and stamp:
-            try:
-                if _task_has_running_process(process.pid):
-                    os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            # The DOC supervisor watches the task pipe and can outlive the
-            # task's group briefly while it drains detached converter children.
-            deadline = time.monotonic() + 2
-            while _task_has_running_process(process.pid, include_other_groups=True) and time.monotonic() < deadline:
-                time.sleep(0.05)
-        if not process.is_alive() and stamp:
-            queue.release_attempt_reservations(job, stamp)
+        sender.close()
         receiver.close()
+        if process.pid is not None:
+            _stop_isolated_attempt(queue, job, process, stamp)
+
+
+def _stop_isolated_attempt(queue, job, process, stamp):
+    if os.name != "nt":
+        try:
+            # The child calls setsid before dispatch, so this is its process group.
+            if os.getpgid(process.pid) == process.pid:
+                os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if process.is_alive():
+        process.terminate()
+    process.join(timeout=5)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=2)
+    if os.name != "nt" and stamp:
+        try:
+            if _task_has_running_process(process.pid):
+                os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # The DOC supervisor may outlive the task group while stopping converters.
+        deadline = time.monotonic() + 2
+        while _task_has_running_process(process.pid, include_other_groups=True) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if not process.is_alive() and stamp:
+        queue.release_attempt_reservations(job, stamp)
 
 
 def worker_main(project, stop_reader=None, *, once=False, poll_seconds=1):

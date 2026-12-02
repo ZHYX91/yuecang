@@ -8,7 +8,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from yuecang.core.hashing import sha256_bytes, sha256_json
+from yuecang.core.hashing import canonical_json, sha256_bytes, sha256_json
 from yuecang.export import ExportError, export_revision, safe_filename, verify_export
 from yuecang.formats import extract
 
@@ -36,7 +36,7 @@ def test_export_keeps_resources_revision_provenance_and_manifest(tmp_path, forma
     assert revision == before
     assert Path(result["output_path"]).name == filename
     manifest = verify_export(destination)
-    assert manifest["revision_sha256"] == sha256_json(revision)
+    assert manifest["revision_sha256"] == sha256_bytes((destination / "revision.json").read_bytes())
     assert manifest["complete"] is True
     assert manifest["issues"]
     snapshot = json.loads((destination / "revision.json").read_text(encoding="utf-8"))
@@ -70,6 +70,73 @@ def test_export_is_deterministic_and_never_overwrites(tmp_path):
     with pytest.raises(ExportError, match="destination_exists"):
         export_revision(revision, first, "txt")
     assert (first / "manifest.json").read_bytes() == original
+
+
+def test_export_snapshot_remains_identical_after_resource_path_and_branch_change(tmp_path):
+    revision = _revision(tmp_path)
+    revision["branch_id"] = "current-head"
+    first = tmp_path / "first"
+    baseline = export_revision(revision, first, "epub")
+    resource = revision["blocks"][-1]["resources"][0]
+    relocated = tmp_path / "restored" / "equation.mathml"
+    relocated.parent.mkdir()
+    relocated.write_bytes(Path(resource["path"]).read_bytes())
+    resource["path"] = str(relocated)
+    revision["branch_id"] = None
+
+    second = tmp_path / "second"
+    restored = export_revision(revision, second, "epub")
+    for name in ("manifest.json", "revision.json", "book.epub"):
+        assert (first / name).read_bytes() == (second / name).read_bytes()
+    assert baseline["revision_sha256"] == restored["revision_sha256"]
+
+
+def test_markdown_exports_each_blocks_own_relative_resource(tmp_path):
+    revision = _revision(tmp_path)
+    revision["blocks"] = []
+    for index, contents in enumerate((b"first image", b"second image")):
+        source = tmp_path / str(index) / "cover.png"
+        source.parent.mkdir()
+        source.write_bytes(contents)
+        revision["blocks"].append({
+            "id": str(index), "type": "paragraph", "text": f"![image {index}](cover.png)",
+            "attributes": {"raw_markdown": True}, "resources": [{
+                "path": str(source), "original_reference": "cover.png", "name": "cover.png",
+                "mime": "image/png", "sha256": sha256_bytes(contents),
+            }],
+        })
+
+    destination = tmp_path / "export"
+    export_revision(revision, destination, "markdown")
+    markdown = (destination / "book.md").read_text(encoding="utf-8")
+    for block in revision["blocks"]:
+        resource = block["resources"][0]
+        path = f"resources/{resource['sha256']}.png"
+        assert f"![image {block['id']}]({path})" in markdown
+        assert (destination / path).read_bytes() == Path(resource["path"]).read_bytes()
+
+
+def test_export_verification_checks_portable_snapshot_identity(tmp_path):
+    destination = tmp_path / "export"
+    export_revision(_revision(tmp_path), destination, "txt")
+    path = destination / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["revision_sha256"] = "0" * 64
+    manifest.pop("manifest_sha256")
+    manifest["manifest_sha256"] = sha256_json(manifest)
+    path.write_text(canonical_json(manifest), encoding="utf-8")
+    with pytest.raises(ExportError, match="revision_snapshot_hash_mismatch"):
+        verify_export(destination)
+
+
+def test_export_verification_rejects_invalid_manifests(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ExportError, match="invalid_manifest"):
+        verify_export(tmp_path)
+    path.write_text("{", encoding="utf-8")
+    with pytest.raises(ExportError, match="invalid_manifest"):
+        verify_export(tmp_path)
 
 
 def test_export_detects_resource_changes_and_rolls_back_its_own_directory(tmp_path):

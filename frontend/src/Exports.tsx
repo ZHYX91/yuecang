@@ -1,5 +1,5 @@
 import { useVisibleEffect } from './visibility';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import ExportChecks from './ExportChecks';
 import { api, post } from './api';
 import { useCollection } from './collections';
@@ -27,16 +27,14 @@ export default function Exports({
   openRevision: (id: string, focus?: RevisionFocus) => void;
   openReview: (id: string) => void;
 }) {
-  const { state, run, busy, remember } = useWorkbench();
-  const [revisionId, setRevisionId] = useState(preferredRevision);
+  const { state, run, busy, remember, notify } = useWorkbench();
+  const [chosenRevision, setChosenRevision] = useState<string | null>(null);
+  const revisionId = chosenRevision ?? preferredRevision;
   const [revisionQuery, setRevisionQuery] = useState('');
   const [exportQuery, setExportQuery] = useState('');
   const [format, setFormat] = useState('markdown');
-  const [allowDraft, setAllowDraft] = useState(false);
+  const [draftApproval, setDraftApproval] = useState('');
   const [revisionError, setRevisionError] = useState<{ id: string; message: string } | null>(null);
-  useEffect(() => {
-    if (!revisionId && preferredRevision) setRevisionId(preferredRevision);
-  }, [preferredRevision, revisionId]);
   const revisions = useCollection('revisions', { search: revisionQuery.trim() }, 20);
   const revision =
     revisions.items.find((item) => item.id === revisionId) ||
@@ -65,20 +63,25 @@ export default function Exports({
     revision && !revisions.items.some((item) => item.id === revision.id)
       ? [revision, ...revisions.items]
       : revisions.items;
-  const isDraft = revision && !['final', 'finalized', 'completed'].includes(revision.status);
+  const isDraft = revision && revision.status !== 'final';
+  const exportSelection = `${revisionId}:${format}`;
+  const allowDraft = !!isDraft && draftApproval === exportSelection;
   const pagination = useCollection('exports', { search: exportQuery.trim() }, 15);
+  const submit = async () => {
+    const result = await run('', () =>
+      post('/api/exports', { revision_id: revisionId, format, allow_draft: allowDraft }),
+    );
+    if (!result) return;
+    const state = result.job?.state;
+    if (state === 'succeeded') notify('此修订的同格式导出已完成，可在导出记录中下载。', 'success');
+    else if (['failed', 'needs_attention', 'cancelled', 'paused'].includes(state))
+      notify('已有同格式导出任务，请在任务中心查看该任务并处理。');
+    else notify('导出任务已登记，完成后可从导出记录下载。', 'success');
+  };
   return (
     <>
-      <SectionHeading
-        eyebrow="EXPORT LIBRARY"
-        title="把整理成果带走"
-        description="导出绑定明确的整理稿修订。原始来源、人工修改和历史版本仍保存在项目中。"
-      />
+      <SectionHeading title="整理稿导出" description="选择整理稿修订和格式，检查后生成导出。" />
       <section className="card export-form">
-        <div className="export-illustration">
-          <Icon name="exports" size={36} />
-          <span>READY TO READ</span>
-        </div>
         <div className="export-options">
           <Search
             value={revisionQuery}
@@ -97,8 +100,8 @@ export default function Exports({
                 const id = event.target.value;
                 const selected = revisionChoices.find((item) => item.id === id);
                 if (selected) remember('revisions', [selected]);
-                setRevisionId(id);
-                setAllowDraft(false);
+                setChosenRevision(id);
+                setDraftApproval('');
               }}
             >
               <option value="">选择要导出的修订</option>
@@ -107,8 +110,7 @@ export default function Exports({
                   {item.metadata?.title ||
                     state.books.find((book) => book.id === item.book_id)?.title ||
                     '整理稿'}{' '}
-                  · {shortId(item.id)} ·{' '}
-                  {['final', 'finalized'].includes(item.status) ? '已定版' : '草稿'}
+                  · {shortId(item.id)} · {item.status === 'final' ? '已定版' : '草稿'}
                 </option>
               ))}
             </select>
@@ -125,7 +127,7 @@ export default function Exports({
               revisionError?.id === revisionId ? revisionError.message : '',
             ].filter(Boolean)}
           />
-          <div className="format-choices">
+          <div className="format-choices" role="group" aria-label="导出格式">
             {[
               ['markdown', 'Markdown', '正文与资源，便于继续编辑'],
               ['epub', 'EPUB', '带目录与元信息的电子书'],
@@ -134,7 +136,11 @@ export default function Exports({
               <button
                 key={value}
                 className={`format-choice ${format === value ? 'active' : ''}`}
-                onClick={() => setFormat(value)}
+                aria-pressed={format === value}
+                onClick={() => {
+                  if (format !== value) setDraftApproval('');
+                  setFormat(value);
+                }}
               >
                 <strong>{label}</strong>
                 <span>{description}</span>
@@ -143,7 +149,6 @@ export default function Exports({
           </div>
           {revision && (
             <ExportChecks
-              key={revisionId + format}
               revision={revisionId}
               format={format}
               openRevision={openRevision}
@@ -155,7 +160,7 @@ export default function Exports({
               <input
                 type="checkbox"
                 checked={allowDraft}
-                onChange={(event) => setAllowDraft(event.target.checked)}
+                onChange={(event) => setDraftApproval(event.target.checked ? exportSelection : '')}
               />
               导出带问题说明的草稿；此操作不会将其定版。
             </label>
@@ -164,15 +169,7 @@ export default function Exports({
             <button
               className="button primary"
               disabled={!revision || (isDraft && !allowDraft) || busy > 0}
-              onClick={() =>
-                void run('导出已提交，完成后可从下方下载。', () =>
-                  post('/api/exports', {
-                    revision_id: revisionId,
-                    format,
-                    allow_draft: !!allowDraft,
-                  }),
-                )
-              }
+              onClick={() => void submit()}
             >
               <Icon name="exports" size={17} />
               生成导出
@@ -201,6 +198,11 @@ export default function Exports({
         />
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
+      {pagination.loading && (
+        <p role="status" className="field-help">
+          正在读取导出记录…
+        </p>
+      )}
       <div className="export-list">
         {pagination.items.map((item) => (
           <article key={item.id} className="card export-record">
@@ -223,19 +225,30 @@ export default function Exports({
                 </button>
               )}
               {(!item.status || ['succeeded', 'completed', 'ready'].includes(item.status)) && (
-                <a
-                  className="button small"
-                  href={`/api/exports/${encodeURIComponent(item.id)}/download`}
-                  download
-                >
-                  下载文件 <Icon name="exports" size={15} />
-                </a>
+                <div className="button-group" role="group" aria-label="下载导出">
+                  <a
+                    className="button small"
+                    href={`/api/exports/${encodeURIComponent(item.id)}/download`}
+                    download
+                  >
+                    下载文件
+                  </a>
+                  <a
+                    className={`button small ${item.format === 'markdown' ? 'primary' : ''}`}
+                    href={`/api/exports/${encodeURIComponent(item.id)}/bundle`}
+                    download
+                  >
+                    下载完整导出包 <Icon name="exports" size={15} />
+                  </a>
+                </div>
               )}
             </div>
             <Issues
               issues={item.issues || item.warnings || item.report?.issues || item.report?.warnings}
             />
-            {item.path && <p className="export-path">{item.path}</p>}
+            {(item.report?.destination || item.path) && (
+              <p className="export-path">{item.report?.destination || item.path}</p>
+            )}
             <JsonDetails title="查看导出清单" value={item.manifest || item.report || item} />
           </article>
         ))}

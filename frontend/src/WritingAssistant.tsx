@@ -4,17 +4,33 @@ import { useWorkbench } from './store';
 import { useVisibleEffect } from './visibility';
 import type { RecordData } from './types';
 
+export type ModelTarget = { endpoint: string; model: string };
+
+export function configuredModel(config: RecordData): ModelTarget | null {
+  const { configured, endpoint, model } = config;
+  return configured && typeof endpoint === 'string' && typeof model === 'string'
+    ? { endpoint, model }
+    : null;
+}
+
+export function modelDestination(target: ModelTarget) {
+  try {
+    return `${new URL(target.endpoint).host}（${target.model}）`;
+  } catch {
+    return target.model;
+  }
+}
+
 export function WritingToggle({ config, enabled, toggle }: {
   config: RecordData; enabled: boolean; toggle: (enabled: boolean) => void;
 }) {
-  let host = '';
-  try { host = new URL(config.endpoint).host; } catch { /* Unconfigured service. */ }
+  const target = configuredModel(config);
   return (
     <div className="writing-toggle">
-      <label><input type="checkbox" checked={enabled} disabled={!config.configured}
+      <label><input type="checkbox" checked={enabled} disabled={!target}
         onChange={event => toggle(event.target.checked)} /> 边写边润色</label>
-      <span className="muted">{config.configured
-        ? `开启后，保存时将本次改动的普通正文段落发送至 ${host}（${config.model}）。建议由你采纳。`
+      <span className="muted">{target
+        ? `开启后，保存时将本次改动的普通正文段落发送至 ${modelDestination(target)}。建议由你采纳。`
         : '在项目设置中配置模型服务后，即可开启。'}</span>
     </div>
   );

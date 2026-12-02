@@ -56,7 +56,7 @@ def run(page, url):
     blocks = draft["revision"]["blocks"]
     second_title = next(i for i, b in enumerate(blocks) if b["text"].strip() == "第二章 页图") + 1
     page.goto(url)
-    page.get_by_role("navigation", name="工作台导航").get_by_role("button", name="图书与版本").click()
+    page.get_by_role("navigation", name="工作台导航").get_by_role("link", name="图书与版本").click()
     page.get_by_placeholder("搜索书名或作者").fill(title)
     page.locator(".book-card").filter(has_text=title).click()
     page.locator(".branch-row").first.click()

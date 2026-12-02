@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import mimetypes
 import os
+import re
 import tempfile
 import zipfile
 from dataclasses import dataclass, field
@@ -153,6 +154,41 @@ def resource_bytes(data: bytes, name: str, directory: Path | None, *, mime: str 
     if len(data) > max_bytes:
         raise ExtractionError("resource_size_limit")
     digest = hashlib.sha256(data).hexdigest()
+    return _store_resource(digest, len(data), name, directory, mime, lambda stream: stream.write(data))
+
+
+def resource_file(source: Path, name: str, directory: Path | None, *, mime: str | None = None, max_bytes=MAX_MEMBER_BYTES) -> dict:
+    """Stage a local resource without retaining its contents in memory."""
+    with source.open("rb") as incoming:
+        size = os.fstat(incoming.fileno()).st_size
+        if size > max_bytes:
+            raise ExtractionError("resource_size_limit")
+
+        def transfer(destination=None):
+            checksum = hashlib.sha256()
+            remaining = size
+            while chunk := incoming.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ExtractionError("resource_changed")
+                checksum.update(chunk)
+                if destination is not None:
+                    destination.write(chunk)
+            if remaining:
+                raise ExtractionError("resource_changed")
+            return checksum.hexdigest()
+
+        digest = transfer()
+
+        def write(destination):
+            incoming.seek(0)
+            if transfer(destination) != digest:
+                raise ExtractionError("resource_changed")
+
+        return _store_resource(digest, size, name, directory, mime, write)
+
+
+def _store_resource(digest, size, name, directory, mime, write):
     root = directory or Path(tempfile.mkdtemp(prefix="yuecang-extraction-"))
     root.mkdir(parents=True, exist_ok=True)
     suffix = Path(name).suffix[:12].lower()
@@ -162,26 +198,29 @@ def resource_bytes(data: bytes, name: str, directory: Path | None, *, mime: str 
     budget = _resource_budget.get()
     if budget and root.resolve() != budget.directory:
         raise ResourceBudgetExceeded("resource_budget_directory")
-    if target.exists():
-        if target.is_symlink() or hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_file() or target.stat().st_size != size:
             raise ExtractionError("resource_content_collision")
+        with target.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ExtractionError("resource_content_collision")
     else:
         if budget:
-            budget.update(resources=len(data))
+            budget.update(resources=size)
         # On write failure keep the claim until the owning scratch is removed.
         with target.open("xb") as stream:
-            stream.write(data)
+            write(stream)
             stream.flush()
             os.fsync(stream.fileno())
     return {"path": str(target.resolve()), "name": PurePosixPath(name).name,
             "mime": mime or mimetypes.guess_type(name)[0] or "application/octet-stream",
-            "sha256": digest, "bytes": len(data)}
+            "sha256": digest, "bytes": size}
 
 
 def xml_root(data: bytes):
     from lxml import etree
     # DTDs/entities are never expanded; external resources are not loaded.
-    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+    if re.search(br"<!DOCTYPE|<!ENTITY", data, re.IGNORECASE):
         raise ExtractionError("xml_doctype_unsupported")
     try:
         return etree.fromstring(data, parser=etree.XMLParser(resolve_entities=False, no_network=True,

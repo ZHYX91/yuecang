@@ -10,7 +10,9 @@ import json
 import re
 from pathlib import Path
 import time
+from zipfile import ZipFile
 
+from PIL import Image
 from playwright.sync_api import sync_playwright, expect
 
 
@@ -28,6 +30,9 @@ def main():
     fixture.write_text(f"# 山海札记 {run_id}\n\n晨光从窗前洒落，照亮了书页。\n\n我们在沿海的小镇记下了这次旅程。\n", encoding="utf-8")
     second = output / f"synthetic-variant-{run_id}.md"
     second.write_text(f"# 山海札记 {run_id}\n\n晨光从窗前洒落，照亮了书页。\n\n我们在沿海的小镇记下了这次旅程。\n\n远方的灯塔已经亮起。\n", encoding="utf-8")
+    image = output / f"synthetic-scan-{run_id}.png"
+    with Image.new("RGB", (120, 60), "white") as scan:
+        scan.save(image)
     events = []
     errors = []
     started = time.time()
@@ -43,16 +48,26 @@ def main():
             events.append({"step": name, "elapsed_seconds": round(time.time() - started, 2)})
 
         def nav(label):
-            page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=label, exact=True).click()
+            page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=label, exact=True).click()
 
         def state():
             return page.evaluate("async () => (await fetch('/api/state')).json()")
 
         try:
             page.goto(args.base_url, wait_until="domcontentloaded")
-            expect(page.get_by_role("heading", name="从每一份来源开始")).to_be_visible()
+            expect(page.get_by_role("heading", name="来源与导入", exact=True)).to_be_visible()
             step("initial_screen")
-            page.get_by_label("导入来源文件").set_input_files([str(fixture), str(second)])
+            page.get_by_text("导入选项 · 编码、DOC 转换与 OCR", exact=True).click()
+            ocr = page.get_by_label("对扫描 PDF 和图片启用 OCR", exact=True)
+            expect(ocr).not_to_be_checked()
+            ocr.check()
+            with page.expect_response(lambda response: response.url.endswith("/api/imports")
+                                      and response.request.method == "POST") as imported:
+                page.get_by_label("导入来源文件").set_input_files([str(fixture), str(second), str(image)])
+            assert imported.value.ok, imported.value.text()
+            assert {job["payload"]["name"]: job["payload"]["ocr"] for job in imported.value.json()["jobs"]} == {
+                fixture.name: False, second.name: False, image.name: True,
+            }
             expect(page.locator(".source-list-row").filter(has_text=fixture.name)).to_be_visible(timeout=60000)
             expect(page.locator(".source-list-row").filter(has_text=second.name)).to_be_visible(timeout=60000)
             page.locator(".source-list-row").filter(has_text=fixture.name).click()
@@ -63,6 +78,11 @@ def main():
                 if source_blocks.nth(index).locator("textarea").count()
                 and "晨光从窗前洒落" in source_blocks.nth(index).locator("textarea").input_value())
             editor_label = f"编辑第 {target_ordinal} 块"
+            source_search = page.get_by_label("搜索来源内容", exact=True)
+            source_search.fill("晨光从窗前洒落")
+            expect(source_blocks).to_have_count(1)
+            expect(page.get_by_label(f"来源内容 {target_ordinal}", exact=True)).to_be_visible()
+            source_search.clear()
             page.get_by_role("button", name="分析候选", exact=True).click()
             expect(page.locator(".related-candidates")).to_be_visible(timeout=60000)
             page.get_by_label("来源块 2 处置", exact=True).select_option("ignored")
@@ -140,16 +160,37 @@ def main():
             with page.expect_download() as download_info:
                 download_link.click()
             download = download_info.value
-            download.save_as(output / ("download-" + download.suggested_filename))
+            primary = output / ("download-" + download.suggested_filename)
+            download.save_as(primary)
+            with page.expect_download() as bundle_info:
+                page.locator(".export-record").first.get_by_role("link", name="下载完整导出包", exact=True).click()
+            bundle = output / bundle_info.value.suggested_filename
+            bundle_info.value.save_as(bundle)
+            with ZipFile(bundle) as archive:
+                assert {"book.md", "manifest.json", "revision.json"} <= set(archive.namelist())
+                assert archive.read("book.md") == primary.read_bytes()
             step("finalize_export_and_download")
 
             nav("项目设置")
             page.get_by_label("服务地址", exact=True).fill("http://127.0.0.1:1/v1/chat/completions")
             page.get_by_label("模型名称", exact=True).fill("synthetic-never-called")
+            page.get_by_label("API 密钥", exact=True).fill("synthetic-test-only")
             page.get_by_label("单次请求 token 预算", exact=True).fill("25000")
             page.get_by_role("button", name="保存模型设置", exact=True).click()
             expect(page.get_by_text("模型设置已保存。", exact=True)).to_be_visible()
+            remove_key = page.get_by_label("移除已保存密钥", exact=True)
+            expect(remove_key).to_be_visible()
+            remove_key.check()
+            page.get_by_role("button", name="保存模型设置", exact=True).click()
+            expect(remove_key).to_have_count(0)
+            page.get_by_label("临时空间预算（MiB）", exact=True).fill("1024")
+            page.get_by_role("button", name="保存空间预算", exact=True).click()
+            expect(page.get_by_text("空间预算已保存。", exact=True)).to_be_visible()
+            assert state()["settings"]["storage"]["temporary_bytes"] == 1024 ** 3
             page.get_by_role("button", name="创建项目备份", exact=True).click()
+            expect(page.get_by_text("完成后在任务中心查看快照路径。", exact=False)).to_be_visible()
+            nav("任务中心")
+            expect(page.locator(".job-card").get_by_text("备份快照位置", exact=False)).to_be_visible(timeout=60000)
             step("settings_and_backup_request")
 
             context.set_default_timeout(20000)

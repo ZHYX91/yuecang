@@ -15,6 +15,7 @@ interface Store {
   state: WorkbenchState;
   ready: boolean;
   connected: boolean;
+  changedProject: boolean;
   loading: boolean;
   busy: number;
   refresh: () => Promise<void>;
@@ -34,6 +35,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<WorkbenchState>(emptyState);
   const [ready, setReady] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [changedProject, setChangedProject] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(0);
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
@@ -65,61 +67,78 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         4000,
       );
   }, []);
-  const sync = useCallback((full = false): Promise<number | undefined> => {
-    needFull.current ||= full;
-    if (refreshing.current) {
-      followup.current = true;
-      return refreshing.current;
-    }
-    refreshing.current = (async () => {
-      try {
-        do {
-          followup.current = false;
-          const cursor = snapshot.current.event_id;
-          const query = needFull.current || cursor === undefined ? '' : `?after=${cursor}`;
-          needFull.current = false;
-          const patch = await api<Partial<WorkbenchState>>('/api/workspace-state' + query);
-          const previous = snapshot.current;
-          const normalized = { ...previous, ...patch };
-          for (const [key, value] of Object.entries(patch)) {
-            if (Array.isArray(value)) normalized[key] = value.map(normalizeRecord);
-          }
-          normalized.versions = { ...previous.versions };
-          for (const scope of Object.keys(patch.versions || {}))
-            normalized.versions[scope] = (previous.versions[scope] || 0) + 1;
-          normalized.totals = { ...previous.totals, ...patch.totals };
-          normalized.state_counts = { ...previous.state_counts, ...patch.state_counts };
-          snapshot.current = normalized;
-          const visible = { ...normalized };
-          for (const [collection, remembered] of Object.entries(retained.current)) {
-            const rows: RecordData[] = normalized[collection];
-            const recent = new Map(rows.map((item) => [item.id, item]));
-            retained.current[collection] = remembered.map((item) => recent.get(item.id) ?? item);
-            visible[collection] = withRemembered(rows, remembered);
-          }
-          setState(visible);
-          setInitialCursor((first) => first ?? patch.event_id);
-          setConnected(true);
-          setReady(true);
-          notifiedConnection.current = false;
-        } while (followup.current);
-        return snapshot.current.event_id;
-      } catch (error) {
-        setConnected(false);
-        if (!notifiedConnection.current) {
-          notify(error instanceof Error ? error.message : '无法连接本地服务。', 'error');
-          notifiedConnection.current = true;
-        }
-      } finally {
-        setLoading(false);
-        refreshing.current = null;
+  const sync = useCallback(
+    (full = false): Promise<number | undefined> => {
+      needFull.current ||= full;
+      if (refreshing.current) {
+        followup.current = true;
+        return refreshing.current;
       }
-    })();
-    return refreshing.current;
-  }, [notify]);
-  const refresh = useCallback(async () => { await sync(true); }, [sync]);
-  useEffect(() => { void sync(); }, [sync]);
-  useEffect(() => watchWorkspace(initialCursor, sync, () => notifiedConnection.current), [sync, initialCursor]);
+      refreshing.current = (async () => {
+        try {
+          do {
+            followup.current = false;
+            const cursor = snapshot.current.event_id;
+            const query = needFull.current || cursor === undefined ? '' : `?after=${cursor}`;
+            needFull.current = false;
+            const patch = await api<Partial<WorkbenchState>>('/api/workspace-state' + query);
+            const previous = snapshot.current;
+            if (previous.project && patch.project?.key !== previous.project.key)
+              throw new ApiError('本地服务打开了另一个书库。', 409, 'project_changed');
+            const normalized = { ...previous, ...patch };
+            for (const [key, value] of Object.entries(patch)) {
+              if (Array.isArray(value)) normalized[key] = value.map(normalizeRecord);
+            }
+            normalized.versions = { ...previous.versions };
+            for (const scope of Object.keys(patch.versions || {}))
+              normalized.versions[scope] = (previous.versions[scope] || 0) + 1;
+            normalized.totals = { ...previous.totals, ...patch.totals };
+            normalized.state_counts = { ...previous.state_counts, ...patch.state_counts };
+            snapshot.current = normalized;
+            const visible = { ...normalized };
+            for (const [collection, remembered] of Object.entries(retained.current)) {
+              const rows: RecordData[] = normalized[collection];
+              const recent = new Map(rows.map((item) => [item.id, item]));
+              retained.current[collection] = remembered.map((item) => recent.get(item.id) ?? item);
+              visible[collection] = withRemembered(rows, remembered);
+            }
+            setState(visible);
+            setInitialCursor((first) => first ?? patch.event_id);
+            setConnected(true);
+            setChangedProject(false);
+            setReady(true);
+            notifiedConnection.current = false;
+          } while (followup.current);
+          return snapshot.current.event_id;
+        } catch (error) {
+          setConnected(false);
+          if (error instanceof ApiError && error.code === 'project_changed') {
+            setChangedProject(true);
+            return;
+          }
+          if (!notifiedConnection.current) {
+            notify(error instanceof Error ? error.message : '无法连接本地服务。', 'error');
+            notifiedConnection.current = true;
+          }
+        } finally {
+          setLoading(false);
+          refreshing.current = null;
+        }
+      })();
+      return refreshing.current;
+    },
+    [notify],
+  );
+  const refresh = useCallback(async () => {
+    await sync(true);
+  }, [sync]);
+  useEffect(() => {
+    void sync();
+  }, [sync]);
+  useEffect(() => {
+    if (!changedProject)
+      return watchWorkspace(initialCursor, sync, () => notifiedConnection.current);
+  }, [sync, initialCursor, changedProject]);
   const run = useCallback(
     async <T,>(message: string, action: () => Promise<T>): Promise<T | undefined> => {
       setBusy((value) => value + 1);
@@ -152,6 +171,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         state,
         ready,
         connected,
+        changedProject,
         loading,
         busy,
         refresh,

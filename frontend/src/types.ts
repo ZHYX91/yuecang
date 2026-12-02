@@ -25,6 +25,7 @@ export interface Revision extends RecordData {
   metadata?: RecordData;
 }
 export interface WorkbenchState {
+  project?: { key: string; id: string; name: string; path: string };
   versions: Record<string, number>;
   sources: Source[];
   books: Book[];
@@ -109,15 +110,14 @@ export const jobRecoveryRequest = (
   jobId: string,
   status: string,
   confirmExternal: (message: string) => boolean,
+  error?: string | null,
 ): { path: string; body: RecordData } | null => {
   if (status === 'paused') return { path: `/api/jobs/${jobId}/resume`, body: {} };
-  if (status === 'failed') return { path: `/api/jobs/${jobId}/retry`, body: {} };
-  if (
-    status === 'needs_attention' &&
-    confirmExternal('前次请求结果未知，请确认已核实服务端状态；重新请求可能再次计费。')
-  )
-    return { path: `/api/jobs/${jobId}/retry`, body: { acknowledge_external: true } };
-  return null;
+  if (!['failed', 'cancelled', 'needs_attention'].includes(status)) return null;
+  const uncertain = status === 'needs_attention' || error === 'external_outcome_unknown';
+  if (uncertain && !confirmExternal('前次请求结果未知，请确认已核实服务端状态；重新请求可能再次计费。'))
+    return null;
+  return { path: `/api/jobs/${jobId}/retry`, body: uncertain ? { acknowledge_external: true } : {} };
 };
 export const canCancelJob = (status: string) =>
   ['queued', 'running', 'paused', 'failed', 'needs_attention'].includes(status);

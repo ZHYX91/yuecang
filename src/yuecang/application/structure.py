@@ -1,11 +1,10 @@
 """Structural changes anchored to immutable revision and block identities."""
 from __future__ import annotations
 
-import copy
-
-from yuecang.core.hashing import sha256_text
 from yuecang.formats.common import ExtractionError, xml_root
 from yuecang.storage.project import DomainError, uid
+
+from .source_spans import copy_source_block
 
 
 _FIELDS = {
@@ -48,6 +47,17 @@ def _markdown_paragraph(block, attrs):
 def with_structure_capabilities(revision):
     """Compute UI capabilities without adding presentation fields to frozen data."""
     return {**revision, "blocks": [{**b, "can_structure_edit": is_plain_paragraph(b)} for b in revision["blocks"]]}
+
+
+def has_manuscript_content(blocks):
+    for block in blocks:
+        if block["text"].strip() or block.get("resources"):
+            return True
+        attrs = block.get("attributes") or {}
+        if (block["type"] in {"figure", "formula", "table", "unknown"} and not attrs.get("structure_stale")
+                and (attrs.get("rows") or attrs.get("xml"))):
+            return True
+    return False
 
 
 def is_plain_paragraph(block):
@@ -137,11 +147,8 @@ def _insert_source(wb, revision, source):
     if not isinstance(source, dict) or set(source) - {"source_id", "block_id", "start", "end"}:
         raise DomainError("selection", "插入来源需要一个有效的原文区间")
     selected = wb._selections([source])[0]
-    span = {key: selected[key] for key in ("source_id", "block_id", "start", "end")}
-    block = copy.deepcopy(selected["block"])
-    text = block["text"][span["start"]:span["end"]]
-    block.update(id=uid(), text=text, source_span=span, provenance=[{
-        "kind": "copy", "source": span, "output_start": 0, "output_end": len(text), "text_sha256": sha256_text(text)}])
+    block = copy_source_block(selected)
+    span = block["source_span"]
     # Check the current assignments inside the commit transaction so reassignment
     # cannot publish a source slice from another edition during an insertion.
     def check(db):

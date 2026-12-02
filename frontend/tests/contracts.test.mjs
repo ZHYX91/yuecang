@@ -153,6 +153,18 @@ test('job recovery distinguishes pause, failure and explicitly acknowledged exte
     path: '/api/jobs/failed-job/retry',
     body: {},
   });
+  assert.deepEqual(jobRecoveryRequest('cancelled-job', 'cancelled', unexpectedConfirmation), {
+    path: '/api/jobs/cancelled-job/retry',
+    body: {},
+  });
+  assert.equal(
+    jobRecoveryRequest('cancelled-send', 'cancelled', () => false, 'external_outcome_unknown'),
+    null,
+  );
+  assert.deepEqual(
+    jobRecoveryRequest('cancelled-send', 'cancelled', () => true, 'external_outcome_unknown'),
+    { path: '/api/jobs/cancelled-send/retry', body: { acknowledge_external: true } },
+  );
   const calls = [];
   const recover = (confirmed) => {
     const request = jobRecoveryRequest('external-job', 'needs_attention', (message) => {
@@ -391,6 +403,27 @@ test('workspace GET renews a shared expired session once and writes are never re
   await assert.rejects(api(path), { code: 'origin' });
   assert.equal(reads, 1);
   assert.equal(sessions, 4);
+});
+
+test('an expired tab refuses a new session for another local library', async (t) => {
+  let activeProject = 'first-library';
+  const calls = [];
+  const state = '/api/workspace-state';
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    calls.push(path);
+    if (path === '/api/session')
+      return Response.json({ csrf_token: activeProject, project_key: activeProject });
+    if (activeProject !== 'first-library')
+      return Response.json({ error: { code: 'session' } }, { status: 403 });
+    assert.notEqual(init.method, 'POST');
+    return Response.json({ event_id: 0 });
+  });
+  const { api, post } = await load('api.ts');
+  assert.deepEqual(await api(state), { event_id: 0 });
+  activeProject = 'another-library';
+  await assert.rejects(api(state), { code: 'project_changed' });
+  await assert.rejects(post('/api/settings', {}), { code: 'project_changed' });
+  assert.deepEqual(calls, ['/api/session', state, state, '/api/session', '/api/session']);
 });
 
 test('permanently closed event feeds resume from the synced cursor; failures and disposal stay closed', async (t) => {

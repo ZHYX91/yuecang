@@ -1,6 +1,8 @@
 import asyncio
 import io
+import os
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,6 +14,7 @@ from yuecang.api import create_app
 from yuecang.application.service import Workbench
 from yuecang.formats import ExtractionResult
 from yuecang.formats.common import resource_budget, resource_bytes, temporary_workspace, ResourceBudgetExceeded
+from yuecang.http_api.uploads import upload_form
 from yuecang.jobs import JobQueue
 from yuecang.storage.project import Project, DomainError
 from yuecang.storage.maintenance import cleanup_cache
@@ -37,7 +40,7 @@ def multipart(body=b"synthetic text"):
 def test_upload_rejects_unknown_or_excess_length_before_creating_spools(tmp_path):
     project, client, headers = upload_client(tmp_path)
     project.save_settings({"storage": {"temporary_bytes": 64}})
-    with patch("yuecang.api.tempfile.TemporaryFile") as create:
+    with patch("yuecang.http_api.uploads.tempfile.TemporaryFile") as create:
         result = client.post("/api/imports", headers=headers, files={"files": ("book.txt", b"content")})
         assert result.status_code == 413
         result = client.post("/api/imports", headers={**headers, "Content-Type": "multipart/form-data; boundary=boundary"}, content=iter([multipart()]))
@@ -66,7 +69,7 @@ def test_upload_uses_project_spools_holds_peak_claim_and_releases(tmp_path):
         assert claims[0]["owner"] == kwargs["owner"]
         return put(stream, *args, **kwargs)
 
-    with patch("yuecang.api.tempfile.TemporaryFile", side_effect=spool), patch.object(project, "put_stream", side_effect=copy):
+    with patch("yuecang.http_api.uploads.tempfile.TemporaryFile", side_effect=spool), patch.object(project, "put_stream", side_effect=copy):
         result = client.post("/api/imports", headers=headers, files={"files": ("book.txt", b"synthetic text")})
     assert result.status_code == 200
     assert files and all(f.closed for f in files)
@@ -99,17 +102,20 @@ def test_truncated_multipart_and_copy_failure_release_claim(tmp_path):
 
 
 def test_disconnected_upload_closes_already_open_spool(tmp_path):
-    app = create_app(tmp_path / "project", start_worker=False)
-    project = app.state.workbench.project
-    endpoint = next(route.endpoint for route in app.routes if route.path == "/api/imports")
+    project = Project(tmp_path / "project")
     messages = iter([{"type": "http.request", "body": multipart()[:-16], "more_body": True}, {"type": "http.disconnect"}])
 
     async def receive():
         return next(messages)
 
     request = Request({"type": "http", "method": "POST", "path": "/api/imports", "headers": [(b"content-type", b"multipart/form-data; boundary=boundary"), (b"content-length", b"1000")]}, receive=receive)
+
+    async def parse():
+        async with upload_form(request, project):
+            pytest.fail("disconnected upload formed a complete request")
+
     with pytest.raises(ClientDisconnect):
-        asyncio.run(endpoint(request))
+        asyncio.run(parse())
     assert counts(project) == (0, 0)
     assert list((project.root / "tmp").iterdir()) == []
 
@@ -192,11 +198,15 @@ def test_cancelled_extraction_keeps_registration_when_cleanup_fails(tmp_path):
         queue.cancel(job["id"])
         resource_bytes(b"should never be written", "cancelled.bin", resource_dir)
 
-    with patch("yuecang.formats.extract", side_effect=extract), patch("yuecang.application.service.shutil.rmtree", side_effect=PermissionError("synthetic busy file")), pytest.raises(PermissionError):
+    with patch("yuecang.formats.extract", side_effect=extract), patch("yuecang.application.sources.shutil.rmtree", side_effect=PermissionError("synthetic busy file")), pytest.raises(PermissionError):
         wb.import_file(project.object_path(sha), name="book.txt", job=job)
     assert counts(project) == (0, 1)
     scratch = next((project.root / "tmp").iterdir())
     assert list((scratch / "resources").iterdir()) == []
+    # Explicitly age files so the retention assertion is independent of filesystem clock precision.
+    age = time.time() - 60
+    for path in (scratch, *scratch.rglob("*")):
+        os.utime(path, (age, age))
     cleanup_cache(project, apply=True, minimum_age_seconds=0)
     assert counts(project) == (0, 0)
     assert not scratch.exists()
@@ -215,11 +225,16 @@ def test_import_writes_all_use_attempt_owner_and_forget_completed_temps(tmp_path
     def extract(path, *, ocr, resource_dir, **options):
         resource = resource_bytes(b"synthetic resource", "image.bin", resource_dir)
         result = ExtractionResult("Synthetic")
-        result.add("paragraph", "synthetic text", {}, resources=[resource])
+        result.add("paragraph", "synthetic first reference", {}, resources=[dict(resource)])
+        result.add("paragraph", "synthetic second reference", {}, resources=[dict(resource)])
         return result
 
-    with patch.object(project, "reserve", side_effect=record_claim), patch("yuecang.formats.extract", side_effect=extract):
-        wb.import_file(project.object_path(sha), name="book.txt", job=job)
+    with (patch.object(project, "reserve", side_effect=record_claim), patch("yuecang.formats.extract", side_effect=extract),
+          patch.object(project, "put_stream", wraps=project.put_stream) as put_stream):
+        imported = wb.import_file(project.object_path(sha), name="book.txt", job=job)
+    assert [call.args[1] for call in put_stream.call_args_list].count("resource") == 1
+    first, second = wb.source(imported["source_id"])["blocks"]
+    assert first["resources"] == second["resources"]
     assert owners and set(owners) == {job["id"] + ":" + job["token"]}
     assert counts(project) == (0, 0)
     assert list((project.root / "tmp").iterdir()) == []

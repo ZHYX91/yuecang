@@ -10,7 +10,7 @@ from yuecang.storage.project import DomainError
 from .find_replace import validate_match_batches
 from .review_scope import basis_excerpt
 from .source_spans import selection_ids, selection_range
-from .structure import validate_authored
+from .structure import has_manuscript_content, validate_authored
 
 
 @dataclass
@@ -24,8 +24,6 @@ class Edge:
 
 
 def _edges(blocks):
-    if not blocks:
-        raise DomainError("empty_revision", "整理稿没有内容")
     ids = set()
     for block in blocks:
         block_id = block.get("id")
@@ -221,6 +219,8 @@ def validate_revision(project, revision):
                 operations[record["operation_id"]].append(edge)
             else:
                 raise DomainError("provenance", "未知来源类型")
+        if not has_manuscript_content(revision["blocks"]):
+            raise DomainError("empty_revision", "整理稿没有内容，请添加正文或资源后再定版和导出")
         edits = _operation_inputs(db, history, operations)
         for source_id, edges in sources.items():
             _check_source(project, db, source_id, edges)

@@ -3,6 +3,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import httpx
 import pytest
 
 from test_workbench import library
@@ -73,7 +74,6 @@ def test_http_provider_and_uncertain_call_not_resent(library, monkeypatch):
     monkeypatch.setenv("NO_PROXY", "")
     wb, _, _, draft = library
     review = ReviewService(wb)
-    request = review.create(draft["revision_id"], provider="http")
     calls = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -87,6 +87,7 @@ def test_http_provider_and_uncertain_call_not_resent(library, monkeypatch):
     thread.start()
     try:
         wb.project.save_settings({"ai": {"endpoint": f"http://127.0.0.1:{server.server_port}/chat/completions", "model": "synthetic-provider", "api_key": "synthetic-only"}})
+        request = review.create(draft["revision_id"], provider="http")
         review.run_http(request["id"])
         review.run_http(request["id"])
         assert len(calls) == 1
@@ -101,6 +102,89 @@ def test_http_provider_and_uncertain_call_not_resent(library, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_queued_review_keeps_the_provider_the_author_confirmed(library, monkeypatch):
+    from yuecang.jobs import JobQueue
+
+    wb, _, _, draft = library
+    provider_a = {"endpoint": "http://127.0.0.1:1/model", "model": "synthetic-a"}
+    wb.project.save_settings({"ai": provider_a})
+    review = ReviewService(wb)
+    original = review.create(draft["revision_id"], provider="http", expected_provider=provider_a, enqueue_http=True)
+    wb.project.save_settings({"ai": {"model": "synthetic-b"}})
+
+    def unexpected_call(**options):
+        pytest.fail("A review for provider A must not be sent to provider B")
+
+    monkeypatch.setattr(httpx, "Client", unexpected_call)
+    failed = JobQueue(wb.project).run_one()
+    assert (failed["id"], failed["state"], failed["error"]) == (original["job"]["id"], "failed", "ai_provider_changed")
+    assert review.get(original["id"])["status"] == "ready"
+    with pytest.raises(DomainError) as caught:
+        review.create(draft["revision_id"], provider="http", expected_provider=provider_a, enqueue_http=True)
+    assert caught.value.code == "ai_provider_changed"
+    current = review.create(draft["revision_id"], provider="http", enqueue_http=True)
+    assert current["id"] != original["id"]
+
+
+def test_provider_response_stream_stops_at_size_limit(library, monkeypatch):
+    from yuecang import ai
+
+    wb, _, _, draft = library
+    wb.project.save_settings({"ai": {"endpoint": "http://127.0.0.1:1/model", "model": "synthetic"}})
+    review = ReviewService(wb)
+    request = review.create(draft["revision_id"], provider="http")
+
+    class OversizedResponse(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b" " * (64 * 1024)
+            yield b" " * (64 * 1024)
+            pytest.fail("Response was still downloaded after exceeding the size limit")
+
+    client = httpx.Client
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=OversizedResponse()))
+    monkeypatch.setattr(ai, "MAX_HTTP_RESPONSE_BYTES", 64 * 1024)
+    monkeypatch.setattr(httpx, "Client", lambda **options: client(transport=transport, **options))
+    with pytest.raises(DomainError) as caught:
+        review.run_http(request["id"])
+    assert caught.value.code == "ai_response_size"
+    assert review.get(request["id"])["status"] == "needs_attention"
+
+
+def test_provider_key_is_bound_to_endpoint_and_survives_setting_rollback(library, monkeypatch):
+    wb, _, _, _ = library
+    project = wb.project
+    first = "https://first.example.invalid/model"
+    second = "https://second.example.invalid/model"
+    project.save_settings({"ai": {"endpoint": first, "model": "synthetic", "api_key": "synthetic-first"}})
+    assert project.settings()["ai"]["has_api_key"] is True
+    assert "synthetic-first" not in project.meta("settings")
+
+    def reject_write(*args):
+        raise DomainError("settings_write", "synthetic database failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project, "event", reject_write)
+        with pytest.raises(DomainError):
+            project.save_settings({"ai": {"endpoint": second, "api_key": "synthetic-second"}})
+    assert project.settings(private=True)["ai"]["api_key"] == "synthetic-first"
+    changed = project.save_settings({"ai": {"endpoint": second}})
+    assert changed["ai"]["has_api_key"] is False
+    assert not (project.root / "provider-key").exists()
+
+    project.save_settings({"ai": {"api_key": "synthetic-second"}})
+    assert project.save_settings({"ai": {"api_key": ""}})["ai"]["has_api_key"] is False
+    assert not (project.root / "provider-key").exists()
+
+
+@pytest.mark.parametrize("endpoint", ["http://outside.example.invalid/model", "https://", "https://example.invalid/a#fragment", 123])
+def test_model_settings_reject_invalid_provider_addresses(library, endpoint):
+    wb, _, _, _ = library
+    with pytest.raises(DomainError) as caught:
+        wb.project.save_settings({"ai": {"endpoint": endpoint}})
+    assert caught.value.code == "endpoint"
+    assert wb.project.settings()["ai"]["endpoint"] == ""
 
 
 def test_multiple_nonoverlapping_proposals_same_block(library):
@@ -258,9 +342,9 @@ def test_budget_failure_is_atomic_and_rechecked_before_http(library):
     with pytest.raises(DomainError, match="预算"):
         review.create(draft["revision_id"])
     assert not wb.state()["review_requests"]
-    wb.project.save_settings({"ai": {"token_budget": 20000}})
+    wb.project.save_settings({"ai": {"token_budget": 20000, "endpoint": "http://127.0.0.1:1/chat/completions", "model": "never-contacted"}})
     request = review.create(draft["revision_id"], provider="http")
-    wb.project.save_settings({"ai": {"token_budget": 3010, "endpoint": "http://127.0.0.1:1/chat/completions", "model": "never-contacted"}})
+    wb.project.save_settings({"ai": {"token_budget": 3010}})
     with pytest.raises(DomainError) as caught:
         review.run_http(request["id"])
     assert caught.value.code == "ai_budget"
@@ -271,6 +355,7 @@ def test_http_api_enqueues_each_frozen_batch_once(tmp_path):
     from fastapi.testclient import TestClient
     from yuecang.api import create_app
     wb, _, _, draft = synthetic_long_book(tmp_path, ["甲😀乙丙丁。" * 1200])
+    wb.project.save_settings({"ai": {"endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic"}})
     client = TestClient(create_app(wb.project.root, start_worker=False))
     headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
     path = f"/api/revisions/{draft['revision_id']}/review"

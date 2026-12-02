@@ -32,7 +32,7 @@ def exercise_mixed_source(page, url):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(url)
-    page.locator("summary", has_text="导入选项 · 文本编码与旧版 DOC 转换").click()
+    page.locator("summary", has_text="导入选项 · 编码、DOC 转换与 OCR").click()
     page.get_by_label("直接导入 TXT 分段方式", exact=True).select_option("lines")
     page.get_by_label("导入来源文件", exact=True).set_input_files({
         "name": name, "mimeType": "text/plain", "buffer": payload.encode("utf-8"),
@@ -70,7 +70,7 @@ def exercise_mixed_source(page, url):
     title, body = next(iter(books.items()))
     assigned = next(row for row in assignments if row["book_title"] == title)
     nav = page.get_by_role("navigation", name="工作台导航")
-    nav.get_by_role("button", name="整理工作台", exact=True).click()
+    nav.get_by_role("link", name="整理工作台", exact=True).click()
     page.get_by_label("目标图书", exact=True).select_option(assigned["book_id"])
     page.get_by_label("目标版本", exact=True).select_option(assigned["edition_id"])
     page.get_by_label("左侧来源", exact=True).select_option(source_id)
@@ -169,7 +169,7 @@ def main():
                     raise AssertionError(f"Import timed out: {name}")
 
                 def nav(label):
-                    page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=label, exact=True).click()
+                    page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=label, exact=True).click()
 
                 def source_row(source):
                     return page.locator(f'.source-list-row[data-source-id="{source["id"]}"]')
@@ -314,7 +314,7 @@ def main():
                 nav("整理稿导出")
                 page.get_by_role("button", name="生成导出", exact=True).click()
                 with page.expect_download() as downloaded:
-                    page.locator(".export-record").first.get_by_role("link", name="下载").click(timeout=60000)
+                    page.locator(".export-record").first.get_by_role("link", name="下载文件", exact=True).click(timeout=60000)
                 assert corrected in Path(downloaded.value.path()).read_text(encoding="utf-8")
                 checks.append("guided_draft_edit_finalize_export")
 

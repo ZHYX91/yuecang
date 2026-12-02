@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { api, post } from './api';
 import { Badge, Empty, Issues, Pager, usePagination } from './components';
 import { useWorkbench } from './store';
@@ -15,15 +15,15 @@ function sliceText(text: string, start: number, end: number, limit?: number) {
   return result;
 }
 export default function Comparison({ leftId, rightId }: { leftId: string; rightId: string }) {
+  return (
+    <SourceComparison key={JSON.stringify([leftId, rightId])} leftId={leftId} rightId={rightId} />
+  );
+}
+function SourceComparison({ leftId, rightId }: { leftId: string; rightId: string }) {
   const { run, busy } = useWorkbench();
   const [result, setResult] = useState<RecordData | null>(null);
   const [texts, setTexts] = useState(['', '']);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
-  useEffect(() => {
-    setResult(null);
-    setTexts(['', '']);
-    setExpanded(new Set());
-  }, [leftId, rightId]);
   const pagination = usePagination<RecordData>(result?.opcodes || [], 10);
   const compare = async () => {
     const data = await run('来源差异分析已完成。', () =>
@@ -35,6 +35,7 @@ export default function Comparison({ leftId, rightId }: { leftId: string; rightI
     );
     if (data) {
       setResult(data[0]);
+      setExpanded(new Set());
       setTexts(
         data
           .slice(1)
@@ -97,6 +98,7 @@ export default function Comparison({ leftId, rightId }: { leftId: string; rightI
                   </span>
                   <button
                     className="text-button"
+                    aria-expanded={full}
                     onClick={() =>
                       setExpanded((previous) => {
                         const next = new Set(previous);

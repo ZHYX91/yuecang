@@ -1,6 +1,6 @@
 """Incremental state for the local browser. Durable events and rows share a read snapshot."""
 from yuecang.application.service import unpack
-from yuecang.storage.project import DomainError
+from yuecang.storage.project import DomainError, digest
 
 # Collections with independent pagers need a change token. Only the lookup
 # lists actually used across screens also need rows in the shared snapshot.
@@ -57,14 +57,24 @@ def workspace_state(project, after=None):
         if after is None or latest < after or latest - after > 512:
             scopes.update(SCOPES)
         elif latest > after:
-            for (kind,) in db.execute("SELECT DISTINCT kind FROM events WHERE id>?", (after,)):
+            for kind, job_kind in db.execute("""SELECT DISTINCT e.kind,j.kind
+                FROM events e LEFT JOIN jobs j ON e.kind GLOB 'job.*' AND j.id=e.object_id
+                WHERE e.id>?""", (after,)):
                 if kind.startswith("job."):
                     scopes.add("jobs")
                     if kind not in ("job.running", "job.progress"):
                         scopes.add("storage")
+                    if job_kind == "review" and kind not in ("job.progress", "job.inputs_released"):
+                        scopes.add("review_requests")
                 else:
                     scopes.update(EVENT_SCOPES.get(kind, SCOPES))
         result = {"event_id": latest, "versions": dict.fromkeys(scopes, latest)}
+        project_id = db.execute("SELECT value FROM meta WHERE key='project_id'").fetchone()[0]
+        project_path = str(project.root)
+        result["project"] = {
+            "id": project_id, "key": digest([project_id, project_path]),
+            "name": project.root.name or project_path, "path": project_path,
+        }
         for table in sorted(scopes & LOOKUPS):
             # Plans can contain a whole book. The source list uses similarity candidates only.
             where = " WHERE kind IN ('related_content','exact_text')" if table == "candidates" else ""

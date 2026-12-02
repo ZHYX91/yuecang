@@ -66,6 +66,26 @@ CREATE INDEX proposals_state_revision_branch ON proposals(state,revision_id,bran
 CREATE INDEX candidates_source_kind_created ON candidates(source_id,kind,created DESC);
 """
 
+QUERY_INDEXES = {
+    "object_refs_sha": "CREATE INDEX IF NOT EXISTS object_refs_sha ON object_refs(sha)",
+    "jobs_input_key": "CREATE INDEX IF NOT EXISTS jobs_input_key ON jobs(kind,input_key,created DESC)",
+    "jobs_review_request": """CREATE INDEX IF NOT EXISTS jobs_review_request
+                              ON jobs(json_extract(payload,'$.request_id'),created DESC,id DESC) WHERE kind='review'""",
+    "dispositions_source_block": "CREATE INDEX IF NOT EXISTS dispositions_source_block ON dispositions(source_id,block_id,start)",
+}
+
+
+def _missing_query_indexes(db):
+    return QUERY_INDEXES.keys() - {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
+
+
+def _ensure_query_indexes(project, missing):
+    # Index-only changes are additive and leave the v2 backup format intact.
+    if missing:
+        with project.transaction() as db:
+            for name in sorted(missing):
+                db.execute(QUERY_INDEXES[name])
+
 
 def _statements(db, script):
     # executescript implicitly commits an existing transaction.
@@ -142,9 +162,10 @@ def _inspect(project):
         try:
             with closing(_readonly_db(project.db_path)) as check:
                 _check_pending_creation(check, marker)
+                missing = _missing_query_indexes(check)
         except sqlite3.DatabaseError as exc:
             raise DomainError("unknown_database", "数据库不是可识别的阅藏书库") from exc
-        return marker, SCHEMA_VERSION
+        return marker, SCHEMA_VERSION, missing
     marker = _json(manifest)
     marked = marker.get("schema_version")
     if marker.get("kind") != "yuecang-project" or type(marked) is not int or marked not in SUPPORTED_VERSIONS:
@@ -152,16 +173,17 @@ def _inspect(project):
     try:
         with closing(_readonly_db(project.db_path)) as check:
             meta = dict(check.execute("SELECT key,value FROM meta WHERE key IN ('schema_version','project_id','migration_previous_marker')"))
+            missing = _missing_query_indexes(check)
     except sqlite3.DatabaseError as exc:
         raise DomainError("unknown_database", "数据库不是可识别的阅藏书库") from exc
     if not meta.get("project_id") or marker.get("id") != meta["project_id"]:
         raise DomainError("schema_version", "数据库与项目标记不一致")
     if meta.get("schema_version") == str(marked):
-        return marker, marked
+        return marker, marked, missing
     if (marked == 1 and meta.get("schema_version") == str(SCHEMA_VERSION)
             and meta.get("migration_previous_marker") == canonical(marker)):
         # SQLite committed, then the process stopped before replacing project.json.
-        return marker, SCHEMA_VERSION
+        return marker, SCHEMA_VERSION, missing
     raise DomainError("schema_version", "数据库与项目标记不一致")
 
 
@@ -173,6 +195,8 @@ def _create(project):
     with project.transaction() as db:
         _statements(db, SCHEMA)
         _statements(db, CATALOG_INDEXES)
+        for statement in QUERY_INDEXES.values():
+            db.execute(statement)
         db.executemany("INSERT INTO meta(key,value) VALUES(?,?)", (
             ("schema_version", str(SCHEMA_VERSION)), ("project_id", marker["id"]), ("settings", canonical(settings)),
             ("pending_creation", canonical(marker))))
@@ -206,6 +230,8 @@ def upgrade_database(db, marker):
         raise RuntimeError("Expected a v1 database in a write transaction")
     _statements(db, SCHEMA)
     _statements(db, CATALOG_INDEXES)
+    for statement in QUERY_INDEXES.values():
+        db.execute(statement)
     db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
     db.execute("INSERT INTO meta(key,value) VALUES('migration_previous_marker',?)", (canonical(marker),))
     _db_identity(db, dict(marker, schema_version=SCHEMA_VERSION))
@@ -219,6 +245,7 @@ def open_schema(project):
     state = None if intent.exists() else _inspect(project)
     if state and state[0]["schema_version"] == state[1] == SCHEMA_VERSION:
         _ensure_directories(project.root)
+        _ensure_query_indexes(project, state[2])
         return
     with _maintenance_lock(project.root):
         # Another opener may have completed the upgrade since the initial read.
@@ -227,13 +254,16 @@ def open_schema(project):
         if state is None:
             _create(project)
             return
-        marker, version = state
+        marker, version, missing = state
         if intent.exists():
             if _json(intent) != marker or version != SCHEMA_VERSION:
                 raise DomainError("unknown_database", "新书库初始化凭据与数据库不符")
             _finish_creation(project, marker)
+            _ensure_query_indexes(project, missing)
             return
         if version == 1:
             _upgrade_v1(project, marker)
+        else:
+            _ensure_query_indexes(project, missing)
         if marker["schema_version"] != SCHEMA_VERSION:
             _replace_marker(project.root, dict(marker, schema_version=SCHEMA_VERSION))

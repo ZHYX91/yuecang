@@ -1,5 +1,5 @@
 import { Screen } from './visibility';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { api } from './api';
 import { Icon } from './components';
 import { useWorkbench } from './store';
@@ -11,28 +11,46 @@ import {
   type RevisionFocus,
   type SelectedSpan,
 } from './types';
-import Sources from './Sources';
-import Books from './Books';
-import Workspace from './Workspace';
-import Review from './Review';
-import Jobs from './Jobs';
-import Exports from './Exports';
-import Settings from './Settings';
 
-const navigation: { id: Page; name: string; hint: string }[] = [
-  { id: 'sources', name: '来源与导入', hint: '收集与查看原件' },
-  { id: 'books', name: '图书与版本', hint: '确认图书身份' },
-  { id: 'workspace', name: '整理工作台', hint: '对照、选择与编辑' },
-  { id: 'review', name: '校订待办', hint: '审阅修改建议' },
-  { id: 'jobs', name: '任务中心', hint: '进度与处理结果' },
-  { id: 'exports', name: '整理稿导出', hint: '带走整理成果' },
-  { id: 'settings', name: '项目设置', hint: '模型、存储与备份' },
+const Sources = lazy(() => import('./Sources'));
+const Books = lazy(() => import('./Books'));
+const Workspace = lazy(() => import('./Workspace'));
+const Review = lazy(() => import('./Review'));
+const Jobs = lazy(() => import('./Jobs'));
+const Exports = lazy(() => import('./Exports'));
+const Settings = lazy(() => import('./Settings'));
+
+const navigation: { id: Page; name: string; short: string }[] = [
+  { id: 'sources', name: '来源与导入', short: '来源' },
+  { id: 'books', name: '图书与版本', short: '图书' },
+  { id: 'workspace', name: '整理工作台', short: '整理' },
+  { id: 'review', name: '校订待办', short: '校订' },
+  { id: 'jobs', name: '任务中心', short: '任务' },
+  { id: 'exports', name: '整理稿导出', short: '导出' },
+  { id: 'settings', name: '项目设置', short: '设置' },
 ];
+
+const route = (page: Page) => '#/' + page;
+const readPage = () =>
+  navigation.find((item) => route(item.id) === window.location.hash)?.id ?? 'sources';
+const plainClick = (event: MouseEvent<HTMLAnchorElement>) =>
+  event.button === 0 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+
 export default function App() {
-  const { state, ready, loading, connected, busy, refresh, notify, hasUnsavedEdits, remember } =
-    useWorkbench();
-  const [page, setPage] = useState<Page>('sources');
-  const [visited, setVisited] = useState<Set<Page>>(new Set(['sources']));
+  const {
+    state,
+    ready,
+    loading,
+    connected,
+    changedProject,
+    busy,
+    refresh,
+    notify,
+    hasUnsavedEdits,
+    remember,
+  } = useWorkbench();
+  const [page, setPage] = useState(readPage);
+  const [visited, setVisited] = useState(() => new Set([readPage()]));
   const [sourceId, setSourceId] = useState('');
   const [bookId, setBookId] = useState('');
   const [browseBookId, setBrowseBookId] = useState('');
@@ -43,12 +61,41 @@ export default function App() {
   const [reviewVisit, setReviewVisit] = useState(0);
   const [selections, setSelections] = useState<SelectedSpan[]>([]);
   const openingRevision = useRef<AbortController | null>(null);
+  const main = useRef<HTMLElement>(null);
+  const focusOnNavigation = useRef(false);
   useEffect(() => () => openingRevision.current?.abort(), []);
-  const navigate = (next: Page) => {
+  const activate = (next: Page) => {
     openingRevision.current?.abort();
+    focusOnNavigation.current = true;
     setPage(next);
-    setVisited((previous) => new Set(previous).add(next));
+    setVisited((previous) => (previous.has(next) ? previous : new Set(previous).add(next)));
     window.scrollTo({ top: 0 });
+  };
+  useEffect(() => {
+    const onPop = () => activate(readPage());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+  const activePage = navigation.find((item) => item.id === page)!;
+  useEffect(() => {
+    document.title = activePage.name + ' · 阅藏';
+    if (focusOnNavigation.current) {
+      main.current?.focus({ preventScroll: true });
+      focusOnNavigation.current = false;
+    }
+  }, [activePage]);
+  const navigate = (next: Page) => {
+    if (next !== page) window.history.pushState(null, '', route(next));
+    activate(next);
+    if (next === page) {
+      main.current?.focus({ preventScroll: true });
+      focusOnNavigation.current = false;
+    }
+  };
+  const follow = (event: MouseEvent<HTMLAnchorElement>, next: Page) => {
+    if (!plainClick(event)) return;
+    event.preventDefault();
+    navigate(next);
   };
   const add = (spans: SelectedSpan[]) => {
     setSelections((previous) => {
@@ -113,59 +160,60 @@ export default function App() {
     (state.state_counts?.jobs?.queued ?? 0) + (state.state_counts?.jobs?.running ?? 0);
   return (
     <div className="app-shell">
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          main.current?.focus();
+        }}
+      >
+        跳到主要内容
+      </a>
       <aside className="sidebar">
         <a
           className="brand"
-          href="#"
-          onClick={(event) => {
-            event.preventDefault();
-            navigate('sources');
-          }}
+          href={route('sources')}
+          aria-label="阅藏首页"
+          onClick={(event) => follow(event, 'sources')}
         >
-          <span className="brand-mark">阅</span>
-          <span>
-            <strong>阅藏</strong>
-            <small>YUECANG</small>
+          <span className="brand-mark" aria-hidden="true">
+            阅
           </span>
+          <strong>阅藏</strong>
         </a>
-        <div className="sidebar-caption">图书整理工作台</div>
         <nav aria-label="工作台导航">
           {navigation.map((item) => (
-            <button
+            <a
               key={item.id}
               className={`nav-item ${page === item.id ? 'active' : ''}`}
+              href={route(item.id)}
               aria-label={item.name}
               aria-current={page === item.id ? 'page' : undefined}
-              title={item.hint}
-              onClick={() => navigate(item.id)}
+              title={item.name}
+              onClick={(event) => follow(event, item.id)}
             >
               <Icon name={item.id} />
-              <span>{item.name}</span>
+              <span className="nav-label">{item.name}</span>
+              <span className="nav-label-compact">{item.short}</span>
               {item.id === 'review' && pending > 0 && <b>{pending}</b>}
               {item.id === 'jobs' && running > 0 && <b>{running}</b>}
-            </button>
+            </a>
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="sidebar-project">
-            <span className="project-dot" />
-            <div>
-              <strong>{state.project?.name || '本地资料库'}</strong>
-              <small>
-                {state.totals?.sources ?? state.sources.length} 份来源 ·{' '}
-                {state.totals?.books ?? state.books.length} 本图书
-              </small>
-            </div>
-          </div>
-          <p>保留来源，细致整理。</p>
-          <span className="version-label">LOCAL WORKBENCH · 0.3.0</span>
+          {ready && (
+            <small>
+              {state.totals?.sources ?? state.sources.length} 份来源 ·{' '}
+              {state.totals?.books ?? state.books.length} 本图书
+            </small>
+          )}
         </div>
       </aside>
       <div className="main-shell">
         <header className="topbar">
-          <div className="breadcrumb">
-            我的工作区 <span>/</span>{' '}
-            <strong>{navigation.find((item) => item.id === page)?.name}</strong>
+          <div className="project-name" title={state.project?.path}>
+            {state.project?.name || '阅藏'}
           </div>
           <div className="topbar-actions">
             {busy > 0 && (
@@ -174,9 +222,15 @@ export default function App() {
                 正在处理
               </span>
             )}
-            <span className={`connection-indicator ${connected ? 'online' : ''}`}>
-              <i />
-              {connected ? '本地服务已连接' : loading ? '连接中' : '连接中断'}
+            <span className={`connection-indicator ${connected ? 'online' : ''}`} role="status">
+              <i aria-hidden="true" />
+              {changedProject
+                ? '书库已切换'
+                : connected
+                  ? '已连接'
+                  : loading
+                    ? '连接中'
+                    : '连接中断'}
             </span>
             <button
               className="icon-button"
@@ -188,7 +242,15 @@ export default function App() {
             </button>
           </div>
         </header>
-        <main className="main-content">
+        <main id="main-content" ref={main} tabIndex={-1} className="main-content">
+          {changedProject && (
+            <div className="project-changed" role="alert">
+              <p>本地服务打开了另一个书库。重新加载后可进入新书库。</p>
+              <button className="button" onClick={() => window.location.reload()}>
+                进入新书库
+              </button>
+            </div>
+          )}
           {!ready && loading ? (
             <div className="startup-state">
               <span className="spinner" />
@@ -207,7 +269,7 @@ export default function App() {
           ) : (
             <>
               {visited.has('sources') && (
-                <Screen active={page === 'sources'}>
+                <Screen active={page === 'sources'} suspended={changedProject}>
                   <Sources
                     selected={sourceId}
                     focus={sourceFocus}
@@ -223,7 +285,7 @@ export default function App() {
                 </Screen>
               )}
               {visited.has('books') && (
-                <Screen active={page === 'books'}>
+                <Screen active={page === 'books'} suspended={changedProject}>
                   <Books
                     selected={browseBookId || bookId}
                     setSelected={setBrowseBookId}
@@ -248,7 +310,7 @@ export default function App() {
                 </Screen>
               )}
               {visited.has('workspace') && (
-                <Screen active={page === 'workspace'}>
+                <Screen active={page === 'workspace'} suspended={changedProject}>
                   <Workspace
                     bookId={bookId}
                     setBookId={setBookId}
@@ -270,7 +332,7 @@ export default function App() {
                 </Screen>
               )}
               {visited.has('review') && (
-                <Screen active={page === 'review'}>
+                <Screen active={page === 'review'} suspended={changedProject}>
                   <Review
                     key={reviewVisit}
                     requestId={requestId}
@@ -285,34 +347,27 @@ export default function App() {
                 </Screen>
               )}
               {visited.has('jobs') && (
-                <Screen active={page === 'jobs'}>
+                <Screen active={page === 'jobs'} suspended={changedProject}>
                   <Jobs />
                 </Screen>
               )}
               {visited.has('exports') && (
-                <Screen active={page === 'exports'}>
-                  <Exports preferredRevision={revisionId} openRevision={openRevision} openReview={openReviewRequest} />
+                <Screen active={page === 'exports'} suspended={changedProject}>
+                  <Exports
+                    preferredRevision={revisionId}
+                    openRevision={openRevision}
+                    openReview={openReviewRequest}
+                  />
                 </Screen>
               )}
               {visited.has('settings') && (
-                <Screen active={page === 'settings'}>
+                <Screen active={page === 'settings'} suspended={changedProject}>
                   <Settings />
                 </Screen>
               )}
             </>
           )}
         </main>
-        <footer className="page-footer">
-          <span>阅藏 · 本地图书整理工作台</span>
-          <button
-            className="text-button"
-            onClick={() => {
-              notify('正文与编辑记录保存在当前本地项目。模型审阅仅在主动发起后连接已配置服务。');
-            }}
-          >
-            数据保存在何处
-          </button>
-        </footer>
       </div>
     </div>
   );

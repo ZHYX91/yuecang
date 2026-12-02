@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from fastapi.testclient import TestClient
 
 from test_workbench import library
-from yuecang.application.history import compare_block, create_checkpoint, list_checkpoints, restore_block
+from yuecang.api import create_app
+from yuecang.application.history import compare_block, create_checkpoint, list_ancestors, list_checkpoints, restore_block
 from yuecang.application.merge import fork_revision
 from yuecang.storage.project import DomainError
 
@@ -143,3 +145,30 @@ def test_document_change_inventory_uses_lineage_and_paginates_structural_changes
     sibling = wb.edit(fork["id"], base, [{"block_id":blocks[-1]["id"],"text":"相同字形"}])
     with pytest.raises(DomainError, match="祖先链"):
         changed_blocks(wb, split["revision_id"], sibling["revision_id"])
+
+
+def test_comparison_ancestors_paginate_only_the_revision_path_with_branch_labels(library):
+    wb, _, _, draft = library
+    branch, base = draft["branch_id"], draft["revision_id"]
+    block_id = draft["revision"]["blocks"][-1]["id"]
+    create_checkpoint(wb, branch, base, "主稿起点")
+    other = fork_revision(wb, base, "旁支")["id"]
+    create_checkpoint(wb, other, base, "旁支起点")
+    wb.edit(other, base, [{"block_id": block_id, "text": "旁支正文"}])
+    first = wb.edit(branch, base, [{"block_id": block_id, "text": "初校"}])
+    head = wb.edit(branch, first["revision_id"], [
+        {"block_id": first["revision"]["blocks"][-1]["id"], "text": "复校"},
+    ])["revision_id"]
+
+    parent, = list_ancestors(wb, head, branch, limit=1)["items"]
+    assert (parent["id"], parent["depth"], parent["checkpoint"]) == (first["revision_id"], 1, None)
+    older = list_ancestors(wb, head, branch, offset=1, limit=1)
+    assert older["total"] == 2
+    ancestor, = older["items"]
+    assert (ancestor["id"], ancestor["depth"], ancestor["checkpoint"]) == (base, 2, "主稿起点")
+    assert list_ancestors(wb, head, branch, offset=2) == {"items": [], "total": 2}
+    assert list_ancestors(wb, base, branch) == {"items": [], "total": 0}
+    with TestClient(create_app(wb.project.root, start_worker=False)) as client:
+        client.get("/api/session").raise_for_status()
+        response = client.get(f"/api/revisions/{head}/ancestors", params={"branch_id": branch, "offset": 1, "limit": 1})
+        assert response.status_code == 200 and response.json() == older

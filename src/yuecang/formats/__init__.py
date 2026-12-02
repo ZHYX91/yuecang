@@ -9,6 +9,9 @@ from .common import ExtractionError, ExtractionResult, MAX_INPUT_BYTES, resource
 
 __all__ = ["extract", "ExtractionResult", "ExtractionError"]
 
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"})
+OCR_SUFFIXES = IMAGE_SUFFIXES | {".pdf"}
+
 
 def extract(path: Path, *, ocr: bool = False, resource_dir: Path | None = None, encoding="auto", repair="none", doc_converter="auto", txt_layout="paragraphs", cancel_check=None) -> ExtractionResult:
     root = Path(resource_dir) if resource_dir is not None else Path(tempfile.mkdtemp(prefix="yuecang-resources-"))
@@ -40,7 +43,7 @@ def _extract(path: Path, *, ocr: bool, resource_dir: Path, encoding="auto", repa
         elif suffix == ".pdf":
             from .pdf import extract_pdf
             result = extract_pdf(path, ocr=ocr, resource_dir=root)
-        elif suffix in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
+        elif suffix in IMAGE_SUFFIXES:
             from .pdf import extract_image
             result = extract_image(path, ocr=ocr, resource_dir=root)
         else:
@@ -52,5 +55,4 @@ def _extract(path: Path, *, ocr: bool, resource_dir: Path, encoding="auto", repa
     except (ExtractionError, zipfile.BadZipFile, KeyError, UnicodeError) as exc:
         result = ExtractionResult(path.stem, parser="failed")
         result.issue("extraction_failed", "文件结构损坏、不受支持或超过处理上限", severity="error", reason=type(exc).__name__)
-    result.metadata["resource_directory"] = str(root.resolve())
     return result

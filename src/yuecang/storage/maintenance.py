@@ -14,14 +14,13 @@ import sqlite3
 import stat
 import time
 
+from ..jobs import JobQueue, TERMINAL
 from .project import DomainError, Project, canonical, digest, uid
 from .schema import SUPPORTED_VERSIONS
 
 SNAPSHOT_KIND = "yuecang-project-snapshot"
 TMP_PREFIX = "maintenance_tmp:"
 PENDING_GC = "maintenance_pending_gc"
-TERMINAL = {"succeeded", "failed", "cancelled"}
-TEMP_ROLES = {"temporary", "cache", "scratch"}
 REBUILDABLE_KINDS = {"upload", "extraction", "resource", "ai_request", "ai_response", "cache", "assignment_plan", "curation_plan"}
 MAX_TREE_FILES = 100_000
 
@@ -150,6 +149,14 @@ def _maintenance_lock(root):
 
 def _readonly_db(path):
     path = _plain(path)
+    for candidate in (path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                or info.st_nlink != 1):
+            raise DomainError("database_path", "数据库和 SQLite 辅助文件必须为独占普通文件")
     db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -244,22 +251,29 @@ def _object_path(root, sha):
     return _plain(Path(root) / "objects" / sha[:2] / sha)
 
 
-def _verify_objects(root, objects):
+def _documents(db):
+    return {row[0] for row in db.execute("SELECT blocks_sha FROM sources WHERE blocks_sha IS NOT NULL UNION SELECT document_sha FROM revisions")}
+
+
+def _verify_objects(root, objects, documents, *, verified_files=None):
     total = 0
     for sha, row in objects.items():
         path = _object_path(root, sha)
         try:
-            actual = _file_hash(path)
+            actual = verified_files.get(path.relative_to(root).as_posix()) if verified_files is not None else _file_hash(path)
         except OSError as exc:
             raise DomainError("object_missing", "保留对象文件缺失", details={"sha": sha}) from exc
         if actual != {"sha256": sha, "bytes": row["size"]}:
             raise DomainError("object_corrupt", "保留对象哈希或大小不符", details={"sha": sha})
-        if row["kind"] in {"extraction", "revision"}:
+        if sha in documents:
             try:
                 document = json.loads(path.read_text(encoding="utf-8"))
-            except (ValueError, UnicodeError) as exc:
+                if not isinstance(document, list):
+                    raise ValueError("invalid document blocks")
+                missing = set(_resource_shas(document)).difference(objects)
+            except (ValueError, TypeError, RecursionError) as exc:
                 raise DomainError("object_corrupt", "结构文档无法读取") from exc
-            if set(_resource_shas(document)) - set(objects):
+            if missing:
                 raise DomainError("resource_reference_missing", "结构文档资源未纳入保留引用")
         total += row["size"]
     return total
@@ -309,7 +323,7 @@ def verify_project(project):
         db.execute("BEGIN")
         project_id = _db_identity(db, _json(root / "project.json"))
         objects = _required_objects(db)
-        total = _verify_objects(root, objects)
+        total = _verify_objects(root, objects, _documents(db))
         exports = _exports(db, root)
         return {"ok": True, "project_id": project_id, "objects": len(objects), "object_bytes": total,
                 "export_files": len(exports), "unreferenced_objects": db.execute("SELECT count(*) FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)").fetchone()[0],
@@ -364,7 +378,7 @@ def _snapshot_contents(project, target, marker):
         copied.row_factory = sqlite3.Row
         project_id = _db_identity(copied, marker)
         objects = _required_objects(copied)
-        _verify_objects(project.root, objects)
+        documents = _documents(copied)
         exported_files = _exports(copied, project.root)
         # Do not retain metadata for in-flight/unreferenced physical objects.
         copied.execute("DELETE FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)")
@@ -381,8 +395,12 @@ def _snapshot_contents(project, target, marker):
     files = {"library.sqlite3": _file_hash(snapshot_db), "project.json": _file_hash(target / "project.json")}
     for sha, row in objects.items():
         relative = "objects/" + sha[:2] + "/" + sha
-        files[relative] = _copy_verified(_object_path(project.root, sha), target / relative,
-                                         expected={"sha256": sha, "bytes": row["size"]})
+        try:
+            files[relative] = _copy_verified(_object_path(project.root, sha), target / relative,
+                                             expected={"sha256": sha, "bytes": row["size"]})
+        except FileNotFoundError as exc:
+            raise DomainError("object_missing", "保留对象文件缺失", details={"sha": sha}) from exc
+    _verify_objects(target, objects, documents, verified_files=files)
     for source in exported_files:
         relative = source.relative_to(project.root).as_posix()
         files[relative] = _copy_verified(source, target / relative)
@@ -395,23 +413,38 @@ def _snapshot_contents(project, target, marker):
 
 
 def backup_project(project: Project, destination=None, *, job=None):
-    destination = _plain(destination or (project.root / "backups" / uid()))
+    owned_job = job["id"] if job is not None and destination is None else None
+    if owned_job is not None and not re.fullmatch(r"[0-9a-f]{32}", owned_job):
+        raise DomainError("stale_job", "备份任务标识无效", 409)
+    destination = _plain(destination or (project.root / "backups" / (owned_job or uid())))
     if destination == project.root or project.root.is_relative_to(destination):
         raise DomainError("snapshot_destination", "备份目标不能覆盖项目或其父目录")
     if destination.is_relative_to(project.root) and destination.parent != project.root / "backups":
         raise DomainError("snapshot_destination", "项目内部备份只能写入 backups 的新子目录")
-    with _maintenance_lock(project.root), _staging_directory(destination, "snapshot") as target:
+    with _maintenance_lock(project.root):
         marker = _json(project.root / "project.json")
-        manifest = _snapshot_contents(project, target, marker)
-        _write_json(target / "manifest.json", manifest)
-        _sync_directories(target)
-        project_id = manifest["project_id"]
-        with project.transaction() as db:
-            from ..application.service import Workbench
-            Workbench(project)._job_guard(db, job)
-            _publish_directory(target, destination)
-            project.event(db, "project.backup", project_id, {"manifest_sha256": manifest["manifest_sha256"], "objects": manifest["objects"]})
-        return {"path": str(destination), "project_id": project_id, "objects": manifest["objects"],
+        if job is not None:
+            with project.connect() as db:
+                JobQueue.require_lease(db, job)
+        if owned_job and destination.exists():
+            # A previous attempt can publish before the coordinator records completion.
+            manifest = verify_snapshot(destination)
+            if manifest.get("backup_job_id") != owned_job or manifest["project_id"] != marker["id"]:
+                raise DomainError("destination_exists", "现有备份不属于此任务", 409)
+        else:
+            with _staging_directory(destination, "snapshot") as target:
+                manifest = _snapshot_contents(project, target, marker)
+                if owned_job:
+                    manifest.pop("manifest_sha256")
+                    manifest["backup_job_id"] = owned_job
+                    manifest["manifest_sha256"] = digest(manifest)
+                _write_json(target / "manifest.json", manifest)
+                _sync_directories(target)
+                with project.transaction() as db:
+                    JobQueue.require_lease(db, job)
+                    _publish_directory(target, destination)
+                    project.event(db, "project.backup", manifest["project_id"], {"manifest_sha256": manifest["manifest_sha256"], "objects": manifest["objects"]})
+        return {"path": str(destination), "project_id": manifest["project_id"], "objects": manifest["objects"],
                 "bytes": sum(item["bytes"] for item in manifest["files"].values()), "manifest_sha256": manifest["manifest_sha256"]}
 
 
@@ -419,22 +452,38 @@ def verify_snapshot(snapshot):
     root = _plain(snapshot)
     manifest = _json(root / "manifest.json")
     supplied = manifest.get("manifest_sha256")
+    files = manifest.get("files")
+    try:
+        manifest_sha = digest({key: value for key, value in manifest.items() if key != "manifest_sha256"})
+    except (ValueError, RecursionError) as exc:
+        raise DomainError("snapshot_manifest", "备份清单内容无效") from exc
     if (manifest.get("kind") != SNAPSHOT_KIND or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] not in SUPPORTED_VERSIONS
-            or supplied != digest({key: value for key, value in manifest.items() if key != "manifest_sha256"})
-            or not isinstance(manifest.get("files"), dict)):
+            or manifest["schema_version"] not in SUPPORTED_VERSIONS or supplied != manifest_sha
+            or not isinstance(manifest.get("project_id"), str)
+            or any(type(manifest.get(key)) is not int or manifest[key] < 0 for key in ("objects", "object_bytes"))
+            or not isinstance(files, dict)):
         raise DomainError("snapshot_manifest", "备份清单身份或哈希不符")
-    expected = set(manifest["files"])
+    if len(files) >= MAX_TREE_FILES:
+        raise DomainError("maintenance_limit", "维护目录条目超过安全上限")
+    expected = set(files)
     if not {"library.sqlite3", "project.json"}.issubset(expected):
         raise DomainError("snapshot_manifest", "备份缺少数据库或项目标记")
-    for name, entry in manifest["files"].items():
+    for name, entry in files.items():
         relative = PurePosixPath(name)
-        if relative.is_absolute() or ".." in relative.parts or "\\" in name or ":" in name:
+        if relative.is_absolute() or relative.as_posix() != name or ".." in relative.parts or any(c in name for c in "\\:\0"):
             raise DomainError("snapshot_path", "备份清单路径越界")
         if name not in {"library.sqlite3", "project.json"} and not name.startswith(("objects/", "exports/")):
             raise DomainError("snapshot_path", "备份清单包含非产品内容")
-        if _file_hash(root / relative) != entry:
-            raise DomainError("snapshot_hash", "备份文件哈希或大小不符")
+        if (not isinstance(entry, dict) or set(entry) != {"sha256", "bytes"}
+                or type(entry["bytes"]) is not int or entry["bytes"] < 0
+                or not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise DomainError("snapshot_manifest", "备份清单文件记录无效", details={"path": name})
+        try:
+            actual = _file_hash(root / relative)
+        except FileNotFoundError as exc:
+            raise DomainError("snapshot_files", "备份清单记录的文件缺失", details={"path": name}) from exc
+        if actual != entry:
+            raise DomainError("snapshot_hash", "备份文件哈希或大小不符", details={"path": name})
     actual = {path.relative_to(root).as_posix() for path in _tree_files(root)}
     if actual != expected | {"manifest.json"}:
         raise DomainError("snapshot_files", "备份文件集合与清单不一致")
@@ -447,7 +496,7 @@ def verify_snapshot(snapshot):
         expected_objects = {"objects/" + sha[:2] + "/" + sha for sha in objects}
         if expected_objects != {name for name in expected if name.startswith("objects/")}:
             raise DomainError("snapshot_objects", "备份对象集合与引用闭包不符")
-        if len(objects) != manifest["objects"] or _verify_objects(root, objects) != manifest["object_bytes"]:
+        if len(objects) != manifest["objects"] or _verify_objects(root, objects, _documents(db), verified_files=files) != manifest["object_bytes"]:
             raise DomainError("snapshot_objects", "备份对象统计不符")
         if {path.relative_to(root).as_posix() for path in _exports(db, root)} != {name for name in expected if name.startswith("exports/")}:
             raise DomainError("snapshot_exports", "备份导出集合与登记不符")
@@ -495,8 +544,7 @@ def restore_project(snapshot, destination):
             marker = _json(target / "project.json")
             _db_identity(db, marker)
             # Restored work must not auto-execute paths or reuse leases from another process.
-            paused = db.execute("UPDATE jobs SET state='paused',token=NULL,lease_until=NULL,updated=? WHERE state IN ('queued','running')", (time.time(),)).rowcount
-            db.execute("DELETE FROM reservations")
+            paused, unresolved = JobQueue.suspend_restored(db)
             for row in db.execute("SELECT id,path,report FROM exports").fetchall():
                 report = json.loads(row["report"])
                 for field in ("destination", "output_path", "manifest_path"):
@@ -519,7 +567,7 @@ def restore_project(snapshot, destination):
             _replace_marker(target, dict(marker, schema_version=SCHEMA_VERSION))
         _ensure_directories(target)
         result = verify_project(target)
-        result.update(path=str(destination), backup_manifest_sha256=manifest["manifest_sha256"], paused_jobs=paused,
+        result.update(path=str(destination), backup_manifest_sha256=manifest["manifest_sha256"], paused_jobs=paused, unresolved_jobs=unresolved,
                       provider_key_restored=False)
         _write_json(target / "restore-receipt.json", result)
         _sync_directories(target)
@@ -564,7 +612,9 @@ def _temporary_path(project, record):
 
 
 def _idle(db):
-    if db.execute("SELECT 1 FROM jobs WHERE state NOT IN ('succeeded','failed','cancelled') OR coalesce(lease_until,0)>? LIMIT 1", (time.time(),)).fetchone():
+    states = sorted(TERMINAL)
+    placeholders = ",".join("?" for _ in states)
+    if db.execute(f"SELECT 1 FROM jobs WHERE state NOT IN ({placeholders}) OR lease_until>? LIMIT 1", (*states, time.time())).fetchone():
         raise DomainError("active_jobs", "存在未终结任务或有效租约，暂不清理", 409)
     if db.execute("SELECT 1 FROM reservations LIMIT 1").fetchone():
         raise DomainError("active_reservations", "存在空间预留，先由任务所有者收尾", 409)
@@ -609,7 +659,7 @@ def _cache_candidates(project, db, cutoff):
         job = db.execute("SELECT state,updated FROM jobs WHERE id=?", (record["job_id"],)).fetchone()
         if not job or job["state"] not in TERMINAL or job["updated"] > cutoff:
             continue
-        if job["state"] == "failed" and job["updated"] > time.time() - 72 * 3600:
+        if job["state"] in {"failed", "needs_attention"} and job["updated"] > time.time() - 72 * 3600:
             continue
         path = _temporary_path(project, record)
         files = []

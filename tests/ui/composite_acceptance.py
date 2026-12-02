@@ -30,7 +30,7 @@ def main():
         page.on("pageerror", lambda error: errors.append(str(error)))
         try:
             page.goto(args.base_url, wait_until="domcontentloaded")
-            expect(page.get_by_role("heading", name="从每一份来源开始")).to_be_visible()
+            expect(page.get_by_role("heading", name="来源与导入", exact=True)).to_be_visible()
             headers = {"X-Yuecang-CSRF": context.request.get(args.base_url + "/api/session").json()["csrf_token"]}
 
             def get(path):
@@ -69,7 +69,7 @@ def main():
             assert len(original_assignments) == 2
 
             page.reload(wait_until="domcontentloaded")
-            page.get_by_role("navigation", name="工作台导航").get_by_role("button", name="整理工作台", exact=True).click()
+            page.get_by_role("navigation", name="工作台导航").get_by_role("link", name="整理工作台", exact=True).click()
             page.get_by_label("目标图书", exact=True).select_option(book["id"])
             page.get_by_label("目标版本", exact=True).select_option(composite["id"])
             page.get_by_label("左侧来源", exact=True).select_option(sources[0]["id"])

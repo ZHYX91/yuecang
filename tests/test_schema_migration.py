@@ -48,6 +48,47 @@ def database_schema(root):
                 set(row[0] for row in db.execute("SELECT name FROM sqlite_master")))
 
 
+def test_existing_v2_gains_query_indexes_without_changing_its_data(tmp_path):
+    root = tmp_path / "existing-v2"
+    project = Project(root)
+    with project.transaction() as db:
+        for name in schema.QUERY_INDEXES:
+            db.execute(f"DROP INDEX {name}")
+        db.execute("INSERT INTO jobs(id,kind,payload,input_key,created,updated) VALUES('job','analyze','{}','key',0,0)")
+    project = Project(root)
+    version, names = database_schema(root)
+    assert version == "2" and schema.QUERY_INDEXES.keys() <= names
+    assert project.row("jobs", "job")["input_key"] == "key"
+    assert not list((root / "backups").iterdir())
+
+
+def test_dangling_book_library_link_is_rejected(tmp_path):
+    root, target = tmp_path / "linked-library", tmp_path / "missing-library"
+    try:
+        root.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("Host lacks symlink permission")
+    with pytest.raises(DomainError) as failure:
+        Project(root)
+    assert failure.value.code == "linked_project"
+    assert not target.exists()
+
+
+def test_hardlinked_database_is_rejected_before_opening(tmp_path):
+    project = Project(tmp_path / "library")
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    (alias / "project.json").write_bytes((project.root / "project.json").read_bytes())
+    try:
+        os.link(project.db_path, alias / project.db_path.name)
+    except OSError:
+        pytest.skip("Host lacks hardlink support")
+    with pytest.raises(DomainError) as failure:
+        Project(alias)
+    assert failure.value.code == "database_path"
+    assert not (alias / "tmp").exists()
+
+
 def test_upgrade_backups_can_restore_earliest_v1_schema_and_its_content(tmp_path):
     # Exercise SQLite URI escaping with characters valid on both platforms.
     # A literal query marker is only a valid filename character on POSIX.

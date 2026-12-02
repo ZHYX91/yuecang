@@ -2,10 +2,10 @@ import { useVisibleEffect } from './visibility';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
-import { Issues, Pager, shortId } from './components';
+import { Issues, Pager, date, shortId } from './components';
 import { visibleWhitespace } from './editorial';
 import { useWorkbench } from './store';
-import { textOf, type Block, type RecordData, type Revision, type RevisionFocus } from './types';
+import { textOf, type Block, type Revision, type RevisionFocus } from './types';
 
 type Difference = { before: [number, number]; after: [number, number] };
 export type Comparison = {
@@ -52,7 +52,6 @@ export default function RevisionHistory({
   branchId,
   isHead,
   dirty,
-  history,
   visible,
   firstIndex,
   onNavigate,
@@ -63,7 +62,6 @@ export default function RevisionHistory({
   branchId: string;
   isHead: boolean;
   dirty: boolean;
-  history: RecordData[];
   visible: Block[];
   firstIndex: number;
   onNavigate: (revisionId: string, target?: RevisionFocus) => void;
@@ -73,30 +71,30 @@ export default function RevisionHistory({
   const { run, busy } = useWorkbench();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
-  const [reference, setReference] = useState('');
+  const [reference, setReference] = useState<{ id: string; label: string }>();
   const [selected, setSelected] = useState('');
   const checkpoints = useCollection(`branches/${branchId}/checkpoints`, {}, 20, open);
+  const ancestors = useCollection(
+    `revisions/${revision.id}/ancestors`,
+    { branch_id: branchId },
+    20,
+    open && !!revision.parent_id,
+  );
   const references = new Map<string, string>();
   if (revision.parent_id) references.set(revision.parent_id, '上一修订');
-  for (const item of history) {
-    if (
-      item.id !== revision.id &&
-      item.edition_id === revision.edition_id &&
-      !references.has(item.id)
-    )
-      references.set(item.id, shortId(item.id));
+  if (reference) references.set(reference.id, reference.label);
+  for (const item of ancestors.items) {
+    const label = item.depth === 1 ? '上一修订' : `往前 ${item.depth} 版 · ${date(item.created)}`;
+    references.set(item.id, item.checkpoint ? `${label} · ${item.checkpoint}` : label);
   }
-  for (const c of checkpoints.items) {
-    if (c.revision_id !== revision.id) {
-      const existing = references.get(c.revision_id);
-      references.set(
-        c.revision_id,
-        existing && existing !== shortId(c.revision_id) ? existing + ' · ' + c.name : c.name,
-      );
-    }
-  }
-  const ancestorId = references.has(reference) ? reference : references.keys().next().value || '';
-  const block = visible.find((b) => b.id === selected) || visible[0];
+  const ancestorId = reference?.id || revision.parent_id || '';
+  const [focusDiff, setFocusDiff] = useState<{
+    blockId: string;
+    ancestorId: string;
+    trigger: Element | null;
+  }>();
+  const pendingBlock = focusDiff?.ancestorId === ancestorId;
+  const block = visible.find((b) => b.id === selected) || (pendingBlock ? undefined : visible[0]);
   const endpoint =
     open && ancestorId && block
       ? `/api/revisions/${revision.id}/blocks/${block.id}/history?ancestor_revision_id=${encodeURIComponent(ancestorId)}`
@@ -116,17 +114,22 @@ export default function RevisionHistory({
   }, [endpoint]);
   const result = loaded?.endpoint === endpoint ? loaded : undefined;
   const data = result?.data;
-  const focusDiff = useRef<{ blockId: string; trigger: Element | null } | null>(null);
   const comparison = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!focusDiff.current || !data || focusDiff.current.blockId !== block?.id) return;
     if (
-      document.activeElement === focusDiff.current.trigger ||
-      document.activeElement === document.body
+      !focusDiff ||
+      !result ||
+      focusDiff.blockId !== block?.id ||
+      focusDiff.ancestorId !== ancestorId
+    )
+      return;
+    if (
+      data &&
+      (document.activeElement === focusDiff.trigger || document.activeElement === document.body)
     )
       comparison.current?.focus();
-    focusDiff.current = null;
-  }, [data, block?.id]);
+    setFocusDiff(undefined);
+  }, [data, result, block?.id, ancestorId, focusDiff]);
   return (
     <details className="editorial-history" onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>检查点与单块恢复</summary>
@@ -205,7 +208,13 @@ export default function RevisionHistory({
                   <select
                     aria-label="对照修订"
                     value={ancestorId}
-                    onChange={(e) => setReference(e.target.value)}
+                    onChange={(e) => {
+                      const id = e.target.value;
+                      const label = references.get(id);
+                      if (!label) return;
+                      setFocusDiff(undefined);
+                      setReference({ id, label });
+                    }}
                   >
                     {Array.from(references, ([id, label]) => (
                       <option key={id} value={id}>
@@ -214,14 +223,22 @@ export default function RevisionHistory({
                     ))}
                   </select>
                 </label>
-                {block && (
+                {visible.length > 0 && (
                   <label>
                     对照本页内容块{' '}
                     <select
                       aria-label="对照本页内容块"
-                      value={block.id}
-                      onChange={(e) => setSelected(e.target.value)}
+                      value={block?.id || ''}
+                      onChange={(e) => {
+                        setFocusDiff(undefined);
+                        setSelected(e.target.value);
+                      }}
                     >
+                      {!block && (
+                        <option value="" disabled>
+                          正在定位所选块…
+                        </option>
+                      )}
                       {visible.map((b, i) => (
                         <option key={b.id} value={b.id}>
                           第 {firstIndex + i + 1} 块 · {textOf(b).slice(0, 32)}
@@ -231,19 +248,30 @@ export default function RevisionHistory({
                   </label>
                 )}
               </div>
+              {ancestors.loading && <p role="status">正在读取对照修订…</p>}
+              <Issues issues={ancestors.error ? [ancestors.error] : []} />
+              {ancestors.total > ancestors.size && (
+                <Pager
+                  page={ancestors.page}
+                  size={ancestors.size}
+                  total={ancestors.total}
+                  onChange={ancestors.setPage}
+                />
+              )}
               <ChangeInventory
                 revision={revision.id}
                 ancestor={ancestorId}
                 disabled={dirty || !!busy}
                 compare={(id, number) => {
                   if (block?.id === id && data) comparison.current?.focus();
-                  else focusDiff.current = { blockId: id, trigger: document.activeElement };
+                  else setFocusDiff({ blockId: id, ancestorId, trigger: document.activeElement });
                   setSelected(id);
                   onComparePage(number);
                 }}
                 locate={onLocate}
                 openAncestor={(id) => onNavigate(ancestorId, { blockId: id })}
               />
+              {endpoint && !result && <p role="status">正在读取文字差异…</p>}
               {result?.error && <Issues issues={[result.error]} />}
               {block && data && (
                 <>
@@ -291,7 +319,8 @@ export default function RevisionHistory({
                             ancestor_revision_id: ancestorId,
                           }),
                         );
-                        if (saved?.revision_id) onNavigate(saved.revision_id);
+                        if (saved?.revision_id)
+                          onNavigate(saved.revision_id, { blockId: data.historical_block_id });
                       }}
                     >
                       仅恢复此块
@@ -411,7 +440,7 @@ function RemovedBlocks({
   visible: Block[];
   firstIndex: number;
   disabled: boolean;
-  onNavigate: (id: string) => void;
+  onNavigate: (id: string, target?: RevisionFocus) => void;
 }) {
   const { run } = useWorkbench();
   const [open, setOpen] = useState(false);
@@ -474,6 +503,7 @@ function RemovedBlocks({
                 />
               )}
               {result?.error && <Issues issues={[result.error]} />}
+              {!result && <p role="status">正在读取被删除的块…</p>}
               {result?.text !== undefined && (
                 <>
                   <p className="editorial-preview">
@@ -506,7 +536,8 @@ function RemovedBlocks({
                           before_block_id: before === 'end' ? null : before,
                         }),
                       );
-                      if (saved?.revision_id) onNavigate(saved.revision_id);
+                      if (saved?.revision_id)
+                        onNavigate(saved.revision_id, { blockId: removal.block_id });
                     }}
                   >
                     恢复到此位置

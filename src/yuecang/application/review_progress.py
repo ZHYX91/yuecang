@@ -3,6 +3,7 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 from .proposal_positions import Position, RevisionStep
+from .review_lifecycle import REVIEW_JOB_JOIN, effective_status
 from .review_scope import MODES, chapters
 from yuecang.storage.project import DomainError
 
@@ -108,7 +109,9 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
     with wb.project.connect() as db:
         db.execute("BEGIN")
         ids = [row[0] for row in db.execute(history + "SELECT id FROM history ORDER BY depth DESC", (revision_id,))]
-        for row in db.execute(history + "SELECT q.* FROM review_requests q JOIN history h ON h.id=q.revision_id WHERE q.branch_id=? ORDER BY q.created,q.id", (revision_id, branch_id)):
+        for row in db.execute(history + f"""SELECT q.*,j.state AS job_state
+            FROM review_requests q JOIN history h ON h.id=q.revision_id
+            {REVIEW_JOB_JOIN} WHERE q.branch_id=? ORDER BY q.created,q.id""", (revision_id, branch_id)):
             by_revision[row["revision_id"]].append(row)
         for row in db.execute(history + "SELECT o.actor,o.payload,o.output_revision FROM operations o JOIN history h ON h.id=o.output_revision ORDER BY o.rowid", (revision_id,)):
             changes[row["output_revision"]].append((json.loads(row["payload"]), row["actor"]))
@@ -150,12 +153,13 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
             if mode is not None and payload.get("mode", "proofread") != mode:
                 continue
             request = row["id"]
-            requests[request] = (row["status"], row["created"])
+            status = effective_status(row["status"], row["provider"], row["job_state"])
+            requests[request] = (status, row["created"])
             for target in payload["blocks"]:
                 block = state.setdefault(target["id"], BlockProgress())
                 block.requests.add(request)
                 interval = target.get("start", 0), target.get("end", len(target["text"]))
-                if row["status"] != "completed":
+                if status != "completed":
                     block.waiting.setdefault(request, []).append(Position(target["id"], None, *interval))
                 elif not payload.get("boundary_only"):
                     block.coverage.append(interval)
@@ -200,7 +204,7 @@ def review_progress(wb, revision_id, branch_id=None, mode=None):
         ordered = sorted(considered, key=lambda r: (-requests[r][1], r))
         waiting = [r for r in ordered if r in waiting_ids]
         next_requests = [pending[p].request_id for p in fresh] + waiting + [pending[p].request_id for p in obsolete]
-        if any(requests[r][0] in ("needs_attention", "failed") for r in waiting):
+        if any(requests[r][0] in {"needs_attention", "failed", "cancelled", "unqueued"} for r in waiting):
             status = "needs_attention"
         elif fresh:
             status = "pending"

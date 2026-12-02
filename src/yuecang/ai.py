@@ -4,13 +4,14 @@ from __future__ import annotations
 import json
 import re
 import time
-from urllib.parse import urlsplit
 
 from yuecang.application.ai_evidence import (MAX_EVIDENCE_CHARS, MAX_EVIDENCE_SPANS, MAX_TARGET_CHARS,
                                               EditionEvidenceCache, EvidenceWindows, _merge_windows)
 from yuecang.application import review_scope, writing_polish
 from yuecang.application.proposal_positions import ProposalHistory, conflict
+from yuecang.application.review_lifecycle import require_recovery_job
 from yuecang.application.service import unpack
+from yuecang.model_provider import LOOPBACK_HOSTS, provider_endpoint
 from yuecang.storage.project import DomainError, canonical, digest, uid
 
 GUIDELINES = "只提出有依据的局部文字校订，不补写不存在的章节，不改写观点，不合并不确定版本。"
@@ -33,13 +34,33 @@ STYLE_SYSTEM = ("你是作者的文字编辑。按指定方式改善措辞、节
                 "禁止杜撰出处。"
                 + RESPONSE_FORMAT)
 
+MAX_HTTP_RESPONSE_BYTES = 4 * 1024**2
+
+
+def _configured_endpoint(config):
+    try:
+        if config.get("model"):
+            return provider_endpoint(config.get("endpoint"))
+    except ValueError:
+        pass
+    raise DomainError("ai_configuration", "请先设置有效的模型服务地址和模型名")
+
+
+def _check_delivery_provider(payload, config):
+    if payload.get("provider_key") == writing_polish.provider_key(config):
+        return
+    if payload.get("trigger") == "writing":
+        raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
+    raise DomainError("ai_provider_changed", "此审阅的模型服务未确认或已变更，请确认当前服务后重新创建审阅", 409)
+
 
 class ReviewService:
     def __init__(self, workbench):
         self.wb, self.project = workbench, workbench.project
         self.evidence_cache = EditionEvidenceCache(self.project)
 
-    def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None, saved_job=None):
+    def create(self, revision_id, *, provider="offline", instruction="", branch_id=None, mode="proofread", ranges=None, chapter_id=None,
+               saved_job=None, enqueue_http=False, expected_provider=None):
         if provider not in {"offline", "http"}:
             raise DomainError("provider", "未知模型服务类型")
         if saved_job is not None:
@@ -79,6 +100,12 @@ class ReviewService:
         selection = review_scope.targets(revision["blocks"], ranges, chapter_id)
         scoped = ranges is not None or chapter_id is not None
         config = self.project.settings()["ai"]
+        if provider == "http":
+            _configured_endpoint(config)
+            if expected_provider is not None:
+                provider_identity = {field: config[field] for field in ("endpoint", "model")}
+                if expected_provider != provider_identity:
+                    raise DomainError("ai_provider_changed", "模型服务已变更，请确认当前服务后重新创建审阅", 409)
         style = mode in review_scope.STYLE_MODES
         manuscript_only = style and (saved_job is not None or revision["metadata"].get("writing_mode") == "original")
         edition, generation = (None, None) if manuscript_only else self.evidence_cache.get(revision)
@@ -91,6 +118,8 @@ class ReviewService:
                 "metadata": {} if manuscript_only else revision["metadata"], "budget": {k: config[k] for k in ("token_budget", "max_output_tokens")}}
         if style:
             base["evidence_policy"] = "manuscript_style"
+        if provider == "http":
+            base["provider_key"] = writing_polish.provider_key(config)
         if saved_job is not None:
             base.update(trigger="writing", provider_key=saved_job["payload"]["provider_key"])
         if scoped or style:
@@ -204,13 +233,13 @@ class ReviewService:
         # Validate every batch before persisting any request, so an insufficient
         # budget cannot leave a partially created review visible to the worker.
         shas = [self.project.put_json(payload, "ai_request") for payload in payloads]
-        request_ids = []
+        request_ids, jobs = [], []
         with self.project.transaction() as db:
             head_id = self.project.row("branches", branch_id, db)["head_revision_id"]
+            if provider == "http":
+                _check_delivery_provider(base, writing_polish.configured_provider(db))
             if saved_job is not None:
                 self.wb._job_guard(db, saved_job)
-                if writing_polish.provider_key(writing_polish.configured_provider(db)) != base["provider_key"]:
-                    raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
                 if not writing_polish.is_ancestor(db, revision_id, head_id):
                     raise DomainError("revision_conflict", "送审稿已离开当前分支历史", 409)
             elif head_id != revision_id:
@@ -225,9 +254,9 @@ class ReviewService:
                     db.execute("INSERT INTO review_requests VALUES(?,?,?,?,?,?,?,?)", (request_id, revision_id, branch_id, sha, None, "ready", provider, time.time()))
                     self.project.ref(db, "review_request", request_id, sha, "input")
                     self.project.event(db, "review.created", request_id)
-                if saved_job is not None:
+                if provider == "http" and (saved_job is not None or enqueue_http):
                     from yuecang.jobs import JobQueue
-                    JobQueue(self.project).enqueue("review", {"request_id": request_id}, "review:" + request_id, db=db)
+                    jobs.append(JobQueue(self.project).enqueue("review", {"request_id": request_id}, "review:" + request_id, db=db))
             if saved_job is not None:
                 # Freeze this preparation result with its children. Recovering a
                 # worker after this commit must not rebuild batches from changed
@@ -235,7 +264,10 @@ class ReviewService:
                 checkpoint = json.loads(self.project.row("jobs", saved_job["id"], db)["checkpoint"])
                 checkpoint["review_request_ids"] = request_ids
                 db.execute("UPDATE jobs SET checkpoint=? WHERE id=?", (canonical(checkpoint), saved_job["id"]))
-        return {**self.get(request_ids[0]), "request_ids": request_ids, "batch_count": len(request_ids)}
+        result = {**self.get(request_ids[0]), "request_ids": request_ids, "batch_count": len(request_ids)}
+        if enqueue_http and jobs:
+            result.update(jobs=jobs, job=jobs[0])
+        return result
 
     @staticmethod
     def estimate(payload):
@@ -252,8 +284,12 @@ class ReviewService:
             row["response"] = self.project.read_json(row["response_sha"])
         return row
 
-    def receive(self, request_id, response, *, job=None):
+    def receive(self, request_id, response, *, job=None, manual=False):
         request = self.get(request_id)
+        recovering_http = manual and request["provider"] == "http"
+        if recovering_http and not request["response_sha"]:
+            with self.project.connect() as db:
+                require_recovery_job(db, request_id)
         payload = request["payload"]
         mode = payload.get("mode", "proofread")
         allowed_fields = {"corrections", "observations", "usage"}
@@ -317,6 +353,7 @@ class ReviewService:
                     raise DomainError("ai_response_conflict", "此审阅请求已有另一份结果", 409)
                 ids = [r[0] for r in db.execute("SELECT id FROM proposals WHERE request_id=?", (request_id,))]
                 return {"request_id": request_id, "proposal_ids": ids, "duplicate": True}
+            recovery = require_recovery_job(db, request_id) if recovering_http else None
             for operation, reason, risk in validated:
                 proposal_id = uid()
                 db.execute("INSERT INTO proposals VALUES(?,?,?,?,?,?,?,?,?)", (proposal_id, request_id, request["revision_id"], request["branch_id"], canonical([operation]), reason, risk, "pending", time.time()))
@@ -324,6 +361,11 @@ class ReviewService:
             db.execute("UPDATE review_requests SET response_sha=?,status='completed' WHERE id=?", (response_sha, request_id))
             self.project.ref(db, "review_request", request_id, response_sha, "response")
             self.project.event(db, "review.completed", request_id, {"proposal_count": len(ids)})
+            if recovery:
+                from yuecang.jobs import JobQueue
+                JobQueue(self.project).reconcile_review(db, recovery["id"],
+                                                       {"request_id": request_id, "proposal_ids": ids,
+                                                        "response_recovered": True})
         return {"request_id": request_id, "proposal_ids": ids}
 
     def decide(self, proposal_id, decision, *, replacement=None, separator=None, expected_revision_id=None, compact=False):
@@ -459,20 +501,19 @@ class ReviewService:
         request = self.get(request_id)
         if request["status"] == "completed":
             return {"request_id": request_id, "duplicate": True}
-        config = self.project.settings(private=True)["ai"]
-        if not config.get("configured"):
-            raise DomainError("ai_configuration", "请先设置模型服务地址和模型名")
-        if request["payload"].get("trigger") == "writing" and writing_polish.provider_key(config) != request["payload"]["provider_key"]:
-            raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
-        output_limit = min(config["max_output_tokens"], request["payload"].get("budget", {}).get("max_output_tokens", config["max_output_tokens"]))
-        if self.estimate(request["payload"]) + output_limit > config["token_budget"]:
-            raise DomainError("ai_budget", "当前单次预算不足以发送此冻结请求，请调整预算或重新创建审阅")
+        payload = request["payload"]
         with self.project.transaction() as db:
             self.wb._job_guard(db, job)
             row = self.project.row("review_requests", request_id, db)
-            if request["payload"].get("trigger") == "writing":
-                if writing_polish.provider_key(writing_polish.configured_provider(db)) != request["payload"]["provider_key"]:
-                    raise DomainError("writing_provider", "模型服务已变更，请按新的设置重新发起润色", 409)
+            if row["status"] == "completed":
+                return {"request_id": request_id, "duplicate": True}
+            config = self.project.settings(private=True, db=db)["ai"]
+            endpoint = _configured_endpoint(config)
+            _check_delivery_provider(payload, config)
+            output_limit = min(config["max_output_tokens"], payload.get("budget", {}).get("max_output_tokens", config["max_output_tokens"]))
+            if request["estimated_input_tokens"] + output_limit > config["token_budget"]:
+                raise DomainError("ai_budget", "当前单次预算不足以发送此冻结请求，请调整预算或重新创建审阅")
+            if payload.get("trigger") == "writing":
                 head = self.project.row("branches", row["branch_id"], db)["head_revision_id"]
                 if not writing_polish.is_ancestor(db, row["revision_id"], head):
                     raise DomainError("revision_conflict", "送审稿已离开当前分支历史", 409)
@@ -484,23 +525,32 @@ class ReviewService:
             if job:
                 from yuecang.jobs import JobQueue
                 JobQueue(self.project).mark_external_started(job["id"], job["token"])
-            endpoint = urlsplit(config["endpoint"])
-            local_http = endpoint.scheme == "http" and endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-            headers = {"Idempotency-Key": request_id}
+            headers = {"Idempotency-Key": request_id, "Accept-Encoding": "identity"}
             if config.get("api_key"):
                 headers["Authorization"] = "Bearer " + config["api_key"]
             # A local model must not send manuscript text or its token through a system proxy.
+            body = {"model": config["model"], "temperature": 0, "max_tokens": output_limit,
+                    "response_format": {"type": "json_object"}, "messages": [
+                        {"role": "system", "content": payload.get("system", SYSTEM)},
+                        {"role": "user", "content": canonical(payload)}]}
             with httpx.Client(timeout=httpx.Timeout(120, connect=10), follow_redirects=False,
-                              trust_env=not local_http) as client:
-                result = client.post(config["endpoint"], headers=headers, json={"model": config["model"], "temperature": 0, "max_tokens": output_limit, "response_format": {"type": "json_object"}, "messages": [{"role": "system", "content": request["payload"].get("system", SYSTEM)}, {"role": "user", "content": canonical(request["payload"])}]})
-                result.raise_for_status()
-                data = result.json()
-                response = json.loads(data["choices"][0]["message"]["content"])
-                response["usage"] = data.get("usage", {})
-                received = self.receive(request_id, response, job=job)
-                if job:
-                    JobQueue(self.project).mark_external_finished(job["id"], job["token"])
-                return received
+                              trust_env=endpoint.hostname not in LOOPBACK_HOSTS) as client:
+                with client.stream("POST", config["endpoint"], headers=headers, json=body) as result:
+                    result.raise_for_status()
+                    if result.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise DomainError("ai_response_encoding", "模型服务返回了未请求的压缩响应", 502)
+                    raw = bytearray()
+                    for chunk in result.iter_bytes(chunk_size=64 * 1024):
+                        if len(raw) + len(chunk) > MAX_HTTP_RESPONSE_BYTES:
+                            raise DomainError("ai_response_size", "模型响应超过大小上限，请核实服务状态或缩小审阅范围", 502)
+                        raw.extend(chunk)
+            data = json.loads(raw)
+            response = json.loads(data["choices"][0]["message"]["content"])
+            response["usage"] = data.get("usage", {})
+            received = self.receive(request_id, response, job=job)
+            if job:
+                JobQueue(self.project).mark_external_finished(job["id"], job["token"])
+            return received
         except Exception as exc:
             with self.project.transaction() as db:
                 self.wb._job_guard(db, job)

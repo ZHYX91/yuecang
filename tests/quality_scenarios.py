@@ -482,7 +482,7 @@ def seed_catalog(wb, template, count):
             block = extraction.add("paragraph", decoded, {"start": 0, "end": len(decoded), "offset_space": "decoded_codepoints"})
             blocks_sha = write_object(canonical(extraction.blocks).encode("utf-8"), "extraction")
             metadata = {**template["metadata"], "title": extraction.title,
-                        "suggested_segments": wb._suggest_segments(extraction.blocks, extraction.title)}
+                        "suggested_segments": wb.sources._suggest_segments(extraction.blocks, extraction.title)}
             db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?,?,?,?,?)", (
                 source_id, sha, name, "ready", blocks_sha, 1, canonical(metadata), "[]", template["parser"], now))
             db.execute("INSERT INTO imports VALUES(?,?,?,?)", (f"import-{number}", source_id, name, now))

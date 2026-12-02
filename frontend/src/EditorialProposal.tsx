@@ -77,7 +77,7 @@ export default function EditorialProposal({
   const from = proposal.revision_id || proposal.base_revision_id;
   const decide = async (accept: boolean) => {
     const result = await run(accept ? '建议已接受并生成新修订。' : '已拒绝这条建议。', () =>
-      post(`/api/proposals/${proposal.id}/decide`, {
+      post(`/api/proposals/${proposal.id}/decide?compact=true`, {
         decision: accept ? 'accept' : 'reject',
         ...(accept && replacement !== null ? { replacement } : {}),
         ...(accept && separator !== null ? { separator } : {}),

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import logging
 import multiprocessing
 import os
 from pathlib import Path
+import socket
 import threading
 import webbrowser
 
@@ -15,6 +18,48 @@ def default_project():
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "YueCang" / "Library"
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "yuecang" / "library"
+
+
+def serve_project(project, port, *, open_browser):
+    import uvicorn
+    from yuecang.api import create_app
+
+    class WorkbenchServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)
+            if self.started:
+                logging.getLogger("uvicorn.error").info("Uvicorn running on %s (Press CTRL+C to quit)", url)
+                if open_browser:
+                    threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+
+        async def shutdown(self, sockets=None):
+            # Close persistent event feeds before waiting for active responses.
+            app.state.stopping = True
+            await super().shutdown(sockets)
+
+    host = "127.0.0.1"
+    # Acquire the loopback port before opening or upgrading a library or
+    # starting its worker. Uvicorn takes over the same socket without a gap.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+        listener.setsockopt(socket.SOL_SOCKET, option, 1)
+        listener.bind((host, port))
+        url = f"http://{host}:{listener.getsockname()[1]}"
+        app = create_app(project)
+        server = WorkbenchServer(uvicorn.Config(
+            app, host=host, port=port, access_log=False, timeout_graceful_shutdown=5,
+        ))
+        try:
+            if os.name == "nt":
+                # CPython 3.12's Proactor can leave a reset client attached
+                # to the listener, preventing the worker's lifespan shutdown.
+                with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+                    runner.run(server.serve(sockets=[listener]))
+            else:
+                server.run(sockets=[listener])
+        except KeyboardInterrupt:
+            pass
+        return 0 if server.started else 1
 
 
 def main(argv=None):
@@ -33,31 +78,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command in {None, "serve"}:
-            import uvicorn
-            from yuecang.api import create_app
             port = getattr(args, "port", 8765)
-            app = create_app(args.project)
-
-            class WorkbenchServer(uvicorn.Server):
-                async def startup(self, sockets=None):
-                    await super().startup(sockets)
-                    if self.started and not getattr(args, "no_browser", False):
-                        bound_port = self.servers[0].sockets[0].getsockname()[1]
-                        threading.Thread(target=webbrowser.open, args=(f"http://127.0.0.1:{bound_port}",),
-                                         daemon=True).start()
-
-                async def shutdown(self, sockets=None):
-                    # End persistent event feeds before Uvicorn waits for open
-                    # responses, so the worker can reach its lifespan shutdown.
-                    app.state.stopping = True
-                    await super().shutdown(sockets)
-
-            server = WorkbenchServer(uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False))
-            try:
-                server.run()
-            except KeyboardInterrupt:
-                pass
-            return 0 if server.started else 1
+            if not 0 <= port <= 65535:
+                parser.error("--port 必须介于 0 和 65535 之间")
+            return serve_project(args.project, port, open_browser=not getattr(args, "no_browser", False))
         from yuecang.storage import maintenance
         if args.command == "restore":
             result = maintenance.restore_project(args.snapshot, args.project)

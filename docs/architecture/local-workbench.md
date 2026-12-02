@@ -11,7 +11,10 @@ Python 负责领域逻辑、解析、AI 校订、存储和导出；React/TypeScr
 | 模块 | 职责 |
 | --- | --- |
 | storage/project.py | 项目标识、SQLite、内容对象、事务和共享空间预留 |
-| application/service.py | 来源归属、书籍版本、组稿、修订、定版和导出协调 |
+| application/service.py | `Workbench` 应用入口，协调图书、组稿、修订及定版 |
+| application/catalog.py / application/workspace_state.py | 分页目录、工作台状态和变更游标 |
+| application/sources.py / application/source_index.py | 原件导入、同内容去重、提取记录和来源查询 |
+| application/history.py / application/revision_pages.py | 分支时间线、恢复和快照分页 |
 | application/merge.py | 分支复制、有界三方文字合并、显式冲突与元数据快照 |
 | core | 哈希、指纹、章节解析和有范围的差异比较 |
 | core/encoding.py | 严格编码选择、可逆文字恢复与前后预览 |
@@ -22,8 +25,9 @@ Python 负责领域逻辑、解析、AI 校订、存储和导出；React/TypeScr
 | ai.py | 冻结请求、来源范围、输出验证、人工决定和 HTTP 适配 |
 | jobs.py / worker.py | 持久队列、租约、状态转换、隔离执行 |
 | storage/maintenance.py | 引用保护、快照、恢复和原生缓存清理 |
-| export | Markdown、TXT、EPUB 与来源清单 |
-| api.py / cli.py / frontend | 本机接口、启动器和管理界面 |
+| application/delivery.py / export | 导出任务提交、Markdown、TXT、EPUB 与来源清单 |
+| api.py / http_api | 应用组装、会话保护，以及来源、编辑、运维等 HTTP 入口 |
+| cli.py / frontend | 本机启动与维护命令、浏览器界面 |
 
 SQLite 通过标准库 sqlite3 访问，使用短事务和明确 SQL。当前领域规模不需要 ORM；分支版本号和任务令牌显式检查，便于验收并发边界。
 
@@ -59,7 +63,7 @@ AI 请求绑定冻结修订，长书按单次预算分片，保留原始码点�
 
 内容对象先写临时文件并校验，再原子发布。元数据提交后才可见；中断产生的无引用对象由明确的维护规则处理。原件、修订和可重试输入通过引用保护。
 
-任务有幂等输入键、状态、检查点、执行令牌与租约。耗时阶段在写事务外执行，最终提交再检查执行资格。导出与任务身份绑定，已有完整件校验后复用；缺少完成标记的任务输出可安全重建。
+任务有幂等输入键、状态、检查点、执行令牌与租约。耗时阶段在写事务外执行，最终提交再检查执行资格。导出先渲染到本次执行的临时目录，再在核对租约后发布和登记。同一任务已有完整件时会核对清单、文件及冻结稿身份后复用。
 
 来源和图书目录通过服务端筛选和分页查询。来源可按已归属图书和版本筛选，目录访问覆盖历史条目。计划历史和关联数据可以按需查询，无须从启动状态的有限条目推断全库。
 
