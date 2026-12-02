@@ -18,9 +18,8 @@ portable = runpy.run_path(str(REPOSITORY / "tools" / "build_portable.py"))
 @pytest.fixture
 def source(tmp_path):
     root = tmp_path / "source"
-    (root / "tools").mkdir(parents=True)
     (root / "src" / "yuecang").mkdir(parents=True)
-    for name in ("pyproject.toml", "setup.py", "MANIFEST.in", "tools/build_portable.py", "src/yuecang/__init__.py"):
+    for name in ("pyproject.toml", "setup.py", "src/yuecang/__init__.py"):
         shutil.copyfile(REPOSITORY / name, root / name)
     return root
 
@@ -49,25 +48,17 @@ def test_wheel_requires_built_frontend_while_editable_install_can_precede_it(sou
     assert len(list((tmp_path / "editable").glob("*.whl"))) == 1
 
 
-@pytest.mark.parametrize("builder", ["setuptools", "portable"])
-def test_build_checks_the_index_references_and_preserves_their_bytes(source, tmp_path, builder):
+def test_build_checks_the_index_references_and_preserves_their_bytes(source, tmp_path):
     dist = frontend(source)
     output = tmp_path / "wheels"
     output.mkdir()
-    if builder == "portable":
-        with pytest.raises(ValueError, match="frontend_asset_missing"):
-            portable["project_wheel"](source, output)
-    else:
-        rejected = build(source, output)
-        assert rejected.returncode != 0 and "frontend_asset_missing" in rejected.stderr
+    rejected = build(source, output)
+    assert rejected.returncode != 0 and "frontend_asset_missing" in rejected.stderr
     script = b'console.log("synthetic release browser asset");'
     (dist / "assets" / "app.js").write_bytes(script)
-    if builder == "portable":
-        wheel, _ = portable["project_wheel"](source, output)
-    else:
-        accepted = build(source, output)
-        assert accepted.returncode == 0, accepted.stderr
-        wheel, = output.glob("*.whl")
+    accepted = build(source, output)
+    assert accepted.returncode == 0, accepted.stderr
+    wheel, = output.glob("*.whl")
     with zipfile.ZipFile(wheel) as archive:
         assert archive.read("yuecang/web/dist/assets/app.js") == script
         assert archive.read("yuecang/web/dist/index.html") == (dist / "index.html").read_bytes()
@@ -75,15 +66,15 @@ def test_build_checks_the_index_references_and_preserves_their_bytes(source, tmp
         assert archive.read("yuecang/web/dist/THIRD-PARTY-NOTICES.txt") == b"Synthetic browser license"
 
 
-def test_portable_builder_rejects_frontend_without_notices(source, tmp_path):
+def test_wheel_rejects_frontend_without_notices(source, tmp_path):
     dist = frontend(source)
     (dist / "assets" / "app.js").write_text("console.log('ready');", encoding="utf-8")
     (dist / "THIRD-PARTY-NOTICES.txt").unlink()
-    with pytest.raises(ValueError, match="frontend_notices_missing"):
-        portable["project_wheel"](source, tmp_path)
+    result = build(source, tmp_path / "wheels")
+    assert result.returncode != 0 and "frontend_notices_missing" in result.stderr
 
 
-def test_sdist_keeps_the_builder_and_built_frontend_for_a_fresh_wheel(source, tmp_path):
+def test_sdist_keeps_the_built_frontend_for_a_fresh_wheel(source, tmp_path):
     dist = frontend(source)
     (dist / "assets" / "app.js").write_text("console.log('ready');", encoding="utf-8")
     output = tmp_path / "sdist"
@@ -96,9 +87,32 @@ def test_sdist_keeps_the_builder_and_built_frontend_for_a_fresh_wheel(source, tm
         archive.extractall(extracted, filter="data")
     shutil.rmtree(source)
     unpacked, = extracted.iterdir()
-    assert (unpacked / "tools" / "build_portable.py").is_file()
     result = build(unpacked, tmp_path / "rebuilt-wheel")
     assert result.returncode == 0, result.stderr
+    wheel, = (tmp_path / "rebuilt-wheel").glob("*.whl")
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read("yuecang/web/dist/assets/app.js") == b"console.log('ready');"
+
+
+def test_portable_wheel_uses_shared_uv_build_and_hashes_its_content(source, tmp_path, monkeypatch):
+    dist = frontend(source)
+    (dist / "assets" / "app.js").write_bytes(b"console.log('ready');")
+    target = tmp_path / "distributions"
+    uv, python, cache = Path("uv.exe"), Path(sys.executable), tmp_path / "uv-cache"
+
+    def run_build(arguments, *, cwd):
+        assert cwd == source
+        assert arguments == [uv, "build", "--python", python, "--no-python-downloads", "--no-create-gitignore",
+                             "--out-dir", target, "--cache-dir", cache, "--offline", source]
+        result = build(source, target)
+        assert result.returncode == 0, result.stderr
+
+    project_wheel = portable["project_wheel"]
+    monkeypatch.setitem(project_wheel.__globals__, "run", run_build)
+    wheel, hashes = project_wheel(source, target, uv, python, ["--cache-dir", cache, "--offline"])
+    assert wheel in target.glob("*.whl")
+    assert hashes["yuecang/__init__.py"] == portable["sha256"](source / "src" / "yuecang" / "__init__.py")
+    assert hashes["yuecang/web/dist/index.html"] == portable["sha256"](dist / "index.html")
 
 
 def test_source_archive_identity_has_version_without_claiming_a_git_revision(source):

@@ -93,10 +93,11 @@ export function watchWorkspace(
     events = new EventSource(`/api/events?after=${cursor}`);
     events.onmessage = update;
     events.onopen = update;
+    events.addEventListener('worker', update);
   }
 
   function update() {
-    if (document.visibilityState !== 'visible' || debounce) return;
+    if (disposed || document.visibilityState !== 'visible' || debounce) return;
     debounce = window.setTimeout(async () => {
       debounce = 0;
       const cursor = await sync();

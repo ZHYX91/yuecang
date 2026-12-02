@@ -213,14 +213,14 @@ def _create(project):
 
 
 def _upgrade_v1(project, marker):
-    from .maintenance import (_db_identity, _staging_directory, _snapshot_contents, _publish_directory,
+    from .maintenance import (_backup_space_errors, _db_identity, _staging_directory, _snapshot_contents, _publish_directory,
                               _sync_directories, _sync_directory, _write_json, verify_snapshot)
     # Block changes from other workers between the backup's read snapshot and
     # the schema commit. The backup API uses a separate read-only connection.
     with project.transaction() as db:
         _db_identity(db, marker)
         target = project.root / "backups" / ("before-v2-" + uid())
-        with _staging_directory(target, "snapshot") as staging:
+        with _backup_space_errors(), _staging_directory(target, "snapshot") as staging:
             snapshot = _snapshot_contents(project, staging, marker)
             _write_json(staging / "manifest.json", snapshot)
             verify_snapshot(staging)

@@ -54,8 +54,10 @@ def main():
         def nav(label):
             page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=label, exact=True).click()
 
-        def state():
-            return page.evaluate("async () => (await fetch('/api/state')).json()")
+        def get(path):
+            response = page.context.request.get(args.base_url.rstrip("/") + path)
+            assert response.ok, response.text()
+            return response.json()
 
         try:
             page.goto(args.base_url, wait_until="domcontentloaded")
@@ -196,7 +198,7 @@ def main():
             page.get_by_label("临时空间预算（MiB）", exact=True).fill("1024")
             page.get_by_role("button", name="保存空间预算", exact=True).click()
             expect(page.get_by_text("空间预算已保存。", exact=True)).to_be_visible()
-            assert state()["settings"]["storage"]["temporary_bytes"] == 1024 ** 3
+            assert get("/api/workspace-state")["settings"]["storage"]["temporary_bytes"] == 1024 ** 3
             page.get_by_role("button", name="创建项目备份", exact=True).click()
             expect(page.get_by_text("完成后在任务中心查看快照路径。", exact=False)).to_be_visible()
             nav("任务中心")
@@ -213,9 +215,12 @@ def main():
             overflow = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 2")
             assert not overflow, "900px viewport has horizontal page overflow"
             assert not errors, f"browser JavaScript errors: {errors}"
+            collections = ("sources", "books", "editions", "branches", "revisions", "proposals",
+                           "jobs", "exports", "candidates", "assignments", "review_requests")
+            counts = {name: get(f"/api/{name}?limit=1")["total"] for name in collections}
             report = {"passed": True, "synthetic_only": True, "external_ai_called": False,
                 "steps": events, "browser_errors": errors, "duration_seconds": round(time.time() - started, 2),
-                "counts": {key: len(value) for key, value in state().items() if isinstance(value, list)}}
+                "counts": counts}
             (output / "receipt.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             print(json.dumps({"passed": True, "steps": len(events), "duration_seconds": report["duration_seconds"]}))
         except Exception as exc:

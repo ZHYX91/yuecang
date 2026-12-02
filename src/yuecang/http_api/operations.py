@@ -21,14 +21,23 @@ def operations_router(wb):
     project = wb.project
     router = APIRouter(prefix="/api")
 
-    @router.get("/state")
-    def state():
-        return wb.state()
-
     @router.get("/workspace-state")
-    def workspace_state(after: int | None = None):
+    def workspace_state(request: Request, after: int | None = None):
         from yuecang.application.workspace_state import workspace_state
-        return workspace_state(project, after)
+        snapshot = workspace_state(project, after)
+        snapshot["worker_state"] = request.app.state.worker.status()
+        return snapshot
+
+    @router.post("/worker/restart")
+    def restart_worker(request: Request):
+        if request.app.state.stopping:
+            raise DomainError("worker_unavailable", "本地服务正在关闭", 409)
+        worker = request.app.state.worker
+        try:
+            worker.start()
+        except (OSError, RuntimeError) as exc:
+            raise DomainError("worker_start", "后台任务未能启动，请重试或重新打开阅藏", 503) from exc
+        return {"worker_state": worker.status()}
 
     @router.get("/events")
     async def events(request: Request, after: int = 0):
@@ -41,7 +50,13 @@ def operations_router(wb):
 
         async def stream():
             after = cursor
+            worker = request.app.state.worker
+            worker_state = worker.status()
             while not request.app.state.stopping and not await request.is_disconnected():
+                observed = worker.status()
+                if observed != worker_state:
+                    worker_state = observed
+                    yield f"event: worker\ndata: {json.dumps({'worker_state': worker_state})}\n\n"
                 rows = await to_thread.run_sync(events_after, project, after)
                 for row in rows:
                     after = row["id"]

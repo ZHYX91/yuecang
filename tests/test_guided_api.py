@@ -74,10 +74,11 @@ def test_scoped_server_search_and_literal_metacharacters(tmp_path):
 def test_create_edition_invalidates_scoped_collection(tmp_path):
     wb, client, headers = app_client(tmp_path)
     book = wb.create_book('合成初版')
-    event_id = client.get('/api/state').json()['event_id']
+    event_id = client.get('/api/workspace-state').json()['event_id']
     response = client.post(f"/api/books/{book['id']}/editions", json={'label': '合成修订本'}, headers=headers)
     assert response.status_code == 200, response.text
-    assert client.get('/api/state').json()['event_id'] > event_id
+    update = client.get('/api/workspace-state', params={'after': event_id}).json()
+    assert update['event_id'] > event_id and update['versions']['editions'] == update['event_id']
     editions = client.get('/api/editions', params={'book_id': book['id'], 'search': '修订本'}).json()
     assert editions['total'] == 1
     assert editions['items'][0]['id'] == response.json()['id'] and editions['items'][0]['label'] == '合成修订本'
@@ -98,7 +99,7 @@ def test_job_search_state_groups_and_pagination(tmp_path):
     assert second['total'] == 2 and second['next_offset'] is None and second['items'][0]['id'] == queued['id']
     assert client.get('/api/jobs', params={'search': cancelled['id']}).json()['total'] == 1
     assert client.get('/api/jobs', params={'state': 'queued,'}).status_code == 400
-    assert client.get('/api/state').json()['state_counts']['jobs'] == {'cancelled': 1, 'paused': 1, 'queued': 1}
+    assert client.get('/api/workspace-state').json()['state_counts']['jobs'] == {'cancelled': 1, 'paused': 1, 'queued': 1}
 
 
 def test_composite_curation_job_retry_assemble_backup_restore(tmp_path):

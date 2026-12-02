@@ -15,12 +15,15 @@ uv run --no-sync python -m yuecang --project D:\Books\Development serve
 
 构建产物位于 `src/yuecang/web/dist`，包含界面资源和浏览器依赖的许可文本。前端开发可以用 `npm run dev --prefix frontend` 启动 Vite，在命令输出的地址打开界面。Vite 将 `/api` 转发到 `127.0.0.1:8765`，同一时间单独启动 Python 服务，使用测试用书库。
 
-仅需运行时也可以使用已有的 CPython 3.12 创建环境，再按带哈希的运行时依赖清单安装。以下命令中的解释器路径替换为本机实际位置。
+仅需运行时可使用已有的 CPython 3.12 创建独立环境。先按照下文打包步骤生成 wheel，然后安装带哈希的运行时依赖和该 wheel。将示例中的解释器、产物和书库路径替换为实际位置。
 
 ```powershell
-& 'C:\Path\To\Python312\python.exe' -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
-.\.venv\Scripts\python.exe -m pip install --no-deps -e .
+& 'C:\Path\To\Python312\python.exe' -m venv 'D:\Build\YueCang-runtime'
+$python = 'D:\Build\YueCang-runtime\Scripts\python.exe'
+$wheel = (Get-ChildItem -LiteralPath 'D:\Build\YueCang-dist' -Filter 'yuecang-*.whl' -File).FullName
+& $python -m pip install --require-hashes --only-binary=:all: -r requirements.lock
+& $python -m pip install --no-deps $wheel
+& $python -m yuecang --project D:\Books\Development serve
 ```
 
 ## 自动检查
@@ -75,18 +78,21 @@ uv run --no-sync python tests/ui/original_writing_acceptance.py --help
 
 ## 打包
 
-`uv build` 生成 wheel 和含已构建界面的 Python 源码发行包。Windows 便携包另需现有的 CPython 3.12 x64 完整安装目录和 uv 可执行文件。先构建前端，再指定仓库外的新路径构建便携目录和 ZIP。
+先构建前端，再以 `uv build` 生成 wheel 和带界面的源码发行包。Windows 便携包也使用同一 wheel 构建入口，另需现有的 CPython 3.12 x64 完整安装目录和 uv 可执行文件。以下示例分别使用仓库外的新目录存放构建结果。
 
 ```powershell
 npm run build --prefix frontend
+uv build --python 3.12 --out-dir D:\Build\YueCang-dist
 uv run --no-sync python tools/build_portable.py --python-runtime C:\Path\To\Python312 --output D:\Build\YueCang
 uv run --no-sync python tools/archive_portable.py --candidate D:\Build\YueCang --archive D:\Build\yuecang-windows-x64.zip --extract-to 'D:\Build\测试安装'
 uv run --no-sync python tools/smoke_release.py --python 'D:\Build\测试安装\YueCang\runtime\python.exe' --work-dir 'D:\Build\测试书库' --browser auto
 ```
 
-路径参数和离线缓存选项见构建脚本的 `--help`。便携包自带运行时、锁定的依赖和许可证。安装 ZIP 内的 `build-manifest.json` 记录版本、源码提交号、工作树状态及文件校验值。归档脚本会解压 ZIP，并核对实际解压结果的文件集合和 SHA-256。
+便携构建的 `--offline` 会同时限制 wheel 构建和运行时安装。缓存需提前包含 setuptools 构建依赖和锁定的运行时依赖。便携包自带运行时、锁定的依赖和许可证。安装 ZIP 内的 `build-manifest.json` 记录版本、源码提交号、工作树状态及文件校验值。归档脚本会解压 ZIP，并核对实际解压结果的文件集合和 SHA-256。
 
 验证工作流 `.github/workflows/verify.yml` 在拉取请求、主分支更新及手动触发时运行。Linux 和 Windows 测试拉取请求的合并结果，在仓库外用独立安装的 wheel 验证导入、编辑、导出、关闭服务、备份与恢复。Windows 便携候选对应触发提交，或拉取请求的分支提交。便携验收在从最终 ZIP 解压出的 Unicode 路径运行启动器、Python 服务和 Chromium，覆盖写作及混合来源整理。
+
+手动触发时，Linux 作业还在临时运行器上安装 LibreOffice Writer、Tesseract 和中英语言包，验证真实 DOC 转换、图像和扫描 PDF 的 OCR、默认中英识别及临时资源清理。任一格式用例被跳过会使这一步失败。
 
 通过的 Windows 候选上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。工件包含版本 ZIP、`SHA256SUMS.txt` 和 `smoke-report.json`。发布时选择已验证的主分支提交，在发布说明中记录提交号、校验值、可选组件和实测平台。
 

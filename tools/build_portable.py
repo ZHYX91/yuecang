@@ -6,27 +6,20 @@ Dependency wheels must match requirements.lock hashes. The output must be new.
 from __future__ import annotations
 
 import argparse
-import base64
-import csv
 import hashlib
-from html.parser import HTMLParser
 import importlib.metadata
-import io
 import json
 import os
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
 import shutil
 import subprocess
-import sys
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 import zipfile
-from urllib.parse import unquote, urlsplit
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-FRONTEND_NOTICES = "THIRD-PARTY-NOTICES.txt"
 IGNORED_NAMES = {"site-packages", "__pycache__", "test", "tests", ".git", ".pytest_cache"}
 RUNTIME_ROOT_IGNORES = {"include", "libs", "Scripts", "tcl"}
 # setup-python may add versioned links. The launcher only uses python.exe;
@@ -93,81 +86,32 @@ def copy_runtime(source, target):
     (target / "python312._pth").write_text(".\nLib\nDLLs\nLib/site-packages\nimport site\n", encoding="utf-8")
 
 
-class FrontendReferences(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.scripts = []
-        self.styles = []
-
-    def handle_starttag(self, tag, attributes):
-        values = dict(attributes)
-        if tag == "script" and values.get("src"):
-            self.scripts.append(values["src"])
-        if tag == "link" and "stylesheet" in values.get("rel", "").split() and values.get("href"):
-            self.styles.append(values["href"])
-
-
-def validate_frontend(files):
-    """Require the entry point and its local scripts/styles in the same artifact."""
-    if "index.html" not in files:
-        raise ValueError("built_frontend_missing: run npm ci and npm run build in frontend before packaging")
-    references = FrontendReferences()
-    references.feed(files["index.html"].decode("utf-8"))
-    if not references.scripts:
-        raise ValueError("built_frontend_missing: index.html has no built script")
-    for reference in references.scripts + references.styles:
-        url = urlsplit(reference)
-        path = PurePosixPath(unquote(url.path).lstrip("/"))
-        if url.scheme or url.netloc or ".." in path.parts or "\\" in str(path) or str(path) not in files:
-            raise ValueError(f"frontend_asset_missing: {reference}")
-    if any(not urlsplit(reference).path.endswith(".js") for reference in references.scripts):
-        raise ValueError("built_frontend_missing: scripts must be compiled JavaScript")
-    if not files.get(FRONTEND_NOTICES, b"").strip():
-        raise ValueError("frontend_notices_missing: run npm run build in frontend before packaging")
-
-
-def project_wheel(repository, target):
-    config = tomllib.loads((repository / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    name = re.sub(r"[-_.]+", "_", config["name"])
-    version = config["version"]
-    wheel_path = target / f"{name}-{version}-py3-none-any.whl"
-    dist = f"{name}-{version}.dist-info"
-    source = repository / "src"
-    entries = {}
-    for path in sorted((source / "yuecang").rglob("*")):
-        relative = path.relative_to(source).as_posix()
-        if "__pycache__" in path.parts or not path.is_file():
-            continue
-        if is_link(path):
-            raise ValueError(f"linked_source_entry: {relative}")
-        if path.suffix == ".py" or relative.startswith("yuecang/web/dist/"):
-            entries[relative] = path.read_bytes()
-    frontend_prefix = "yuecang/web/dist/"
-    validate_frontend({name[len(frontend_prefix):]: content for name, content in entries.items()
-                       if name.startswith(frontend_prefix)})
-    metadata = ["Metadata-Version: 2.3", f"Name: {config['name']}", f"Version: {version}",
-                f"Summary: {config.get('description', '')}", f"Requires-Python: {config['requires-python']}",
-                *(f"Requires-Dist: {value}" for value in config.get("dependencies", [])), "", ""]
-    entries[dist + "/METADATA"] = "\n".join(metadata).encode("utf-8")
-    entries[dist + "/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: yuecang-portable-builder\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-    entries[dist + "/entry_points.txt"] = b"[console_scripts]\nyuecang = yuecang.cli:main\n"
-    for filename in ("LICENSE", "LICENSE.txt", "NOTICE"):
-        if (repository / filename).is_file():
-            entries[dist + "/licenses/" + filename] = (repository / filename).read_bytes()
-    record = io.StringIO(newline="")
-    writer = csv.writer(record, lineterminator="\n")
-    for filename, content in sorted(entries.items()):
-        checksum = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).decode().rstrip("=")
-        writer.writerow((filename, "sha256=" + checksum, len(content)))
-    writer.writerow((dist + "/RECORD", "", ""))
-    entries[dist + "/RECORD"] = record.getvalue().encode("utf-8")
-    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for filename, content in sorted(entries.items()):
-            info = zipfile.ZipInfo(filename, (2000, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o100644 << 16
-            archive.writestr(info, content)
-    return wheel_path, {k: hashlib.sha256(v).hexdigest() for k, v in entries.items() if not k.startswith(dist + "/")}
+def project_wheel(repository, target, uv, python, cache_options):
+    source = repository / "src" / "yuecang"
+    for path in (repository / "pyproject.toml", repository / "setup.py", source.parent, source):
+        safe_path(path)
+    for directory, directories, filenames in source.walk():
+        if "__pycache__" in directories:
+            directories.remove("__pycache__")
+        for name in (*directories, *filenames):
+            path = directory / name
+            if is_link(path):
+                raise ValueError(f"linked_source_entry: {path.relative_to(repository)}")
+    # Use the same PEP 517 sdist-to-wheel path as the standalone build. The
+    # unpacked sdist avoids picking up stale files in the checkout's build/.
+    run([uv, "build", "--python", python, "--no-python-downloads", "--no-create-gitignore",
+         "--out-dir", target, *cache_options, repository], cwd=repository)
+    wheels = list(target.glob("*.whl"))
+    if len(wheels) != 1:
+        raise ValueError("project_wheel_missing_or_ambiguous")
+    wheel = wheels[0]
+    with zipfile.ZipFile(wheel) as archive:
+        source_hashes = {}
+        for entry in archive.infolist():
+            if entry.filename.startswith("yuecang/") and not entry.is_dir():
+                with archive.open(entry) as stream:
+                    source_hashes[entry.filename] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return wheel, source_hashes
 
 
 def license_inventory(output, site):
@@ -229,18 +173,21 @@ def build(options):
     (output / "BUILD-INCOMPLETE.txt").write_text("Packaging in progress. Do not use this directory yet.\n", encoding="utf-8")
     started = time.time()
     portable_runtime = output / "runtime"
-    copy_runtime(runtime, portable_runtime)
     site = portable_runtime / "Lib" / "site-packages"
-    site.mkdir(parents=True, exist_ok=True)
     common = [uv, "pip", "install", "--python", portable_runtime / "python.exe", "--target", site, "--link-mode", "copy", "--no-deps"]
+    cache_options = []
     if options.cache_dir:
-        common.extend(["--cache-dir", safe_path(options.cache_dir)])
+        cache_options.extend(["--cache-dir", safe_path(options.cache_dir)])
     if options.offline:
-        common.append("--offline")
-    run([*common, "--require-hashes", "--only-binary", ":all:", "--requirements", lock])
-    wheel, source_hashes = project_wheel(repository, output)
-    run([*common, wheel])
-    wheel.unlink()
+        cache_options.append("--offline")
+    with TemporaryDirectory(prefix=".distributions-", dir=output) as distributions:
+        wheel, source_hashes = project_wheel(repository, Path(distributions), uv, runtime / "python.exe", cache_options)
+        copy_runtime(runtime, portable_runtime)
+        site.mkdir(parents=True, exist_ok=True)
+        run([*common, *cache_options, "--require-hashes", "--only-binary", ":all:", "--requirements", lock])
+        run([*common, *cache_options, wheel])
+    if not source_hashes or any(sha256(site / path) != checksum for path, checksum in source_hashes.items()):
+        raise ValueError("installed_project_files_do_not_match_wheel")
     shutil.copyfile(lock, output / "requirements.lock")
     launcher = '@echo off\r\nsetlocal\r\nset "PYTHONHOME="\r\nset "PYTHONPATH="\r\nset "PYTHONNOUSERSITE=1"\r\nset "PYTHONDONTWRITEBYTECODE=1"\r\n"%~dp0runtime\\python.exe" -I -B -X utf8 -m yuecang.cli %*\r\nexit /b %errorlevel%\r\n'
     (output / "start.cmd").write_bytes(launcher.encode("ascii"))
@@ -257,7 +204,7 @@ def build(options):
             shutil.copyfile(documentation, output / documentation.name)
     packages = license_inventory(output, site)
     # Make sure native extension wheels and frontend all load from the candidate.
-    run([portable_runtime / "python.exe", "-I", "-B", "-c", "import fastapi,httpx,uvicorn,lxml.etree,markdown_it,pypdf,PIL.Image,pypdfium2,yuecang; print('portable-imports: ok')"], cwd=output)
+    run([portable_runtime / "python.exe", "-I", "-B", "-c", "import fastapi,httpx,uvicorn,lxml.etree,markdown_it,pypdf,PIL.Image,pypdfium2,regex,yuecang; print('portable-imports: ok')"], cwd=output)
     files = [{"path": p.relative_to(output).as_posix(), "bytes": p.stat().st_size, "sha256": sha256(p)}
              for p in sorted(output.rglob("*")) if p.is_file() and p.name != "BUILD-INCOMPLETE.txt"]
     manifest = {"schema_version": 1, "kind": "yuecang-windows-portable", "complete": True,

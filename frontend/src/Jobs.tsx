@@ -35,6 +35,10 @@ const filterStates: Record<string, string> = {
   done: 'succeeded',
   cancelled: 'cancelled',
 };
+const recoveryMessages = new Map([
+  ['lease_expired', '上次运行中断，后台已安排恢复。'],
+  ['recovery_attempt_limit', '自动恢复次数已达上限。核对任务后，可手动重试。'],
+]);
 
 export default function Jobs() {
   const { state, run, busy } = useWorkbench();
@@ -50,7 +54,7 @@ export default function Jobs() {
     <>
       <SectionHeading
         title="任务中心"
-        description="本机服务继续运行时，关闭浏览器也可以继续处理已提交的任务。"
+        description="后台运行时，关闭浏览器后任务仍可继续。发生中断后，原执行进程退出且租约到期的普通任务可自动恢复。"
       />
       <div className="stats-row">
         <div>
@@ -113,13 +117,16 @@ export default function Jobs() {
           const title = job.title || kinds[job.kind] || job.kind || '处理任务';
           const uncertain =
             job.status === 'needs_attention' || job.error === 'external_outcome_unknown';
+          const issue = uncertain
+            ? '外部模型请求的结果未知。核实服务商记录后，再决定是否重试。'
+            : (recoveryMessages.get(job.error) ?? job.error);
           const backupPath =
             job.kind === 'backup' && job.status === 'succeeded' ? job.result?.path : null;
           return (
             <article className="card job-card" key={job.id}>
               <div className="job-main">
                 <div className="job-symbol" aria-hidden="true">
-                  {job.status === 'running' ? (
+                  {job.status === 'running' && state.worker_state !== 'stopped' ? (
                     <span className="spinner" />
                   ) : job.status === 'succeeded' ? (
                     '✓'
@@ -194,17 +201,7 @@ export default function Jobs() {
                 </div>
               )}
               {job.message && <p className="muted">{job.message}</p>}
-              <Issues
-                issues={
-                  job.error
-                    ? [
-                        uncertain
-                          ? '外部模型请求的结果未知。核实服务商记录后，再决定是否重试。'
-                          : job.error,
-                      ]
-                    : []
-                }
-              />
+              <Issues issues={issue ? [issue] : []} />
               {backupPath && <p className="export-path">备份快照位置 {backupPath}</p>}
               {job.result && <JsonDetails title="查看处理结果与建议" value={job.result} />}
             </article>

@@ -110,8 +110,8 @@ class _Text:
                 break
             term = origin + index.text_lengths[number]
             if start < term:
-                block = index.block(self.file, number)
-                parts.append(block["text"][max(0, start - origin):end - origin])
+                _, (text,) = index.excerpts(self.file, number, (max(0, start - origin), end - origin))
+                parts.append(text)
             if start <= term < end and number + 1 < len(index):
                 parts.append("\n")
         return "".join(parts)

@@ -110,11 +110,17 @@ def exercise(page, base, library, output, checks):
         "evidence": [{**source_span, "start": 0, "end": 2}],
     }]})["proposal_ids"][0]
     hide_from_snapshot(library, draft, proposal_id)
-    state = get("/api/state")
+    snapshot = get("/api/workspace-state")
     for collection, old_id in (("books", book["id"]), ("revisions", revision_id),
                                ("branches", branch_id), ("proposals", proposal_id), ("jobs", import_id)):
-        assert state["totals"][collection] == 1002
-        assert all(row["id"] != old_id for row in state[collection])
+        tail = get(f"/api/{collection}?offset=1000&limit=2")
+        assert tail["total"] == 1002 and tail["next_offset"] is None
+        assert len(tail["items"]) == 2 and tail["items"][-1]["id"] == old_id
+        if collection in ("books", "revisions", "branches"):
+            assert len(snapshot[collection]) == 1000
+            assert all(row["id"] != old_id for row in snapshot[collection])
+        else:
+            assert collection not in snapshot
 
     page.goto(base)
     nav("校订待办")

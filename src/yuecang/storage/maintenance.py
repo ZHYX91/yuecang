@@ -23,6 +23,7 @@ TMP_PREFIX = "maintenance_tmp:"
 PENDING_GC = "maintenance_pending_gc"
 REBUILDABLE_KINDS = {"upload", "extraction", "resource", "ai_request", "ai_response", "cache", "assignment_plan", "curation_plan"}
 MAX_TREE_FILES = 100_000
+CACHE_DELETE_BATCH = 32
 
 
 def _plain(path):
@@ -370,27 +371,65 @@ def _fresh_directory(destination):
         raise
 
 
+def _check_backup_space(volume, required, floor):
+    free = shutil.disk_usage(volume).free
+    if free < required + floor:
+        raise DomainError("disk_space", "备份目标卷的可用空间不足", 507,
+                          details={"free_bytes": free, "required_bytes": required + floor})
+
+
+@contextmanager
+def _backup_space_errors():
+    try:
+        yield
+    except (OSError, sqlite3.Error) as exc:
+        if ((isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+                or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
+            raise DomainError("disk_space", "备份期间目标卷空间不足", 507) from exc
+        raise
+
+
 def _snapshot_contents(project, target, marker):
     snapshot_db = target / "library.sqlite3"
-    with closing(_readonly_db(project.db_path)) as source, closing(sqlite3.connect(snapshot_db)) as copied:
-        source.backup(copied)
-        copied.execute("PRAGMA foreign_keys=ON")
-        copied.row_factory = sqlite3.Row
-        project_id = _db_identity(copied, marker)
-        objects = _required_objects(copied)
-        documents = _documents(copied)
-        exported_files = _exports(copied, project.root)
-        # Do not retain metadata for in-flight/unreferenced physical objects.
-        copied.execute("DELETE FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)")
-        copied.execute("DELETE FROM reservations")
-        copied.execute("DELETE FROM meta WHERE key LIKE ? OR key=?", (TMP_PREFIX + "%", PENDING_GC))
-        settings = copied.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
-        if settings:
-            config = json.loads(settings[0])
-            config.get("ai", {}).pop("api_key", None)
-            copied.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(config),))
-        copied.commit()
-        copied.execute("PRAGMA journal_mode=DELETE")
+    with closing(_readonly_db(project.db_path)) as source:
+        # Pin the settings, closure and SQLite copy to the same read snapshot.
+        source.execute("BEGIN")
+        objects = _required_objects(source)
+        documents = _documents(source)
+        exported_files = _exports(source, project.root)
+        object_bytes = sum(row["size"] for row in objects.values())
+        export_bytes = sum(path.stat().st_size for path in exported_files)
+        pages = source.execute("PRAGMA page_count").fetchone()[0]
+        database_bytes = pages * source.execute("PRAGMA page_size").fetchone()[0]
+        floor = project._stored_settings(source).get("storage", {}).get("minimum_free_bytes", 256 * 1024**2)
+        if target.stat().st_dev == project.root.stat().st_dev:
+            floor += source.execute("SELECT coalesce(sum(bytes),0) FROM reservations").fetchone()[0]
+        # Include the list of files, their hashes and the project/manifest metadata.
+        manifest_bytes = 4096 + 192 * len(objects) + sum(
+            128 + len(canonical(path.relative_to(project.root).as_posix()).encode()) for path in exported_files)
+        content_bytes = object_bytes + export_bytes + manifest_bytes
+        # The staged SQLite database can also need a rollback journal during cleanup.
+        journal_bytes = database_bytes + 8 * pages + 65536
+        _check_backup_space(target.parent, database_bytes + max(journal_bytes, content_bytes), floor)
+        with closing(sqlite3.connect(snapshot_db)) as copied:
+            source.backup(copied)
+            source.rollback()
+            copied.execute("PRAGMA foreign_keys=ON")
+            copied.row_factory = sqlite3.Row
+            project_id = _db_identity(copied, marker)
+            _check_backup_space(target.parent, journal_bytes, floor)
+            # Do not retain metadata for in-flight/unreferenced physical objects.
+            copied.execute("DELETE FROM objects WHERE sha NOT IN (SELECT sha FROM object_refs)")
+            copied.execute("DELETE FROM reservations")
+            copied.execute("DELETE FROM meta WHERE key LIKE ? OR key=?", (TMP_PREFIX + "%", PENDING_GC))
+            settings = copied.execute("SELECT value FROM meta WHERE key='settings'").fetchone()
+            if settings:
+                config = json.loads(settings[0])
+                config.get("ai", {}).pop("api_key", None)
+                copied.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(config),))
+            copied.commit()
+            copied.execute("PRAGMA journal_mode=DELETE")
+    _check_backup_space(target.parent, content_bytes, floor)
     _write_json(target / "project.json", marker)
     files = {"library.sqlite3": _file_hash(snapshot_db), "project.json": _file_hash(target / "project.json")}
     for sha, row in objects.items():
@@ -404,9 +443,10 @@ def _snapshot_contents(project, target, marker):
     for source in exported_files:
         relative = source.relative_to(project.root).as_posix()
         files[relative] = _copy_verified(source, target / relative)
+    _check_backup_space(target.parent, manifest_bytes, floor)
     manifest = {"kind": SNAPSHOT_KIND, "schema_version": marker["schema_version"], "project_id": project_id,
                 "created_at": time.time(), "files": files, "objects": len(objects),
-                "object_bytes": sum(row["size"] for row in objects.values()),
+                "object_bytes": object_bytes,
                 "excluded": ["provider-key", "tmp", "logs", "other backups", "unreferenced objects"]}
     manifest["manifest_sha256"] = digest(manifest)
     return manifest
@@ -421,7 +461,7 @@ def backup_project(project: Project, destination=None, *, job=None):
         raise DomainError("snapshot_destination", "备份目标不能覆盖项目或其父目录")
     if destination.is_relative_to(project.root) and destination.parent != project.root / "backups":
         raise DomainError("snapshot_destination", "项目内部备份只能写入 backups 的新子目录")
-    with _maintenance_lock(project.root):
+    with _backup_space_errors(), _maintenance_lock(project.root):
         marker = _json(project.root / "project.json")
         if job is not None:
             with project.connect() as db:
@@ -632,132 +672,248 @@ def _set_pending(db, value):
         db.execute("DELETE FROM meta WHERE key=?", (PENDING_GC,))
 
 
-def _cache_candidates(project, db, cutoff):
+def _cache_metadata(db, cutoff, failure_cutoff):
     _idle(db)
-    refs = [dict(row) for row in db.execute("""SELECT r.* FROM object_refs r JOIN jobs j ON j.id=r.owner_id
+    releasable = """SELECT r.* FROM object_refs r JOIN jobs j ON j.id=r.owner_id
         WHERE r.owner='job' AND r.role IN ('temporary','cache','scratch')
-          AND j.state IN ('succeeded','cancelled') AND j.updated<=?""", (cutoff,))]
-    releasable = {(row["owner"], row["owner_id"], row["sha"], row["role"]) for row in refs}
+          AND j.state IN ('succeeded','cancelled') AND j.updated<=?"""
+    refs = [tuple(row) for row in db.execute(releasable + " ORDER BY r.owner_id,r.sha,r.role", (cutoff,))]
     protected = _direct_object_shas(db)
-    candidates = []
     # JobQueue drops input refs when terminal work succeeds or is cancelled.
     # Reclaim its aged, registered derivatives without scanning arbitrary files.
-    unreferenced = {row["sha"] for row in db.execute("SELECT o.sha,o.kind FROM objects o WHERE o.created<=? AND NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.sha=o.sha)", (cutoff,))
-                    if row["kind"] in REBUILDABLE_KINDS}
-    for sha in sorted({row["sha"] for row in refs} | unreferenced):
-        row = db.execute("SELECT * FROM objects WHERE sha=?", (sha,)).fetchone()
-        other = [tuple(item) for item in db.execute("SELECT owner,owner_id,sha,role FROM object_refs WHERE sha=?", (sha,))]
-        if not row or sha in protected or row["kind"] in {"source", "revision"} or any(item not in releasable for item in other):
-            continue
-        path = _object_path(project.root, sha)
-        if path.stat().st_nlink != 1 or _file_hash(path) != {"sha256": sha, "bytes": row["size"]}:
-            raise DomainError("cache_identity", "待清理缓存对象存在链接或内容漂移")
-        candidates.append({"sha": sha, "bytes": row["size"], "identity": _identity(path)})
+    kinds = sorted(REBUILDABLE_KINDS)
+    placeholders = ",".join("?" for _ in kinds)
+    candidates = [(row["sha"], row["size"]) for row in db.execute(f"""
+        WITH releasable AS ({releasable}), collectible AS (
+            SELECT sha FROM releasable
+            UNION SELECT o.sha FROM objects o WHERE o.created<=? AND o.kind IN ({placeholders})
+                  AND NOT EXISTS (SELECT 1 FROM object_refs r WHERE r.sha=o.sha)
+        )
+        SELECT o.sha,o.size FROM collectible c JOIN objects o ON o.sha=c.sha
+        WHERE o.kind NOT IN ('source','revision') AND NOT EXISTS (
+            SELECT 1 FROM object_refs r WHERE r.sha=o.sha AND NOT EXISTS (
+                SELECT 1 FROM releasable x WHERE (x.owner,x.owner_id,x.sha,x.role)=(r.owner,r.owner_id,r.sha,r.role)
+            )
+        ) ORDER BY o.sha""", (cutoff, cutoff, *kinds)) if row["sha"] not in protected]
+    return refs, candidates, _registered_temporary(db, cutoff, failure_cutoff)
+
+
+def _registered_temporary(db, cutoff, failure_cutoff):
     temporary = []
-    for row in db.execute("SELECT key,value FROM meta WHERE key LIKE ?", (TMP_PREFIX + "%",)):
+    for row in db.execute("SELECT key,value FROM meta WHERE key LIKE ? ORDER BY key", (TMP_PREFIX + "%",)):
         record = json.loads(row["value"])
-        job = db.execute("SELECT state,updated FROM jobs WHERE id=?", (record["job_id"],)).fetchone()
-        if not job or job["state"] not in TERMINAL or job["updated"] > cutoff:
-            continue
-        if job["state"] in {"failed", "needs_attention"} and job["updated"] > time.time() - 72 * 3600:
-            continue
+        if _temporary_expired(db, record, cutoff, failure_cutoff):
+            temporary.append({"key": row["key"], "record": record})
+    return temporary
+
+
+def _temporary_expired(db, record, cutoff, failure_cutoff):
+    job = db.execute("SELECT state,updated FROM jobs WHERE id=?", (record["job_id"],)).fetchone()
+    return (job and job["state"] in TERMINAL and job["updated"] <= cutoff
+            and (job["state"] not in {"failed", "needs_attention"} or job["updated"] <= failure_cutoff))
+
+
+def _cache_stamp(path):
+    try:
+        info = os.lstat(_plain(path))
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DomainError("cache_identity", "待清理缓存对象不是独占普通文件")
+    return (*_stable(info), info.st_ctime_ns)
+
+
+def _verify_cache_object(path, item, *, gone_ok=False):
+    stamp = _cache_stamp(path)
+    if stamp is None and gone_ok:
+        return None
+    if (stamp is None or list(stamp[:2]) != item["identity"]
+            or _file_hash(path) != {"sha256": item["sha"], "bytes": item["bytes"]}
+            or _cache_stamp(path) != stamp):
+        raise DomainError("cache_identity", "待清理缓存对象的身份或内容发生变化")
+    return stamp
+
+
+def _temporary_candidates(project, registered, cutoff):
+    temporary = []
+    for item in registered:
+        record = item["record"]
         path = _temporary_path(project, record)
-        files = []
+        files, directories = [], []
         if path.exists():
             if _identity(path) != record["identity"]:
                 raise DomainError("temporary_identity", "临时对象已被替换")
-            files = _tree_files(path) if path.is_dir() else [path]
-            if any(item.stat().st_mtime > cutoff for item in files) or path.stat().st_mtime > cutoff:
-                continue
-            if any(item.stat().st_nlink != 1 for item in files):
-                raise DomainError("temporary_identity", "临时对象含共享硬链接")
-        temporary.append({"key": row["key"], "record": record, "path": str(path),
-                          "bytes": sum(item.stat().st_size for item in files)})
-    return refs, candidates, temporary
+            if _inventory_temporary(path, files, directories, cutoff, check_root_age=record.get("reclaiming") is not True):
+                continue  # At least one file is newer than the retention cutoff.
+        temporary.append({**item, "path": path, "files": files, "directories": directories,
+                          "bytes": sum(stamp[4] for _, stamp in files)})
+    return temporary
 
 
-def _remove_temporary(path):
-    directory = path.is_dir()
-    files = {}
-    for child in _tree_files(path) if directory else [path]:
+def _inventory_temporary(path, files, directories, cutoff, *, check_root_age):
+    pending = [path]
+    recent = False
+    while pending:
+        child = pending.pop()
         info = os.lstat(_plain(child))
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise DomainError("temporary_identity", "临时对象含共享硬链接或类型已变化")
-        files[child] = _stable(info)
-    if not directory:
+        if stat.S_ISDIR(info.st_mode):
+            directories.append((child, (info.st_dev, info.st_ino)))
+            with os.scandir(child) as entries:
+                for entry in entries:
+                    pending.append(Path(entry.path))
+                    if len(pending) + len(files) + len(directories) > MAX_TREE_FILES:
+                        raise DomainError("maintenance_limit", "维护目录条目超过安全上限")
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            files.append((child, _stable(info)))
+        else:
+            raise DomainError("temporary_identity", "临时对象含非普通文件或共享硬链接")
+        if stat.S_ISREG(info.st_mode) or (check_root_age and child == path):
+            recent |= info.st_mtime > cutoff
+    return recent
+
+
+def _reclaim_objects(project, pending, verified, result):
+    # The pending ledger survives interruption of any batch, including an
+    # unlink followed by a failed commit. Missing paths are safe to revisit.
+    for start in range(0, len(pending), CACHE_DELETE_BATCH):
+        batch = pending[start:start + CACHE_DELETE_BATCH]
+        inspected = []
+        for item in batch:
+            sha = item["sha"]
+            path = _object_path(project.root, sha)
+            try:
+                stamp = verified[sha] if sha in verified else _verify_cache_object(path, item, gone_ok=True)
+                inspected.append((path, stamp, None))
+            except (OSError, DomainError) as exc:
+                inspected.append((path, None, exc))
+
+        with project.transaction() as db:
+            _idle(db)
+            for index, (item, evidence) in enumerate(zip(batch, inspected, strict=True), start):
+                if db.execute("SELECT 1 FROM objects WHERE sha=?", (item["sha"],)).fetchone():
+                    continue  # A writer re-registered this content after metadata removal.
+                path, stamp, error = evidence
+                try:
+                    if error:
+                        raise error
+                    current = _cache_stamp(path)
+                    if current is not None:
+                        if current != stamp:
+                            raise DomainError("cache_identity", "缓存回收对象发生漂移")
+                        path.unlink()
+                        result["deleted_bytes"] += item["bytes"]
+                    result["deleted_objects"] += 1
+                except (OSError, DomainError) as exc:
+                    result["partial_error"] = str(exc)
+                    return pending[index:]
+    return []
+
+
+def _guard_temporary(db, item, cutoff, failure_cutoff):
+    _idle(db)
+    row = db.execute("SELECT value FROM meta WHERE key=?", (item["key"],)).fetchone()
+    if (not row or json.loads(row[0]) != item["record"]
+            or not _temporary_expired(db, item["record"], cutoff, failure_cutoff)):
+        raise DomainError("cache_drift", "暂存归属或任务状态已变更，请重新检查后清理", 409)
+
+
+def _unlink_temporary(path, expected):
+    info = os.lstat(_plain(path))
+    if _stable(info) != expected:
+        raise DomainError("temporary_identity", "暂存文件在清理前发生变化", 409)
+    try:
         path.unlink()
-        return
+    except PermissionError:
+        current = os.lstat(_plain(path))
+        if (os.name != "nt" or _stable(current) != expected
+                or not current.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        path.unlink()
 
-    def retry_read_only(func, name, exc):
-        if os.name != "nt" or func is not os.unlink or not isinstance(exc, PermissionError):
-            raise exc
-        child = _plain(name)
-        info = os.lstat(child)
-        if (files.get(child) != _stable(info) or info.st_nlink != 1
-                or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
-            raise exc
-        child.chmod(stat.S_IREAD | stat.S_IWRITE)
-        child.unlink()
 
-    shutil.rmtree(path, onexc=retry_read_only)
+def _reclaim_temporary(project, item, cutoff, failure_cutoff, result):
+    root = item["path"]
+    # Remove only inventoried entries. An unexpected entry makes rmdir fail
+    # safely, leaving the registration available for a subsequent inspection.
+    entries = [(path, stamp, False) for path, stamp in item["files"]]
+    entries.extend((path, identity, True) for path, identity in reversed(item["directories"]))
+    if item["directories"] and item["record"].get("reclaiming") is not True:
+        # Deleting children changes the root mtime. Persist this state before
+        # the first unlink so an interruption need not restart retention.
+        record = dict(item["record"], reclaiming=True)
+        with project.transaction() as db:
+            _guard_temporary(db, item, cutoff, failure_cutoff)
+            if _identity(root) != item["record"]["identity"]:
+                raise DomainError("temporary_identity", "临时对象在清理前发生变化", 409)
+            db.execute("UPDATE meta SET value=? WHERE key=?", (canonical(record), item["key"]))
+        item = dict(item, record=record)
+    for start in range(0, len(entries), CACHE_DELETE_BATCH):
+        with project.transaction() as db:
+            _guard_temporary(db, item, cutoff, failure_cutoff)
+            if _identity(root) != item["record"]["identity"]:
+                raise DomainError("temporary_identity", "临时对象在清理前发生变化", 409)
+            for path, expected, directory in entries[start:start + CACHE_DELETE_BATCH]:
+                if directory:
+                    info = os.lstat(_plain(path))
+                    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
+                        raise DomainError("temporary_identity", "暂存目录在清理前发生变化", 409)
+                    path.rmdir()
+                else:
+                    _unlink_temporary(path, expected)
+                    result["deleted_bytes"] += expected[4]
+    with project.transaction() as db:
+        _guard_temporary(db, item, cutoff, failure_cutoff)
+        if os.path.lexists(_plain(root)):
+            raise DomainError("temporary_identity", "临时对象在清理前发生变化", 409)
+        db.execute("DELETE FROM meta WHERE key=?", (item["key"],))
+        result["deleted_temporary"] += 1
 
 
 def cleanup_cache(project: Project, *, apply=False, minimum_age_seconds=86400):
     if (type(minimum_age_seconds) not in (int, float) or not math.isfinite(minimum_age_seconds)
             or minimum_age_seconds < 0):
         raise DomainError("cache_retention", "缓存保留期限必须为非负秒数")
-    cutoff = time.time() - minimum_age_seconds
+    now = time.time()
+    cutoff, failure_cutoff = now - minimum_age_seconds, now - 72 * 3600
     with _maintenance_lock(project.root):
         before = shutil.disk_usage(project.root).free
-        with project.transaction() as db:
-            refs, candidates, temporary = _cache_candidates(project, db, cutoff)
+        with project.connect() as db:
+            db.execute("BEGIN")
+            metadata = _cache_metadata(db, cutoff, failure_cutoff)
             pending = _pending(db)
-            result = {"mode": "apply" if apply else "dry-run", "releasable_job_refs": len(refs),
-                      "objects": len(candidates), "temporary_objects": len(temporary), "pending_objects": len(pending),
-                      "logical_bytes": sum(item["bytes"] for item in candidates + temporary + pending),
-                      "deleted_bytes": 0, "deleted_objects": 0, "deleted_temporary": 0,
-                      "protected": ["sources", "revisions", "all remaining refs including job_retry", "unregistered tmp", "exports", "backups"]}
-            if not apply:
-                return result
-            for ref in refs:
-                db.execute("DELETE FROM object_refs WHERE owner=? AND owner_id=? AND sha=? AND role=?", tuple(ref[key] for key in ("owner", "owner_id", "sha", "role")))
-            for item in candidates:
-                db.execute("DELETE FROM objects WHERE sha=?", (item["sha"],))
+        refs, candidates, registered = metadata
+        temporary = _temporary_candidates(project, registered, cutoff)
+        evidence, objects = {}, []
+        for sha, size in candidates:
+            path = _object_path(project.root, sha)
+            item = {"sha": sha, "bytes": size, "identity": _identity(path)}
+            evidence[sha] = _verify_cache_object(path, item)
+            objects.append(item)
+        result = {"mode": "apply" if apply else "dry-run", "releasable_job_refs": len(refs),
+                  "objects": len(objects), "temporary_objects": len(temporary), "pending_objects": len(pending),
+                  "logical_bytes": sum(item["bytes"] for item in objects + temporary + pending),
+                  "deleted_bytes": 0, "deleted_objects": 0, "deleted_temporary": 0,
+                  "protected": ["sources", "revisions", "all remaining refs including job_retry", "unregistered tmp", "exports", "backups"]}
+        if not apply:
+            return result
+        with project.transaction() as db:
+            if _cache_metadata(db, cutoff, failure_cutoff) != metadata or _pending(db) != pending:
+                raise DomainError("cache_drift", "缓存归属或任务状态已变更，请重新检查后清理", 409)
+            for sha, _ in candidates:
+                if _cache_stamp(_object_path(project.root, sha)) != evidence[sha]:
+                    raise DomainError("cache_identity", "待清理缓存对象在回收前发生变化", 409)
+            db.executemany("DELETE FROM object_refs WHERE owner=? AND owner_id=? AND sha=? AND role=?", refs)
+            db.executemany("DELETE FROM objects WHERE sha=?", ((item["sha"],) for item in objects))
             # Commit removal of references first. A crash leaves only safe orphan files.
-            _set_pending(db, list({item["sha"]: item for item in pending + candidates}.values()))
-        # A new writer may have registered the same hash between transactions. Check
-        # again while blocking reservations, and preserve any newly registered object.
+            pending = list({item["sha"]: item for item in pending + objects}.values())
+            _set_pending(db, pending)
+
+        remaining = _reclaim_objects(project, pending, evidence, result)
+        for item in temporary:
+            _reclaim_temporary(project, item, cutoff, failure_cutoff, result)
         with project.transaction() as db:
-            _idle(db)
-            pending = _pending(db)
-            remaining = []
-            for index, item in enumerate(pending):
-                if db.execute("SELECT 1 FROM objects WHERE sha=?", (item["sha"],)).fetchone():
-                    continue
-                path = _object_path(project.root, item["sha"])
-                try:
-                    if path.exists():
-                        if (_identity(path) != item["identity"] or path.stat().st_nlink != 1
-                                or _file_hash(path) != {"sha256": item["sha"], "bytes": item["bytes"]}):
-                            raise DomainError("cache_identity", "缓存回收对象发生漂移")
-                        path.unlink()
-                        result["deleted_bytes"] += item["bytes"]
-                    result["deleted_objects"] += 1
-                except (OSError, DomainError) as exc:
-                    remaining = pending[index:]
-                    result["partial_error"] = str(exc)
-                    break
             _set_pending(db, remaining)
-            # Only registered terminal-job temporary objects are considered.
-            for item in temporary:
-                path = _temporary_path(project, item["record"])
-                if path.exists():
-                    if _identity(path) != item["record"]["identity"]:
-                        raise DomainError("temporary_identity", "临时对象在清理前发生变化")
-                    _remove_temporary(path)
-                    result["deleted_bytes"] += item["bytes"]
-                db.execute("DELETE FROM meta WHERE key=?", (item["key"],))
-                result["deleted_temporary"] += 1
             project.event(db, "cache.cleaned", uid(), {key: value for key, value in result.items() if key != "protected"})
         result["net_freed_bytes"] = shutil.disk_usage(project.root).free - before
         result["note"] = "逻辑删除量不等于磁盘实际释放；卷净差包含并发活动。"

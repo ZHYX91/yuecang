@@ -1,6 +1,6 @@
 import { Screen } from './visibility';
 import { lazy, useEffect, useRef, useState, type MouseEvent } from 'react';
-import { api } from './api';
+import { api, post } from './api';
 import { Icon } from './components';
 import { useWorkbench } from './store';
 import {
@@ -45,6 +45,7 @@ export default function App() {
     changedProject,
     busy,
     refresh,
+    run,
     notify,
     hasUnsavedEdits,
     remember,
@@ -249,6 +250,34 @@ export default function App() {
               <button className="button" onClick={() => window.location.reload()}>
                 进入新书库
               </button>
+            </div>
+          )}
+          {connected && state.worker_state === 'stopped' && (
+            <div className="worker-stopped">
+              <p role="alert">
+                <strong>后台任务进程已停止。</strong>
+                书库仍可阅读和保存。重新启动后台后，可在任务中心查看恢复情况。
+              </p>
+              <div className="button-group">
+                <button
+                  className="button primary"
+                  disabled={busy > 0}
+                  onClick={() =>
+                    void run('已请求重新启动后台。', () => post('/api/worker/restart'))
+                  }
+                >
+                  重新启动后台
+                </button>
+                {page !== 'jobs' && (
+                  <a
+                    className="button"
+                    href={route('jobs')}
+                    onClick={(event) => follow(event, 'jobs')}
+                  >
+                    查看任务
+                  </a>
+                )}
+              </div>
             </div>
           )}
           {!ready && loading ? (

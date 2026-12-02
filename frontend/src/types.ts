@@ -26,6 +26,7 @@ export interface Revision extends RecordData {
 }
 export interface WorkbenchState {
   project?: { key: string; id: string; name: string; path: string };
+  worker_state?: 'running' | 'stopped' | 'disabled';
   versions: Record<string, number>;
   sources: Source[];
   books: Book[];
