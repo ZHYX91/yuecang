@@ -6,7 +6,7 @@ from yuecang.storage.project import DomainError
 # lists actually used across screens also need rows in the shared snapshot.
 LOOKUPS = {"books", "editions", "branches", "revisions", "sources", "candidates"}
 SCOPES = LOOKUPS | {"jobs", "exports", "review_requests", "proposals", "assignments",
-                    "checkpoints", "notes", "terms", "storage", "resources", "settings"}
+                    "checkpoints", "timeline", "notes", "terms", "storage", "resources", "settings"}
 EVENT_SCOPES = {
     "source.imported": {"sources", "storage", "resources"},
     "source.assigned": {"assignments"},
@@ -24,11 +24,11 @@ EVENT_SCOPES = {
     "edition.created": {"editions"},
     "curation.created": {"candidates", "storage"},
     "curation.applied": {"candidates", "storage"},
-    "revision.created": {"revisions", "branches", "assignments", "storage"},
-    "revision.edited": {"revisions", "branches", "proposals", "storage"},
-    "revision.metadata_edited": {"revisions", "branches", "storage"},
-    "revision.finalized": {"revisions", "books"},
-    "branch.selected": {"branches"},
+    "revision.created": {"revisions", "branches", "assignments", "storage", "timeline"},
+    "revision.edited": {"revisions", "branches", "proposals", "storage", "timeline"},
+    "revision.metadata_edited": {"revisions", "branches", "storage", "timeline"},
+    "revision.finalized": {"revisions", "books", "timeline"},
+    "branch.selected": {"branches", "timeline"},
     "branch.forked": {"branches"},
     "review.created": {"review_requests", "storage"},
     "review.completed": {"review_requests", "proposals", "storage"},
@@ -39,7 +39,7 @@ EVENT_SCOPES = {
     "note.updated": {"notes"},
     "term.created": {"terms"},
     "term.removed": {"terms"},
-    "checkpoint.created": {"checkpoints"},
+    "checkpoint.created": {"checkpoints", "timeline"},
     "export.completed": {"exports", "storage"},
     "cache.cleaned": {"storage", "resources"},
     "project.backup": {"storage"},

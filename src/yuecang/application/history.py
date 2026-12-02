@@ -5,6 +5,67 @@ from yuecang.core.text_diff import compare_texts
 from yuecang.storage.project import DomainError, uid
 
 
+def revision_timeline(wb, branch_id, offset=0, limit=20):
+    if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
+        raise DomainError("pagination", "修订时间线分页参数无效")
+    with wb.project.connect() as db:
+        db.execute("BEGIN")
+        branch = wb.project.row("branches", branch_id, db)
+        rows = db.execute("""
+            WITH RECURSIVE
+            moves AS MATERIALIZED (
+                SELECT id, created, json_extract(payload,'$.revision_id') AS revision_id,
+                       json_extract(payload,'$.previous_revision_id') AS previous_id
+                FROM events WHERE kind='branch.selected' AND object_id=?
+            ),
+            current_path(id) AS (
+                SELECT ? WHERE ? IS NOT NULL
+                UNION ALL
+                SELECT r.parent_id FROM revisions r JOIN current_path p ON r.id=p.id
+                WHERE r.parent_id IS NOT NULL
+            ),
+            history(id) AS (
+                SELECT id FROM current_path
+                UNION SELECT previous_id FROM moves WHERE previous_id IS NOT NULL
+                UNION
+                SELECT r.parent_id FROM revisions r JOIN history h ON r.id=h.id
+                WHERE r.parent_id IS NOT NULL
+            ),
+            entries AS MATERIALIZED (
+                SELECT 'revision' AS category, r.id, r.id AS revision_id, r.created, NULL AS name
+                FROM history h JOIN revisions r ON r.id=h.id
+                UNION ALL
+                SELECT 'checkpoint', id, revision_id, created, name
+                FROM revision_checkpoints WHERE branch_id=?
+                UNION ALL
+                SELECT 'restore', CAST(id AS TEXT), revision_id, created, NULL
+                FROM moves WHERE revision_id IS NOT NULL
+            ),
+            page AS MATERIALIZED (
+                SELECT * FROM entries ORDER BY created DESC, category, id LIMIT ? OFFSET ?
+            )
+            SELECT tally.total, p.*, r.parent_id, r.status,
+                   EXISTS(SELECT 1 FROM current_path WHERE id=r.id) AS on_current_path,
+                   o.actor, json_extract(o.payload,'$.type') AS operation
+            FROM (SELECT count(*) AS total FROM entries) tally
+            LEFT JOIN page p ON 1
+            LEFT JOIN revisions r ON r.id=p.revision_id
+            LEFT JOIN operations o ON o.id=(
+                SELECT id FROM operations WHERE output_revision=p.revision_id ORDER BY rowid LIMIT 1
+            )
+            ORDER BY p.created DESC, p.category, p.id
+        """, (branch_id, branch["head_revision_id"], branch["head_revision_id"], branch_id, limit, offset)).fetchall()
+    total = rows[0]["total"]
+    items = []
+    for row in rows:
+        if row["id"] is not None:
+            item = dict(row)
+            del item["total"]
+            item["on_current_path"] = bool(item["on_current_path"])
+            items.append(item)
+    return {"items": items, "total": total}
+
+
 def list_checkpoints(wb, branch_id, offset=0, limit=30):
     wb.project.row("branches", branch_id)
     if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
@@ -67,16 +128,20 @@ def _original_ids(wb, current_id, block_ids, ancestor_revision_id):
     return {descendant: original for original, descendant in tracked.items() if descendant is not None}
 
 
-def _block_pair(wb, current, block_id, ancestor_revision_id):
+def _blocks(wb, revision_id):
+    row = wb.project.row("revisions", revision_id)
+    return wb.project.read_json(row["document_sha"])
+
+
+def _block_pair(wb, current_id, current_blocks, block_id, ancestor_revision_id):
     if not isinstance(block_id, str) or not isinstance(ancestor_revision_id, str):
         raise DomainError("history_block", "请提供有效的块和历史修订编号")
-    block = next((b for b in current["blocks"] if b["id"] == block_id), None)
+    block = next((b for b in current_blocks if b["id"] == block_id), None)
     if not block:
         raise DomainError("history_block", "当前修订中没有这个块", 404)
-    origins = _original_ids(wb, current["id"], (b["id"] for b in current["blocks"]), ancestor_revision_id)
+    origins = _original_ids(wb, current_id, (b["id"] for b in current_blocks), ancestor_revision_id)
     historical_id = origins.get(block_id)
-    old_revision = wb.revision(ancestor_revision_id)
-    historical = next((b for b in old_revision["blocks"] if b["id"] == historical_id), None)
+    historical = next((b for b in _blocks(wb, ancestor_revision_id) if b["id"] == historical_id), None)
     if not historical:
         raise DomainError("history_structure", "此块在所选修订中没有一一对应的旧块，可能经过了新增、拆分或合并", 409)
     return block, historical
@@ -90,9 +155,9 @@ def _snapshot(block):
 def changed_blocks(wb, revision_id, ancestor_revision_id, offset=0, limit=20):
     if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
         raise DomainError("pagination", "差异清单分页参数无效")
-    current = wb.revision(revision_id)["blocks"]
+    current = _blocks(wb, revision_id)
     origins = _original_ids(wb, revision_id, (b["id"] for b in current), ancestor_revision_id)
-    historical = wb.revision(ancestor_revision_id)["blocks"]
+    historical = _blocks(wb, ancestor_revision_id)
     old = {b["id"]: (number, b) for number, b in enumerate(historical, 1)}
     paired = {bid: origin for bid, origin in origins.items() if origin in old}
     # Compare ranks among matched blocks only. An insertion does not move
@@ -129,8 +194,8 @@ def changed_blocks(wb, revision_id, ancestor_revision_id, offset=0, limit=20):
     return {"items": items, "total": total}
 
 
-def compare_block(wb, revision_id, block_id, ancestor_revision_id):
-    current, historical = _block_pair(wb, wb.revision(revision_id), block_id, ancestor_revision_id)
+def compare_block(wb, revision_id, block_id, ancestor_revision_id, *, include_current=False):
+    current, historical = _block_pair(wb, revision_id, _blocks(wb, revision_id), block_id, ancestor_revision_id)
     before, after = historical["text"], current["text"]
     coarse = before != after and len(before) + len(after) > 400_000
     if coarse or not before or not after:
@@ -140,9 +205,12 @@ def compare_block(wb, revision_id, block_id, ancestor_revision_id):
     if len(ranges) > 1000:
         ranges = [{"left_span": [0, len(before)], "right_span": [0, len(after)]}]
         coarse = True
-    return {"coarse": coarse, "historical_block_id": historical["id"], "historical_text": before,
-            "changed": _snapshot(current) != _snapshot(historical),
-            "differences": [{"before": r["left_span"], "after": r["right_span"]} for r in ranges]}
+    result = {"coarse": coarse, "historical_block_id": historical["id"], "historical_text": before,
+              "changed": _snapshot(current) != _snapshot(historical),
+              "differences": [{"before": r["left_span"], "after": r["right_span"]} for r in ranges]}
+    if include_current:
+        result["current_text"] = after
+    return result
 
 
 def restore_block(wb, branch_id, expected_revision_id, block_id, ancestor_revision_id):
@@ -150,7 +218,7 @@ def restore_block(wb, branch_id, expected_revision_id, block_id, ancestor_revisi
     if branch["head_revision_id"] != expected_revision_id:
         raise DomainError("revision_conflict", "分支已变化，请重新对照后恢复", 409)
     revision = wb.revision(expected_revision_id)
-    current, historical = _block_pair(wb, revision, block_id, ancestor_revision_id)
+    current, historical = _block_pair(wb, revision["id"], revision["blocks"], block_id, ancestor_revision_id)
     if _snapshot(current) == _snapshot(historical):
         return {"unchanged": True, "revision_id": expected_revision_id, "branch_id": branch_id}
     # Reusing the immutable historical block preserves its exact evidence, including

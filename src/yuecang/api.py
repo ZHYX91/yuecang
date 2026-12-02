@@ -522,6 +522,11 @@ def create_app(project_root, *, start_worker=True):
     def select(branch_id: str, payload: dict):
         return wb.select_revision(branch_id, **fields(payload, {"expected_revision_id", "revision_id"}, {"expected_revision_id", "revision_id"}))
 
+    @app.get("/api/branches/{branch_id}/timeline")
+    def timeline(branch_id: str, offset: int = 0, limit: int = 20):
+        from yuecang.application.history import revision_timeline
+        return revision_timeline(wb, branch_id, offset, limit)
+
     @app.get("/api/branches/{branch_id}/checkpoints")
     def checkpoints(branch_id: str, offset: int = 0, limit: int = 30):
         from yuecang.application.history import list_checkpoints
@@ -555,9 +560,9 @@ def create_app(project_root, *, start_worker=True):
         return changed_blocks(wb, revision_id, ancestor_revision_id, offset, limit)
 
     @app.get("/api/revisions/{revision_id}/blocks/{block_id}/history")
-    def history_block(revision_id: str, block_id: str, ancestor_revision_id: str):
+    def history_block(revision_id: str, block_id: str, ancestor_revision_id: str, include_current: bool = False):
         from yuecang.application.history import compare_block
-        return compare_block(wb, revision_id, block_id, ancestor_revision_id)
+        return compare_block(wb, revision_id, block_id, ancestor_revision_id, include_current=include_current)
 
     @app.post("/api/branches/{branch_id}/restore-block")
     def restore_history_block(branch_id: str, payload: dict):

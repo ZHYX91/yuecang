@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from yuecang.api import create_app
-from yuecang.application.merge import edit_metadata
+from yuecang.application.merge import edit_metadata, fork_revision
 from yuecang.application.service import Workbench
 from yuecang.application.source_witnesses import source_anchors
 from yuecang.storage.project import DomainError
@@ -65,6 +65,41 @@ def test_original_uses_selected_edition_without_disturbing_existing_heads(tmp_pa
     with pytest.raises(DomainError, match="版本不属于"):
         wb.create_original(book_id=book["id"], edition_id=other["edition_id"])
     assert len(wb.state()["branches"]) == 2
+
+
+def test_revision_timeline_lists_only_this_manuscript_and_keeps_versions_after_restore(tmp_path):
+    app = create_app(tmp_path / "library", start_worker=False)
+    wb = app.state.workbench
+    original = wb.create_original(title="时间线验收")
+    root, branch = original["revision_id"], original["branch_id"]
+    first = wb.edit_structure(branch, root, {"type": "insert_block", "before_block_id": None, "text": "初稿"})["revision"]
+    fork = fork_revision(wb, first["id"], "试写分支")
+    sibling = wb.edit(fork["id"], first["id"], [{"block_id": first["blocks"][0]["id"], "text": "分支稿"}])
+    tip = wb.edit(branch, first["id"], [{"block_id": first["blocks"][0]["id"], "text": "修改后的稿件"}])["revision"]
+    with TestClient(app) as client:
+        client.headers["X-Yuecang-CSRF"] = client.get("/api/session").json()["csrf_token"]
+        path = f"/api/branches/{branch}"
+        saved = client.post(path + "/checkpoints", json={"expected_revision_id": tip["id"], "name": "初校"})
+        assert saved.status_code == 200
+        response = client.post(path + "/select", json={"expected_revision_id": tip["id"], "revision_id": first["id"]})
+        assert response.status_code == 200
+        result = client.get(path + "/timeline").json()
+        assert result["total"] == 5
+        restore, checkpoint, edit, added, created = result["items"]
+        assert restore["category"] == "restore" and restore["revision_id"] == first["id"]
+        assert checkpoint["category"] == "checkpoint" and checkpoint["name"] == "初校"
+        assert edit["revision_id"] == tip["id"] and not edit["on_current_path"]
+        assert edit["actor"] == "user" and edit["operation"] == "replace"
+        assert added["revision_id"] == first["id"] and added["on_current_path"]
+        assert created["revision_id"] == root and created["operation"] == "create_original"
+        assert sibling["revision_id"] not in {item["revision_id"] for item in result["items"]}
+        assert client.get(path + "/timeline?offset=1&limit=1").json()["items"] == [checkpoint]
+        assert client.get(path + "/timeline?offset=20").json() == {"items": [], "total": 5}
+        assert client.get(path + "/timeline?limit=101").status_code == 400
+        diff = client.get(f"/api/revisions/{tip['id']}/blocks/{tip['blocks'][0]['id']}/history", params={
+            "ancestor_revision_id": first["id"], "include_current": "true",
+        }).json()
+        assert (diff["historical_text"], diff["current_text"]) == ("初稿", "修改后的稿件")
 
 
 def test_failed_original_creation_does_not_leave_catalog_rows_or_events(tmp_path, monkeypatch):
