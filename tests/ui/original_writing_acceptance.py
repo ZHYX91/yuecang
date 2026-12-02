@@ -119,6 +119,8 @@ def exercise(page, base, model):
     assert first_received.wait(30), "The provider did not receive the saved paragraph."
 
     append = page.get_by_role("textbox", name="写下一段", exact=True)
+    page.get_by_role("button", name="继续写作", exact=True).click()
+    expect(append).to_be_focused()
     append.fill(SECOND)
     second = clicked_post(page.get_by_role("button", name="保存新段落"), branch + "/structure")
     assert first["revision_id"] != second["revision_id"]
@@ -157,6 +159,20 @@ def exercise(page, base, model):
     assert get("/api/revisions/" + first["revision_id"])["blocks"][0]["text"] == FIRST
     basis = accepted["changes"][0]["payload"]["manuscript_basis"]
     assert basis["revision_id"] == first["revision_id"] and basis["block_id"] == payloads[0]["blocks"][0]["id"]
+
+    def timeline():
+        page.get_by_role("button", name="修订时间线", exact=True).click()
+        panel = page.get_by_role("dialog", name="修订时间线")
+        expect(panel).to_be_visible()
+        return panel
+
+    panel = timeline()
+    panel.get_by_role("navigation", name="修订记录").get_by_role("button", name="采纳 AI 建议").click()
+    panel.get_by_role("button", name="查看第 1 块差异", exact=True).click()
+    expect(panel.get_by_label("文字差异")).to_contain_text(NEW)
+    page.keyboard.press("Escape")
+    expect(panel).not_to_be_visible()
+    expect(page.get_by_role("button", name="修订时间线", exact=True)).to_be_focused()
 
     # New text before both reviewed spans moves the ranges by Unicode code points.
     switch.uncheck()
@@ -259,6 +275,21 @@ def exercise(page, base, model):
         expect(page.get_by_role("button", name="恢复此修订")).to_be_disabled()
         expect(append).to_have_value(local_only)
         expect(page.get_by_role("button", name="保存新段落")).to_be_disabled()
+        with page.expect_popup() as popup:
+            page.evaluate("url => { window.open(url, '_blank'); }", base)
+        stale = popup.value
+        try:
+            stale.wait_for_load_state("domcontentloaded")
+            stale.get_by_role("navigation", name="工作台导航").get_by_role("button", name="图书与版本", exact=True).click()
+            stale.locator(".book-card").filter(has_text="雨声").click()
+            stale.locator(".branch-row").first.click()
+            offer = stale.get_by_role("region", name="可恢复的本地草稿")
+            expect(offer).to_contain_text("基于旧版本")
+            expect(offer.get_by_role("button", name="恢复草稿", exact=True)).to_have_count(0)
+            offer.get_by_text("查看并复制草稿文字", exact=True).click()
+            expect(offer.get_by_role("textbox", name="待新增正文")).to_have_value(local_only)
+        finally:
+            stale.close()
         page.get_by_role("button", name="放弃本次修改").click()
         page.get_by_role("button", name="查看当前稿").click()
         expect(page.get_by_label("编辑第 4 块", exact=True)).to_have_value("另一窗口保存的段落。")
@@ -315,6 +346,69 @@ def exercise(page, base, model):
     expect(page.get_by_label("查看修订", exact=True)).to_be_enabled()
     assert not page_errors
 
+    bookmark = head()
+    page.get_by_text("检查点与单块恢复", exact=True).click()
+    page.get_by_label("检查点名称").fill("十三段完稿")
+    clicked_post(page.get_by_role("button", name="保存检查点", exact=True), branch + "/checkpoints")
+    field = page.get_by_label("编辑第 1 块", exact=True)
+    unsaved = bookmark["blocks"][0]["text"] + "\n浏览器恢复的草稿。"
+    field.fill(unsaved)
+    page.wait_for_function("(text) => Object.keys(localStorage).some(key => key.startsWith('yuecang:draft:') && localStorage[key].includes(text))", arg="浏览器恢复的草稿。")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.reload(wait_until="domcontentloaded")
+    navigate("图书与版本")
+    page.locator(".book-card").filter(has_text="雨声").click()
+    page.locator(".branch-row").first.click()
+    field.fill("一段输入后立即删掉的临时文字")
+    field.fill(bookmark["blocks"][0]["text"])
+    page.get_by_role("button", name="恢复草稿", exact=True).click()
+    expect(field).to_have_value(unsaved)
+    page.evaluate("window.dispatchEvent(new Event('pagehide'))")
+    assert page.evaluate("""text => Object.keys(localStorage).filter(
+        key => key.startsWith('yuecang:draft:') && localStorage[key].includes(text)).length
+        """, "浏览器恢复的草稿。") == 2
+    assert head()["id"] == bookmark["id"] and len(payloads) == 2
+    with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == branch + "/edits") as saved:
+        field.press("Control+s")
+    assert saved.value.ok, saved.value.text()
+    expect(page.get_by_role("button", name="恢复草稿", exact=True)).to_have_count(0)
+    with_draft = saved.value.json()["revision_id"]
+    panel = timeline()
+    panel.get_by_role("button", name="查看第 1 块差异", exact=True).click()
+    expect(panel.get_by_label("文字差异")).to_contain_text("浏览器恢复的草稿。")
+    panel.get_by_role("button", name="仅恢复此块", exact=True).click()
+    expect(panel).not_to_be_visible()
+    expect(field).to_have_value(bookmark["blocks"][0]["text"])
+    restored = head()
+    assert restored["parent_id"] == with_draft and len(restored["blocks"]) == 13
+
+    desktop = page.viewport_size
+    page.set_viewport_size({"width": 390, "height": 790})
+    panel = timeline()
+    assert panel.evaluate("el => el.scrollWidth <= window.innerWidth")
+    panel.get_by_role("navigation", name="修订记录").get_by_role("button", name="十三段完稿").click()
+    panel.get_by_role("button", name="恢复整稿", exact=True).click()
+    confirm = panel.get_by_role("button", name="确认恢复整稿")
+    response = client.post(base + branch + "/edits?compact=true",
+        headers={"X-Yuecang-CSRF": get("/api/session")["csrf_token"]},
+        data={"expected_revision_id": restored["id"],
+              "operations": [{"block_id": restored["blocks"][1]["id"], "text": "另一标签页刚保存的正文。"}]})
+    assert response.ok, response.text()
+    expect(confirm).to_be_disabled()
+    expect(panel.get_by_role("alert")).to_contain_text("当前稿已更新")
+    panel.get_by_role("button", name="取消", exact=True).click()
+    panel.get_by_role("button", name="恢复整稿", exact=True).click()
+    clicked_post(confirm, branch + "/select")
+    expect(panel).not_to_be_visible()
+    expect(page.get_by_role("status").filter(has_text="当前稿已保存")).to_be_visible()
+    panel = timeline()
+    expect(panel.get_by_role("navigation", name="修订记录").get_by_role("button", name="恢复整稿")).to_be_visible()
+    expect(panel.get_by_role("navigation", name="修订记录").get_by_role("button", name="恢复历史段落")).to_be_visible()
+    panel.get_by_role("button", name="关闭", exact=True).click()
+    page.set_viewport_size(desktop)
+    assert head()["id"] == bookmark["id"] and not page_errors
+    assert get("/api/revisions/" + response.json()["revision_id"])["blocks"][1]["text"] == "另一标签页刚保存的正文。"
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -327,4 +421,4 @@ if __name__ == "__main__":
             exercise(browser.new_page(), args.base_url.rstrip("/"), provider)
         finally:
             browser.close()
-    print("Passed original writing during a pending HTTP polish, inline acceptance, opt-out and frozen manuscript basis.")
+    print("Passed original writing, inline polish, draft recovery, and revision timeline.")

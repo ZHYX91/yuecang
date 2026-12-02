@@ -550,13 +550,15 @@ class Workbench:
         if not isinstance(operations, list) or not operations:
             raise DomainError("operations", "没有待保存的修改")
         blocks, checked = copy.deepcopy(revision["blocks"]), []
+        by_id = {block["id"]: block for block in blocks}
         # Each operation is anchored to this revision, so a block may be edited only once per transaction.
         touched = set()
         for op in operations:
-            block = next((b for b in blocks if b["id"] == op.get("block_id")), None)
-            if block is None or block["id"] in touched:
+            block_id = op.get("block_id")
+            block = by_id.get(block_id) if isinstance(block_id, str) else None
+            if block is None or block_id in touched:
                 raise DomainError("edit_block", "内容块不存在或一次提交中重复编辑同一块")
-            touched.add(block["id"])
+            touched.add(block_id)
             start, end, text = op.get("start", 0), op.get("end", len(block["text"])), op.get("text", op.get("new_text"))
             if any(type(x) is not int for x in (start, end)) or not isinstance(text, str) or not 0 <= start <= end <= len(block["text"]):
                 raise DomainError("edit_span", "编辑范围或替换内容非法")
@@ -632,8 +634,11 @@ class Workbench:
                 raise DomainError("revision_book", "不能选择另一图书的修订")
             if branch["head_revision_id"] != expected_revision_id:
                 raise DomainError("revision_conflict", "分支已变化", 409)
-            db.execute("UPDATE branches SET head_revision_id=?,version=version+1 WHERE id=?", (revision_id, branch_id))
-            self.project.event(db, "branch.selected", branch_id)
+            if revision_id != expected_revision_id:
+                db.execute("UPDATE branches SET head_revision_id=?,version=version+1 WHERE id=?", (revision_id, branch_id))
+                self.project.event(db, "branch.selected", branch_id, {
+                    "revision_id": revision_id, "previous_revision_id": expected_revision_id,
+                })
         return {"revision_id": revision_id, "branch_id": branch_id}
 
     def finalize(self, revision_id):

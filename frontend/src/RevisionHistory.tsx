@@ -8,14 +8,15 @@ import { useWorkbench } from './store';
 import { textOf, type Block, type RecordData, type Revision, type RevisionFocus } from './types';
 
 type Difference = { before: [number, number]; after: [number, number] };
-type Comparison = {
+export type Comparison = {
+  historical_block_id: string;
   historical_text: string;
   changed: boolean;
   differences: Difference[];
   coarse: boolean;
 };
 
-function HighlightedText({
+export function HighlightedText({
   value,
   changes,
   side,

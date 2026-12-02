@@ -32,6 +32,9 @@ import './editorial.css';
 import { WritingSuggestion, WritingToggle, useWritingSuggestions, type Suggestion } from './WritingAssistant';
 import RevisionAdvanced from './RevisionAdvanced';
 import RevisionHistory from './RevisionHistory';
+import RevisionTimeline from './RevisionTimeline';
+import DraftRecovery from './DraftRecovery';
+import { useManuscriptDraft } from './manuscriptDraft';
 
 export default function RevisionEditor({
   revisionId,
@@ -47,7 +50,6 @@ export default function RevisionEditor({
   onReviewRequest: (id: string) => void;
 }) {
   const { state, run, busy, notify, remember, setHasUnsavedEdits } = useWorkbench();
-  const [edits, setEdits] = useState<Record<string, { original: string; text: string }>>({});
   const [provider, setProvider] = useState('offline');
   const [instruction, setInstruction] = useState(
     '检查错字、OCR 错误和标点。保留原意，不补写缺失内容。',
@@ -65,7 +67,6 @@ export default function RevisionEditor({
   const [suggestionDraft, setSuggestionDraft] = useState<{ item: Suggestion; text: string } | null>(null);
   const [writingConsent, setWritingConsent] = useState<string | null>(null);
   const appended = useRef<{ revision: string; index: number } | null>(null);
-  const [emptyText, setEmptyText] = useState('');
   const [emptySource, setEmptySource] = useState('');
   const emptySelection = selections.find((s) => spanKey(s) === emptySource);
   const [range, setRange] = useState<RevisionFocus | null>(null);
@@ -73,8 +74,11 @@ export default function RevisionEditor({
   const [compareSource, setCompareSource] = useState(false);
   const [readingId, setReadingId] = useState('');
   const fields = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const timelineTrigger = useRef<HTMLButtonElement>(null);
   const reviewForm = useRef<HTMLDivElement>(null);
   const [showReview, setShowReview] = useState(false);
+  const [showTimeline, setShowTimeline] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [branchChoice, setBranchChoice] = useState<{ id: string; revisionId: string } | null>(null);
   const [branchQuery, setBranchQuery] = useState('');
@@ -94,8 +98,6 @@ export default function RevisionEditor({
   const page = Math.floor(offset / manuscriptPageSize);
   const blockAt = (index: number) => blocks[index - offset] || data?.neighbors[index];
   useEffect(() => {
-    setEdits({});
-    setEmptyText('');
     setEmptySource('');
     setRemaining([]);
     setChecked([]);
@@ -105,16 +107,6 @@ export default function RevisionEditor({
     setShowReview(false);
     setJump(null);
   }, [revisionId]);
-  useEffect(() => {
-    const handler = (event: BeforeUnloadEvent) => {
-      if (Object.keys(edits).length || emptyText || advancedDirty || suggestionDraft) {
-        event.preventDefault();
-        event.returnValue = '';
-      }
-    };
-    window.addEventListener('beforeunload', handler);
-    return () => window.removeEventListener('beforeunload', handler);
-  }, [edits, emptyText, advancedDirty, suggestionDraft]);
   const bookId = revision?.book_id;
   const branches = useCollection(
     'branches',
@@ -159,6 +151,8 @@ export default function RevisionEditor({
     selectRevision(id, target);
   };
   const isHead = !!branch && branch.head_revision_id === revisionId;
+  const draft = useManuscriptDraft(branch?.id, revisionId);
+  const { edits, append: emptyText } = draft;
   const config = state.settings.ai || {};
   const consentKey = JSON.stringify([branch?.id, config.endpoint, config.model]);
   const writingEnabled = !!config.configured && writingConsent === consentKey;
@@ -251,6 +245,15 @@ export default function RevisionEditor({
     setHasUnsavedEdits(dirty > 0 || advancedDirty);
     return () => setHasUnsavedEdits(false);
   }, [dirty, advancedDirty, setHasUnsavedEdits]);
+  useEffect(() => {
+    if (!dirty && !advancedDirty) return;
+    const handler = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handler);
+    return () => window.removeEventListener('beforeunload', handler);
+  }, [dirty, advancedDirty]);
   const reportPolish = (result: RecordData) => {
     const status = result.auto_polish?.status;
     if (status === 'queued') notify('已保存，后台正在准备润色。你可以继续写作。');
@@ -261,7 +264,7 @@ export default function RevisionEditor({
     if (status === 'no_paragraphs') notify('已保存。本次修改没有可润色的普通正文段落。');
   };
   const save = async () => {
-    if (!revision || !branch || suggestionDraft) return;
+    if (!revision || !branch || !isHead || busy > 0 || !dirty || suggestionDraft || advancedDirty) return;
     if (emptyText && !textDirty) {
       await applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText });
       return;
@@ -274,7 +277,7 @@ export default function RevisionEditor({
     );
     if (result) {
       reportPolish(result);
-      setEdits({});
+      draft.clear();
       const next = result.revision_id || result.revision?.id || result.id;
       if (next) selectRevision(next);
       else setReloadKey((value) => value + 1);
@@ -288,10 +291,27 @@ export default function RevisionEditor({
     );
     if (result?.revision_id) {
       reportPolish(result);
-      if (addingDraft) appended.current = { revision: result.revision_id, index: total };
+      if (addingDraft) {
+        draft.clear();
+        appended.current = { revision: result.revision_id, index: total };
+      }
       selectRevision(result.revision_id);
     }
     return !!result;
+  };
+  const restoreRevision = async (id: string, expectedHead = branch?.head_revision_id) => {
+    if (!branch || !expectedHead || expectedHead !== branch.head_revision_id ||
+        !!dirty || advancedDirty || busy > 0) return false;
+    const result = await run('已将所选版本设为当前稿。', () =>
+      post(`/api/branches/${branch.id}/select`, {
+        expected_revision_id: expectedHead,
+        revision_id: id,
+      }),
+    );
+    if (!result) return false;
+    if (id === revisionId) setReloadKey(value => value + 1);
+    else selectHistory(id);
+    return true;
   };
   const requestReview = async () => {
     if (!scopeValid || !isHead || dirty || advancedDirty) return;
@@ -338,7 +358,12 @@ export default function RevisionEditor({
   if (error) return <Issues issues={[error]} />;
   if (!revision) return null;
   return (
-    <div className="revision-editor">
+    <div className="revision-editor" onKeyDown={event => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey ||
+          event.key.toLowerCase() !== 's' || event.nativeEvent.isComposing || showTimeline) return;
+      event.preventDefault();
+      if (!event.repeat) void save();
+    }}>
       <div className="editor-heading">
         <div>
           <div className="eyebrow">
@@ -438,6 +463,8 @@ export default function RevisionEditor({
           </select>
         </label>
         <div className="button-group">
+          <button type="button" className="button" ref={timelineTrigger} aria-haspopup="dialog" disabled={!branch}
+            onClick={() => setShowTimeline(true)}>修订时间线</button>
           <button
             className="button"
             disabled={busy > 0 || dirty > 0 || advancedDirty || !isHead}
@@ -463,6 +490,7 @@ export default function RevisionEditor({
           </button>
           <button
             className="button primary"
+            aria-keyshortcuts="Control+S Meta+S"
             disabled={!dirty || !!suggestionDraft || busy > 0 || !isHead || advancedDirty}
             onClick={() => void save()}
           >
@@ -470,6 +498,26 @@ export default function RevisionEditor({
           </button>
         </div>
       </div>
+      {isHead && <div className="writing-status" data-dirty={dirty > 0 || advancedDirty}>
+        <span role="status">{dirty || advancedDirty ? '有未保存的修改' : '当前稿已保存'}</span>
+        {total > 0 && revision.metadata?.writing_mode === 'original' && !textDirty && !suggestionDraft && !advancedDirty &&
+          <button type="button" className="text-button" disabled={busy > 0}
+            onClick={() => composer.current?.focus()}>继续写作</button>}
+      </div>}
+      {branch && showTimeline && <RevisionTimeline key={branch.id} branch={branch} viewing={revisionId}
+        dirty={dirty > 0 || advancedDirty} onNavigate={selectHistory} onRestore={restoreRevision}
+        onClose={() => {
+          setShowTimeline(false);
+          timelineTrigger.current?.focus({ preventScroll: true });
+        }} />}
+      <Issues issues={draft.problem ? [draft.problem] : []} />
+      {isHead && !dirty && !advancedDirty && <DraftRecovery entries={draft.offers} revision={revisionId}
+        busy={busy > 0} discard={draft.discard} restore={entry => {
+          if (!draft.recover(entry)) return;
+          const first = Object.entries(entry.draft.edits).sort((a, b) => a[1].number - b[1].number)[0];
+          if (first) setJump({ blockId: first[0], reading: true });
+          notify('已恢复本地草稿。');
+        }} />}
       {isHead && <WritingToggle config={config} enabled={writingEnabled}
         toggle={on => setWritingConsent(on ? consentKey : null)} />}
       {!isHead && (
@@ -489,15 +537,7 @@ export default function RevisionEditor({
           <button
             className="button small"
             disabled={busy > 0 || !branch || !!dirty || advancedDirty}
-            onClick={async () => {
-              const result = await run('已切换分支当前修订。', () =>
-                post(`/api/branches/${branch!.id}/select`, {
-                  expected_revision_id: branch!.head_revision_id,
-                  revision_id: revisionId,
-                }),
-              );
-              if (result) setReloadKey((value) => value + 1);
-            }}
+            onClick={() => void restoreRevision(revisionId)}
           >
             恢复此修订
           </button>
@@ -509,8 +549,7 @@ export default function RevisionEditor({
           <button
             className="text-button"
             onClick={() => {
-              setEdits({});
-              setEmptyText('');
+              draft.clear();
               setSuggestionDraft(null);
               notify('已放弃本次未保存修改。');
             }}
@@ -667,10 +706,11 @@ export default function RevisionEditor({
         </div>
       )}
       {!total && (isHead || !!emptyText) && (
-        <div className="editorial-operation">
+        <div className="editorial-operation writing-composer">
           <label>
             第一个正文块
-            <textarea readOnly={!isHead || busy > 0 || advancedDirty} value={emptyText} onChange={(e) => setEmptyText(e.target.value)} />
+            <textarea readOnly={!isHead || busy > 0 || advancedDirty} value={emptyText}
+              placeholder="从第一段开始" onChange={event => draft.appendText(event.target.value)} />
           </label>
           <button
             className="button small"
@@ -774,13 +814,10 @@ export default function RevisionEditor({
                 Math.min(15, Math.ceil((edits[block.id]?.text ?? textOf(block)).length / 65)),
               )}
               onChange={(event) => {
-                const value = event.target.value;
-                setEdits((previous) => {
-                  const next = { ...previous };
-                  const text = textareaEdit(previous[block.id]?.text ?? textOf(block), value);
-                  if (text === textOf(block)) delete next[block.id];
-                  else next[block.id] = { original: textOf(block), text };
-                  return next;
+                draft.edit(block.id, {
+                  original: textOf(block),
+                  text: textareaEdit(edits[block.id]?.text ?? textOf(block), event.target.value),
+                  number: offset + index + 1,
                 });
               }}
             />
@@ -831,9 +868,10 @@ export default function RevisionEditor({
       {suggestions.total > 40 && <Pager page={Math.floor(suggestions.offset / 40)} total={suggestions.total}
         size={40} onChange={n => suggestions.setOffset(n * 40)} />}
       {(isHead || !!emptyText) && total > 0 && revision.metadata?.writing_mode === 'original' && (
-        <div className="editorial-operation">
-          <label>写下一段<textarea value={emptyText} readOnly={!isHead || busy > 0 || !!textDirty || !!suggestionDraft || advancedDirty}
-            onChange={event => setEmptyText(event.target.value)} /></label>
+        <div className="editorial-operation writing-composer">
+          <label>写下一段<textarea ref={composer} value={emptyText}
+            readOnly={!isHead || busy > 0 || !!textDirty || !!suggestionDraft || advancedDirty}
+            placeholder="接着写…" onChange={event => draft.appendText(event.target.value)} /></label>
           <button className="button small" disabled={!isHead || !emptyText || busy > 0 || !!textDirty || advancedDirty}
             onClick={() => void save()}>保存新段落</button>
         </div>
