@@ -74,17 +74,24 @@ QUERY_INDEXES = {
     "dispositions_source_block": "CREATE INDEX IF NOT EXISTS dispositions_source_block ON dispositions(source_id,block_id,start)",
 }
 
+ADDITIVE_SCHEMA = {
+    **QUERY_INDEXES,
+    "source_block_indexes": """CREATE TABLE IF NOT EXISTS source_block_indexes(
+        blocks_sha TEXT PRIMARY KEY REFERENCES objects(sha) ON DELETE CASCADE,
+        version INTEGER NOT NULL, file_identity TEXT NOT NULL, payload BLOB NOT NULL, checksum BLOB NOT NULL)""",
+}
 
-def _missing_query_indexes(db):
-    return QUERY_INDEXES.keys() - {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
+
+def _missing_additions(db):
+    return ADDITIVE_SCHEMA.keys() - {row[0] for row in db.execute("SELECT name FROM sqlite_schema")}
 
 
-def _ensure_query_indexes(project, missing):
-    # Index-only changes are additive and leave the v2 backup format intact.
+def _ensure_additions(project, missing):
+    # Optional query structures leave the v2 backup format intact.
     if missing:
         with project.transaction() as db:
             for name in sorted(missing):
-                db.execute(QUERY_INDEXES[name])
+                db.execute(ADDITIVE_SCHEMA[name])
 
 
 def _statements(db, script):
@@ -162,7 +169,7 @@ def _inspect(project):
         try:
             with closing(_readonly_db(project.db_path)) as check:
                 _check_pending_creation(check, marker)
-                missing = _missing_query_indexes(check)
+                missing = _missing_additions(check)
         except sqlite3.DatabaseError as exc:
             raise DomainError("unknown_database", "数据库不是可识别的阅藏书库") from exc
         return marker, SCHEMA_VERSION, missing
@@ -173,7 +180,7 @@ def _inspect(project):
     try:
         with closing(_readonly_db(project.db_path)) as check:
             meta = dict(check.execute("SELECT key,value FROM meta WHERE key IN ('schema_version','project_id','migration_previous_marker')"))
-            missing = _missing_query_indexes(check)
+            missing = _missing_additions(check)
     except sqlite3.DatabaseError as exc:
         raise DomainError("unknown_database", "数据库不是可识别的阅藏书库") from exc
     if not meta.get("project_id") or marker.get("id") != meta["project_id"]:
@@ -195,7 +202,7 @@ def _create(project):
     with project.transaction() as db:
         _statements(db, SCHEMA)
         _statements(db, CATALOG_INDEXES)
-        for statement in QUERY_INDEXES.values():
+        for statement in ADDITIVE_SCHEMA.values():
             db.execute(statement)
         db.executemany("INSERT INTO meta(key,value) VALUES(?,?)", (
             ("schema_version", str(SCHEMA_VERSION)), ("project_id", marker["id"]), ("settings", canonical(settings)),
@@ -230,7 +237,7 @@ def upgrade_database(db, marker):
         raise RuntimeError("Expected a v1 database in a write transaction")
     _statements(db, SCHEMA)
     _statements(db, CATALOG_INDEXES)
-    for statement in QUERY_INDEXES.values():
+    for statement in ADDITIVE_SCHEMA.values():
         db.execute(statement)
     db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
     db.execute("INSERT INTO meta(key,value) VALUES('migration_previous_marker',?)", (canonical(marker),))
@@ -245,7 +252,7 @@ def open_schema(project):
     state = None if intent.exists() else _inspect(project)
     if state and state[0]["schema_version"] == state[1] == SCHEMA_VERSION:
         _ensure_directories(project.root)
-        _ensure_query_indexes(project, state[2])
+        _ensure_additions(project, state[2])
         return
     with _maintenance_lock(project.root):
         # Another opener may have completed the upgrade since the initial read.
@@ -259,11 +266,11 @@ def open_schema(project):
             if _json(intent) != marker or version != SCHEMA_VERSION:
                 raise DomainError("unknown_database", "新书库初始化凭据与数据库不符")
             _finish_creation(project, marker)
-            _ensure_query_indexes(project, missing)
+            _ensure_additions(project, missing)
             return
         if version == 1:
             _upgrade_v1(project, marker)
         else:
-            _ensure_query_indexes(project, missing)
+            _ensure_additions(project, missing)
         if marker["schema_version"] != SCHEMA_VERSION:
             _replace_marker(project.root, dict(marker, schema_version=SCHEMA_VERSION))

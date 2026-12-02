@@ -3,15 +3,21 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 
-async function load(name) {
-  const source = await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8');
+const moduleUrl = (script) =>
+  `data:text/javascript;base64,${Buffer.from(script).toString('base64')}#${crypto.randomUUID()}`;
+
+async function compile(name, imports = {}) {
+  let source = await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8');
+  for (const [specifier, url] of Object.entries(imports)) {
+    source = source.replace(`'${specifier}'`, JSON.stringify(url));
+  }
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   });
-  return import(
-    `data:text/javascript;base64,${Buffer.from(compiled.outputText).toString('base64')}#${crypto.randomUUID()}`
-  );
+  return moduleUrl(compiled.outputText);
 }
+
+const load = async (name) => import(await compile(name));
 
 test('browser UTF-16 selections become Python code-point coordinates', async () => {
   const { codePointOffset, characterLength, payloadSpan, spanKey } = await load('types.ts');
@@ -110,34 +116,63 @@ test('derived source display is distinct while the original filename and format 
   assert.deepEqual(derived, saved);
 });
 
-test('alignment choices preserve source identity and Unicode ranges and reject unknown or invalid spans', async () => {
-  const { sourceSpansToSelections, payloadSpan } = await load('types.ts');
-  const sources = [
-    {
-      source: { id: 's1', name: '合成来源.txt' },
-      blocks: [{ id: 'b1', type: 'paragraph', text: '甲😀乙𝄞丙' }],
-    },
-  ];
-  const selected = sourceSpansToSelections(
-    [{ source_id: 's1', block_id: 'b1', start: 1, end: 4 }],
-    sources,
+test('bounded source excerpts preserve the full provenance range and split large preview batches', async () => {
+  const mockApi = moduleUrl(`
+    export const requests = [];
+    export async function api(path, init) {
+      const body = JSON.parse(init.body);
+      requests.push({ path, method: init.method, body, signal: init.signal });
+      return { spans: body.spans.map((span) => ({
+        ...span,
+        preview_end: span.preview_start + body.preview_limit,
+        source_name: '合成来源.txt',
+        source_metadata: { derived_from: 'original', recovery_options: { encoding: 'utf-8' } },
+        type: 'paragraph',
+        text: '😀'.repeat(body.preview_limit),
+      })) };
+    }
+  `);
+  const types = await compile('types.ts');
+  const { payloadSpan } = await import(types);
+  const { requests } = await import(mockApi);
+  const {
+    readSourceSpans,
+    sourcePreviewLength,
+    sourceSelectionPreviewLength,
+    sourceSpanSelection,
+  } = await import(await compile('sourceSpans.ts', { './api': mockApi, './types': types }));
+  const bounds = { source_id: '12345678-derived', start: 5, end: 9000, preview_start: 91 };
+  const spans = Array.from({ length: 65 }, (_, index) => ({
+    ...bounds,
+    block_id: `b${index}`,
+    edition_ranges: [{ edition_id: 'e1', start: 1, end: 3 }],
+  }));
+  const signal = new AbortController().signal;
+  const previews = await readSourceSpans(spans, { signal, previewLimit: sourcePreviewLength });
+  assert.deepEqual(
+    requests.map(({ body }) => body.spans.length),
+    [64, 1],
   );
-  assert.equal(selected[0].text, '😀乙𝄞');
-  assert.deepEqual(payloadSpan(selected[0]), { source_id: 's1', block_id: 'b1', start: 1, end: 4 });
-  assert.throws(
-    () =>
-      sourceSpansToSelections([{ source_id: 'other', block_id: 'b1', start: 0, end: 1 }], sources),
-    /无法读取/,
+  for (const request of requests) {
+    assert.equal(request.path, '/api/source-spans/preview');
+    assert.equal(request.method, 'POST');
+    assert.equal(request.signal, signal);
+    assert.equal(request.body.preview_limit, 4096);
+  }
+  assert.deepEqual(requests[0].body.spans[0], { ...bounds, block_id: 'b0' });
+  assert.deepEqual(
+    previews.map(({ block_id }) => block_id),
+    spans.map(({ block_id }) => block_id),
   );
-  assert.throws(
-    () => sourceSpansToSelections([{ source_id: 's1', block_id: 'b1', start: 0, end: 6 }], sources),
-    /不完整/,
-  );
-  assert.throws(
-    () =>
-      sourceSpansToSelections([{ source_id: 's1', block_id: 'b1', start: -1, end: 1 }], sources),
-    /不完整/,
-  );
+  const selection = sourceSpanSelection(previews[0]);
+  assert.equal(selection.text, '😀'.repeat(sourceSelectionPreviewLength));
+  assert.match(selection.source_name, /重新解码 · utf-8 · 12345678/);
+  assert.deepEqual(payloadSpan(selection), {
+    source_id: bounds.source_id,
+    block_id: 'b0',
+    start: 5,
+    end: 9000,
+  });
 });
 
 test('job recovery distinguishes pause, failure and explicitly acknowledged external retry', async () => {
@@ -297,42 +332,52 @@ test('editorial ranges round trip through textarea-normalized CRLF and supplemen
   assert.equal(joinPreview('打开\r\n', '\n房门。', ''), '打开房门。');
 });
 
-
 test('chapter board progress and filters stay bounded and searchable', async () => {
   const { chapterProgress, chapterMatches } = await load('editorial.ts');
   const chapters = [
-    { id: 'a', title: '第一章 开篇', status: 'complete', reviewed_blocks: 8, block_ids: Array(8).fill({}) },
-    { id: 'b', title: '第二章 风景', status: 'stale', reviewed_blocks: 2, block_ids: Array(5).fill({}) },
+    {
+      id: 'a',
+      title: '第一章 开篇',
+      status: 'complete',
+      reviewed_blocks: 8,
+      block_ids: Array(8).fill({}),
+    },
+    {
+      id: 'b',
+      title: '第二章 风景',
+      status: 'stale',
+      reviewed_blocks: 2,
+      block_ids: Array(5).fill({}),
+    },
     { id: 'c', title: '第三章 结尾', status: 'waiting', reviewed_blocks: 0, block_ids: [] },
-    { id: 'd', title: '第四章 附录', status: 'unreviewed', reviewed_blocks: 99, block_ids: Array(4).fill({}) },
+    {
+      id: 'd',
+      title: '第四章 附录',
+      status: 'unreviewed',
+      reviewed_blocks: 99,
+      block_ids: Array(4).fill({}),
+    },
   ];
   assert.deepEqual(chapterProgress(chapters[0]), { total: 8, reviewed: 8, percent: 100 });
   assert.deepEqual(chapterProgress(chapters[1]), { total: 5, reviewed: 2, percent: 40 });
   assert.deepEqual(chapterProgress(chapters[2]), { total: 0, reviewed: 0, percent: 0 });
   assert.deepEqual(chapterProgress(chapters[3]), { total: 4, reviewed: 4, percent: 100 });
-  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'attention')).map((item) => item.id), ['b']);
-  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'waiting')).map((item) => item.id), ['c']);
-  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'unreviewed', '附录')).map((item) => item.id), ['d']);
-  assert.deepEqual(chapters.filter((item) => chapterMatches(item, 'complete', '风景')), []);
-});
-
-test('search pages keep exact Unicode coordinates, case variants and literal metacharacters', async () => {
-  const { findTextPage } = await load('textSearch.ts');
-  const options = { query: 'cat', regex: false, caseSensitive: false, wholeWord: true };
-  const blocks = [{ id: 'b', number: 2, text: '😀cat CAT catfish c.t / 北京，上海。' }];
-  const hits = findTextPage(blocks, options, 0).matches;
-  assert.deepEqual(hits.map(({ start, end, old_text }) => [start, end, old_text]),
-    [[1, 4, 'cat'], [5, 8, 'CAT']]);
-  assert.equal(findTextPage(blocks, { ...options, query: '北京' }, 0).count, 1);
-  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', wholeWord: false }, 0).count, 1);
-  assert.equal(findTextPage(blocks, { ...options, query: 'c.t', regex: true }, 0).count, 3);
-  assert.equal(findTextPage(blocks, { ...options, caseSensitive: true }, 0).count, 1);
-  const many = [{ id: 'b', number: 2, text: '😀ab'.repeat(45) }];
-  const next = findTextPage(many, { ...options, query: 'ab', wholeWord: false }, 1);
-  assert.equal(next.count, 45);
-  assert.deepEqual(next.matches.map(h => h.start), [121, 124, 127, 130, 133]);
-  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '^' }, 0), /空字符串/);
-  assert.throws(() => findTextPage(many, { ...options, regex: true, query: '[' }, 0), SyntaxError);
+  assert.deepEqual(
+    chapters.filter((item) => chapterMatches(item, 'attention')).map((item) => item.id),
+    ['b'],
+  );
+  assert.deepEqual(
+    chapters.filter((item) => chapterMatches(item, 'waiting')).map((item) => item.id),
+    ['c'],
+  );
+  assert.deepEqual(
+    chapters.filter((item) => chapterMatches(item, 'unreviewed', '附录')).map((item) => item.id),
+    ['d'],
+  );
+  assert.deepEqual(
+    chapters.filter((item) => chapterMatches(item, 'complete', '风景')),
+    [],
+  );
 });
 
 test('shortcut preferences preserve scoped choices and reject conflicting or reserved keys', async () => {
@@ -343,7 +388,15 @@ test('shortcut preferences preserve scoped choices and reject conflicting or res
   assert.equal(shortcutAction(prefs, { key: 'v' }), 'accept');
   assert.equal(shortcutAction(prefs, { key: 'r' }), undefined);
   assert.equal(shortcutAction({ ...prefs, enabled: false }, { key: 'v' }), undefined);
-  for (const guard of ['repeat', 'isComposing', 'defaultPrevented', 'altKey', 'ctrlKey', 'shiftKey', 'metaKey']) {
+  for (const guard of [
+    'repeat',
+    'isComposing',
+    'defaultPrevented',
+    'altKey',
+    'ctrlKey',
+    'shiftKey',
+    'metaKey',
+  ]) {
     assert.equal(shortcutAction(prefs, { key: 'v', [guard]: true }), undefined);
   }
   assert.equal(shortcutAction(prefs, { key: 'v', keyCode: 229 }), undefined);
@@ -355,15 +408,39 @@ test('shortcut preferences preserve scoped choices and reject conflicting or res
 });
 
 test('numbered and named capture replacements expand against each exact hit', async () => {
-  const { findTextPage, expandReplacement } = await load('textSearch.ts');
-  const options = { query: '(?<name>甲|乙)([0-9]+)(丙)?', regex: true, caseSensitive: true, wholeWord: false };
-  const [first, second] = findTextPage([{id:'a',text:'😀甲12 乙3丙',number:1}], options, 0).matches;
-  assert.equal(first.start, 1);
-  assert.equal(expandReplacement('$2/$<name>/$3/$$/$&',first,100), '12/甲//$/' + first.old_text);
-  assert.equal(expandReplacement('$2/$<name>/$3',second,100), '3/乙/丙');
-  assert.throws(() => expandReplacement('$4',first,100), /找不到捕获组/);
-  assert.throws(() => expandReplacement('$<missing>',first,100), /找不到捕获组/);
-  assert.throws(() => expandReplacement('$&$&',first,3), /预览太大/);
+  const { expandReplacement } = await load('textSearch.ts');
+  const first = {
+    block_id: 'a',
+    number: 1,
+    start: 1,
+    end: 4,
+    old_text: '甲12',
+    before: '😀',
+    after: ' 乙3丙',
+    captures: ['甲', '12', null],
+    named: { name: '甲', suffix: null },
+  };
+  const second = {
+    block_id: 'a',
+    number: 1,
+    start: 5,
+    end: 8,
+    old_text: '乙3丙',
+    before: '😀甲12 ',
+    after: '',
+    captures: ['乙', '3', '丙'],
+    named: { name: '乙', suffix: '丙' },
+  };
+  assert.equal(expandReplacement('$2/$<name>/$3/$$/$&', first, 100), '12/甲//$/' + first.old_text);
+  assert.equal(expandReplacement('$<suffix>', first, 100), '');
+  assert.equal(expandReplacement('$2/$<name>/$3', second, 100), '3/乙/丙');
+  assert.throws(() => expandReplacement('$4', first, 100), /找不到捕获组/);
+  assert.throws(() => expandReplacement('$<missing>', first, 100), /找不到捕获组/);
+  assert.throws(() => expandReplacement('$&$&', first, 3), /预览太大/);
+  assert.throws(
+    () => expandReplacement('$1', { ...first, capturesOmitted: true }, 100),
+    /捕获内容过长/,
+  );
 });
 
 test('workspace GET renews a shared expired session once and writes are never replayed', async (t) => {
@@ -432,38 +509,73 @@ test('permanently closed event feeds resume from the synced cursor; failures and
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSED = 2;
-    constructor(url) { this.url = url; this.readyState = Stream.CONNECTING; streams.push(this); }
-    close() { this.readyState = Stream.CLOSED; }
+    constructor(url) {
+      this.url = url;
+      this.readyState = Stream.CONNECTING;
+      streams.push(this);
+    }
+    close() {
+      this.readyState = Stream.CLOSED;
+    }
   }
   const keys = ['EventSource', 'window', 'document'];
   const originals = keys.map((k) => Object.getOwnPropertyDescriptor(globalThis, k));
-  t.after(() => keys.forEach((k, i) => {
-    if (originals[i]) Object.defineProperty(globalThis, k, originals[i]);
-    else delete globalThis[k];
-  }));
+  t.after(() =>
+    keys.forEach((k, i) => {
+      if (originals[i]) Object.defineProperty(globalThis, k, originals[i]);
+      else delete globalThis[k];
+    }),
+  );
   let poll, tick, ready;
   globalThis.EventSource = Stream;
   globalThis.window = {
-    setInterval(run) { poll = run; return 1; }, setTimeout(run) { tick = run; return 2; },
-    clearInterval() {}, clearTimeout() {},
+    setInterval(run) {
+      poll = run;
+      return 1;
+    },
+    setTimeout(run) {
+      tick = run;
+      return 2;
+    },
+    clearInterval() {},
+    clearTimeout() {},
   };
-  globalThis.document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  };
   const { watchWorkspace } = await load('api.ts');
-  const stop = watchWorkspace(12, () => new Promise((resolve) => { ready = resolve; }), () => false);
+  const stop = watchWorkspace(
+    12,
+    () =>
+      new Promise((resolve) => {
+        ready = resolve;
+      }),
+    () => false,
+  );
   assert.equal(streams[0].url, '/api/events?after=12');
   poll();
   let pending = tick();
-  ready(15); await pending;
-  assert.equal(streams.length, 1);  // CONNECTING has its own native retry.
+  ready(15);
+  await pending;
+  assert.equal(streams.length, 1); // CONNECTING has its own native retry.
   streams[0].close();
-  poll(); pending = tick();
-  ready(undefined); await pending;
+  poll();
+  pending = tick();
+  ready(undefined);
+  await pending;
   assert.equal(streams.length, 1);
-  poll(); pending = tick();
-  ready(19); await pending;
+  poll();
+  pending = tick();
+  ready(19);
+  await pending;
   assert.equal(streams[1].url, '/api/events?after=19');
   streams[1].close();
-  poll(); pending = tick();
-  stop(); ready(21); await pending;
+  poll();
+  pending = tick();
+  stop();
+  ready(21);
+  await pending;
   assert.equal(streams.length, 2);
 });

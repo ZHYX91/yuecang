@@ -13,9 +13,14 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from threading import Lock
 
-from .service import unpack
+from .rows import unpack
 from .structure import is_plain_paragraph
 from yuecang.storage.project import DomainError
+
+
+def document_identity(file, sha):
+    stat = os.fstat(file.fileno())
+    return sha, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass
@@ -27,7 +32,7 @@ class DocumentIndex:
     hashes: bytearray
 
     @classmethod
-    def build(cls, file, sha):
+    def build(cls, file, sha, *, on_block=None):
         index = cls(array("Q"), array("Q"), {}, [], bytearray())
         checksum = hashlib.sha256()
         utf8 = codecs.getincrementaldecoder("utf-8")()
@@ -87,10 +92,14 @@ class DocumentIndex:
                 index.starts.append(byte_offset)
                 index.lengths.append(len(encoded))
                 index.hashes.extend(hashlib.sha256(encoded).digest())
+                if on_block is not None:
+                    on_block(block)
                 cursor, byte_offset = end, byte_offset + len(encoded)
                 del block, encoded
             if buffer[cursor + 1:].strip(" \t\r\n") or utf8.getstate()[0]:
                 raise ValueError("unexpected data after manuscript")
+        except DomainError:
+            raise
         except (ValueError, KeyError, TypeError) as exc:
             raise DomainError("corrupt_object", "内容对象中的块数据损坏") from exc
         for raw in iter(lambda: file.read(chunk_size), b""):
@@ -118,8 +127,7 @@ class RevisionPages:
         self.lock = Lock()
 
     def index(self, file, sha):
-        stat = os.fstat(file.fileno())
-        key = (sha, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        key = document_identity(file, sha)
         with self.lock:
             found = self.cache.get(key)
             if found is not None:
@@ -211,8 +219,3 @@ class RevisionPages:
                         if len(matches) == 12:
                             break
         return {"selected": selected, "matches": matches}
-
-    def search_text(self, revision_id):
-        revision = self.wb.revision(revision_id, summary=True)
-        blocks = self.wb.project.read_json(revision["document_sha"])
-        return [{"id": b["id"], "type": b["type"], "text": b["text"]} for b in blocks]

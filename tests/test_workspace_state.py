@@ -50,3 +50,21 @@ def test_cursor_updates_only_affected_collections_and_recovers_from_unknown_even
         assert set(state(settings["event_id"])["versions"]) == SCOPES
         assert set(state(1000)["versions"]) == SCOPES
         assert client.get("/api/workspace-state", params={"after": -1}).status_code == 400
+
+
+def test_source_lists_omit_suggested_block_ids(tmp_path):
+    app = create_app(tmp_path / "project", start_worker=False)
+    wb = app.state.workbench
+    original = tmp_path / "来源.txt"
+    original.write_text("第一段。\n\n第二段。", encoding="utf-8")
+    sid = wb.import_file(original)["source_id"]
+    source = wb.source(sid)
+    assert source["metadata"]["suggested_segments"][0]["block_ids"]
+    with TestClient(app) as client:
+        client.get("/api/session")
+        catalog = wb.list_page("sources", search=source["metadata"]["title"])["items"][0]
+        shared = client.get("/api/workspace-state").json()["sources"][0]
+        assert catalog == shared
+        assert shared["id"] == sid and shared["block_count"] == 2
+        assert shared["metadata"]["title"] == source["metadata"]["title"]
+        assert "suggested_segments" not in shared["metadata"]

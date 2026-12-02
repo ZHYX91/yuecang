@@ -1,12 +1,10 @@
-import { useMemo, useRef, useState } from 'react';
-import { useSearchText } from './revisionPages';
-import { post } from './api';
+import { useEffect, useMemo, useState } from 'react';
+import { api, post } from './api';
 import { Issues } from './components';
 import { useWorkbench } from './store';
-import type { SearchInput, SearchRequest, SearchResponse } from './textSearch.worker';
 import { useVisibleEffect } from './visibility';
-import { expandReplacement, hitsPerPage, type SearchHit, type SearchOptions } from './textSearch';
-import { textOf, type Revision } from './types';
+import { expandReplacement, hitsPerPage, type SearchHit, type SearchPage } from './textSearch';
+import type { Revision } from './types';
 
 interface Props {
   enabled: boolean;
@@ -20,9 +18,13 @@ interface Props {
 }
 
 const matchKey = (hit: SearchHit) => hit.block_id + ':' + hit.start;
-const initial: SearchOptions = { query: '', regex: false, caseSensitive: true, wholeWord: false };
+const initial = { query: '', regex: false, case_sensitive: true, whole_word: false };
 const checkedBlocks = 'checked-blocks';
-type Search = SearchOptions & { scope: string; blockIds?: string[] };
+const chaptersPerPage = 40;
+type Search = typeof initial & { block_ids?: string[]; chapter_id?: string };
+type Chapter = { id: string; index: number; title: string };
+type ChapterPage = { items: Chapter[]; total: number; next_offset: number | null };
+type SearchRequest = { search: Search; page: number; attempt: number };
 
 export default function RevisionSearch({
   revision,
@@ -35,134 +37,117 @@ export default function RevisionSearch({
   onLocate,
 }: Props) {
   const { run } = useWorkbench();
-  const manuscript = useSearchText(revision.id, enabled);
+  const endpoint = `/api/revisions/${encodeURIComponent(revision.id)}`;
   const [options, setOptions] = useState(initial);
-  const [scope, setScope] = useState('');
+  const [scope, setScope] = useState<Chapter | typeof checkedBlocks | ''>('');
+  const chapter = typeof scope === 'object' ? scope : undefined;
+  const [chapterOffset, setChapterOffset] = useState(0);
+  const [chapterAttempt, setChapterAttempt] = useState(0);
+  const [loadedChapters, setLoadedChapters] = useState<{ offset: number; data: ChapterPage }>();
+  const [chapterFailure, setChapterFailure] = useState<{
+    offset: number;
+    attempt: number;
+    message: string;
+  }>();
+  const chapters = loadedChapters?.offset === chapterOffset ? loadedChapters.data : undefined;
+  const chapterError =
+    chapterFailure?.offset === chapterOffset && chapterFailure.attempt === chapterAttempt
+      ? chapterFailure.message
+      : undefined;
+  useVisibleEffect(() => {
+    if (!enabled || chapters || chapterError) return;
+    const controller = new AbortController();
+    void api<ChapterPage>(
+      `${endpoint}/search-chapters?offset=${chapterOffset}&limit=${chaptersPerPage}`,
+      { signal: controller.signal },
+    )
+      .then((data) => {
+        if (!controller.signal.aborted) setLoadedChapters({ offset: chapterOffset, data });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted)
+          setChapterFailure({
+            offset: chapterOffset,
+            attempt: chapterAttempt,
+            message: error.message,
+          });
+      });
+    return () => controller.abort();
+  }, [enabled, endpoint, chapters, chapterError, chapterOffset, chapterAttempt]);
+
   const [submitted, setSearch] = useState<Search | null>(null);
-  const search =
-    submitted?.scope === checkedBlocks && submitted.blockIds !== selectedBlockIds
-      ? null
-      : submitted;
-  const [page, setPage] = useState(0);
-  const pageToRead = useRef(0);
-  const searchWorker = useRef<{ search: Search; request: (page: number) => void } | undefined>(
-    undefined,
-  );
-  const [found, setFound] = useState<(SearchResponse & { search: Search }) | null>(null);
+  const selectedBlocksChanged = useMemo(() => {
+    if (!submitted?.block_ids) return false;
+    const selected = new Set(selectedBlockIds);
+    return (
+      selected.size !== submitted.block_ids.length ||
+      submitted.block_ids.some((id) => !selected.has(id))
+    );
+  }, [submitted, selectedBlockIds]);
+  const search = selectedBlocksChanged ? null : submitted;
+  const [{ page, attempt }, readPage] = useState({ page: 0, attempt: 0 });
+  const [found, setFound] = useState<(SearchRequest & { result: SearchPage }) | null>(null);
+  const [failure, setFailure] = useState<(SearchRequest & { message: string }) | null>(null);
   const [replacement, setReplacement] = useState('');
   const [useCaptures, setUseCaptures] = useState(false);
   const [checked, setChecked] = useState<Map<string, SearchHit>>(new Map());
-  const chapters = useMemo(
-    () =>
-      (manuscript.blocks || []).flatMap((block, index) =>
-        index === 0 || block.type === 'heading'
-          ? [
-              {
-                id: block.id,
-                index,
-                title:
-                  block.type === 'heading'
-                    ? textOf(block)
-                        .trim()
-                        .split(/[\r\n]/, 1)[0]
-                        .slice(0, 120) || '正文'
-                    : '正文',
-              },
-            ]
-          : [],
-      ),
-    [manuscript.blocks],
-  );
-  useVisibleEffect(() => {
-    if (!enabled || !search || !manuscript.blocks) return;
-    const all = manuscript.blocks;
-    let start = 0;
-    let end = all.length;
-    if (search.scope && search.scope !== checkedBlocks) {
-      const chapter = chapters.findIndex((c) => c.id === search.scope);
-      if (chapter < 0) return;
-      start = chapters[chapter].index;
-      end = chapters[chapter + 1]?.index ?? end;
+  useEffect(() => {
+    if (selectedBlocksChanged) {
+      setSearch(null);
+      setChecked(new Map());
     }
-    let worker: Worker;
-    try {
-      worker = new Worker(new URL('./textSearch.worker.ts', import.meta.url), { type: 'module' });
-    } catch {
-      setFound({ search, page: pageToRead.current, error: '无法启动查找，请重新搜索。' });
-      return;
-    }
-    let timer = 0;
-    let currentPage = pageToRead.current;
-    let active = true;
-    const stop = () => {
-      if (!active) return;
-      active = false;
-      window.clearTimeout(timer);
-      worker.terminate();
-      if (searchWorker.current?.search === search) searchWorker.current = undefined;
-    };
-    const fail = (error: string) => {
-      if (!active) return;
-      stop();
-      setFound({ search, page: currentPage, error });
-    };
-    worker.onmessage = (event: MessageEvent<SearchResponse>) => {
-      if (!active || event.data.page !== currentPage) return;
-      window.clearTimeout(timer);
-      if (event.data.error) stop();
-      setFound({ search, ...event.data });
-    };
-    worker.onerror = () => fail('无法运行查找，请重新搜索。');
-    const request = (nextPage: number, input?: SearchInput) => {
-      currentPage = nextPage;
-      window.clearTimeout(timer);
-      // Termination stops a RegExp call that cannot yield.
-      timer = window.setTimeout(
-        () => fail('查找超时，已停止。请缩小章节范围或简化表达式。'),
-        search.regex ? 3000 : 30000,
-      );
-      const message: SearchRequest = { page: nextPage, input };
-      try {
-        worker.postMessage(message);
-      } catch {
-        fail('无法传递查找正文，请缩小查找范围后重试。');
-      }
-    };
-    searchWorker.current = { search, request };
-    const only = search.blockIds && new Set(search.blockIds);
-    request(currentPage, {
-      blocks: all
-        .slice(start, end)
-        .flatMap((b, i) =>
-          !only || only.has(b.id) ? [{ id: b.id, text: textOf(b), number: start + i + 1 }] : [],
-        ),
-      options: {
-        query: search.query,
-        regex: search.regex,
-        caseSensitive: search.caseSensitive,
-        wholeWord: search.wholeWord,
-      },
-    });
-    return stop;
-  }, [enabled, search, manuscript.blocks, chapters]);
+  }, [selectedBlocksChanged]);
 
-  const setOption = (patch: Partial<SearchOptions>) => {
-    setOptions({ ...options, ...patch });
+  const lastResponse = found?.search === search ? found : null;
+  const result =
+    lastResponse?.page === page && lastResponse.attempt === attempt
+      ? lastResponse.result
+      : undefined;
+  const error =
+    failure?.search === search && failure.page === page && failure.attempt === attempt
+      ? failure.message
+      : undefined;
+  useVisibleEffect(() => {
+    if (!enabled || !search || result || error) return;
+    const controller = new AbortController();
+    void api<SearchPage>(`${endpoint}/search`, {
+      method: 'POST',
+      body: JSON.stringify({ ...search, offset: page * hitsPerPage, limit: hitsPerPage }),
+      signal: controller.signal,
+    })
+      .then((data) => {
+        if (!controller.signal.aborted) setFound({ search, page, attempt, result: data });
+      })
+      .catch((failure) => {
+        if (!controller.signal.aborted)
+          setFailure({ search, page, attempt, message: failure.message });
+      });
+    return () => controller.abort();
+  }, [enabled, endpoint, search, page, attempt, result, error]);
+
+  const clearResults = () => {
     setSearch(null);
     setChecked(new Map());
   };
-  const lastResponse = found?.search === search ? found : null;
-  const response = lastResponse?.page === page ? lastResponse : null;
-  const result = response?.result;
-  const error = response?.error;
-  const count = lastResponse?.result?.count ?? 0;
-  const showPage = (nextPage: number) => {
-    const worker = searchWorker.current;
-    if (!worker || worker.search !== search) return;
-    pageToRead.current = nextPage;
-    setPage(nextPage);
-    worker.request(nextPage);
+  const setOption = (patch: Partial<typeof initial>) => {
+    setOptions({ ...options, ...patch });
+    clearResults();
   };
+  const count = lastResponse?.result.count ?? 0;
+  const canFind = !!options.query && (scope !== checkedBlocks || selectedBlockIds.length > 0);
+  const visibleChapters = chapters?.items ?? [];
+  const selectedChapterOnAnotherPage =
+    chapter && !visibleChapters.some((item) => item.id === chapter.id);
+  const chapterTotal = loadedChapters?.data.total ?? 0;
+  const showChapterPage = (offset: number) => {
+    setChapterFailure(undefined);
+    setChapterOffset(offset);
+  };
+  const showResultPage = (page: number) => {
+    setFailure(null);
+    readPage({ page, attempt: 0 });
+  };
+
   const toggle = (hits: SearchHit[], on: boolean) =>
     setChecked((previous) => {
       const next = new Map(previous);
@@ -198,8 +183,9 @@ export default function RevisionSearch({
           ),
     [checked, preview],
   );
+  const canApply = !!result && !disabled && isHead && changes.length > 0 && changes.length <= 2000;
   const apply = async () => {
-    if (preview.error || !changes.length) return;
+    if (!canApply) return;
     const updated = await run('已将勾选的替换保存为一次新修订。', () =>
       post(`/api/branches/${branchId}/replace-matches?compact=true`, {
         expected_revision_id: revision.id,
@@ -218,32 +204,17 @@ export default function RevisionSearch({
 
   return (
     <>
-      {manuscript.loading && <p role="status">正在读取已保存的正文…</p>}
-      {manuscript.error && (
-        <>
-          <Issues issues={[manuscript.error]} />
-          <button type="button" className="button small" onClick={manuscript.retry}>
-            重新读取正文
-          </button>
-        </>
-      )}
       <form
         className="find-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (
-            !options.query ||
-            !manuscript.blocks ||
-            (scope === checkedBlocks && !selectedBlockIds.length)
-          )
-            return;
+          if (!canFind) return;
           setChecked(new Map());
-          pageToRead.current = 0;
-          setPage(0);
+          showResultPage(0);
           setSearch({
             ...options,
-            scope,
-            blockIds: scope === checkedBlocks ? selectedBlockIds : undefined,
+            ...(scope === checkedBlocks && { block_ids: [...selectedBlockIds] }),
+            ...(chapter && { chapter_id: chapter.id }),
           });
         }}
       >
@@ -258,18 +229,22 @@ export default function RevisionSearch({
         <label>
           查找范围
           <select
-            value={scope}
+            value={chapter?.id ?? (scope === checkedBlocks ? checkedBlocks : '')}
             onChange={(e) => {
-              setScope(e.target.value);
-              setSearch(null);
-              setChecked(new Map());
+              const value = e.target.value;
+              setScope(
+                visibleChapters.find((item) => item.id === value) ??
+                  (value === checkedBlocks ? checkedBlocks : ''),
+              );
+              clearResults();
             }}
           >
             <option value="">全稿</option>
             <option value={checkedBlocks} disabled={!selectedBlockIds.length}>
               勾选的块（{selectedBlockIds.length}）
             </option>
-            {chapters.map((c) => (
+            {selectedChapterOnAnotherPage && <option value={chapter.id}>{chapter.title}</option>}
+            {visibleChapters.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.title}
               </option>
@@ -287,35 +262,78 @@ export default function RevisionSearch({
         <label className="inline-check">
           <input
             type="checkbox"
-            checked={options.caseSensitive}
-            onChange={(e) => setOption({ caseSensitive: e.target.checked })}
+            checked={options.case_sensitive}
+            onChange={(e) => setOption({ case_sensitive: e.target.checked })}
           />
           区分大小写
         </label>
         <label className="inline-check">
           <input
             type="checkbox"
-            checked={options.wholeWord}
-            onChange={(e) => setOption({ wholeWord: e.target.checked })}
+            checked={options.whole_word}
+            onChange={(e) => setOption({ whole_word: e.target.checked })}
           />
           全词匹配
         </label>
-        <button
-          className="button"
-          disabled={
-            !options.query ||
-            !manuscript.blocks ||
-            (scope === checkedBlocks && !selectedBlockIds.length)
-          }
-        >
+        <button className="button" disabled={!canFind}>
           {scope === checkedBlocks ? '查找勾选块' : scope ? '查找本章' : '查找全稿'}
         </button>
       </form>
       <p id="revision-search-help" className="field-help">
         在此修订已保存的正文中查找。
       </p>
+      {enabled && !chapters && !chapterError && <p role="status">正在读取章节范围…</p>}
+      {chapterError && (
+        <>
+          <Issues issues={[chapterError]} />
+          <button
+            type="button"
+            className="button small"
+            onClick={() => setChapterAttempt(chapterAttempt + 1)}
+          >
+            重试读取章节范围
+          </button>
+        </>
+      )}
+      {chapterTotal > chaptersPerPage && (
+        <div className="button-group" role="group" aria-label="查找范围章节分页">
+          <button
+            type="button"
+            className="button small"
+            disabled={chapterOffset === 0 || (!chapters && !chapterError)}
+            onClick={() => showChapterPage(chapterOffset - chaptersPerPage)}
+          >
+            上一批章节
+          </button>
+          <span aria-live="polite">
+            第 {Math.floor(chapterOffset / chaptersPerPage) + 1} /{' '}
+            {Math.ceil(chapterTotal / chaptersPerPage)} 批
+          </span>
+          <button
+            type="button"
+            className="button small"
+            disabled={chapters?.next_offset == null}
+            onClick={() => {
+              if (chapters?.next_offset != null) showChapterPage(chapters.next_offset);
+            }}
+          >
+            下一批章节
+          </button>
+        </div>
+      )}
       {search && !result && !error && <p role="status">正在查找…</p>}
-      {error && <Issues issues={[error]} />}
+      {error && (
+        <>
+          <Issues issues={[error]} />
+          <button
+            type="button"
+            className="button small"
+            onClick={() => readPage({ page, attempt: attempt + 1 })}
+          >
+            重试查找
+          </button>
+        </>
+      )}
       {search && result && (
         <>
           <p aria-live="polite">
@@ -401,9 +419,8 @@ export default function RevisionSearch({
           <button
             type="button"
             className="button small"
-            disabled={!page}
-            aria-disabled={!result || undefined}
-            onClick={() => result && showPage(page - 1)}
+            disabled={!page || (!result && !error)}
+            onClick={() => showResultPage(page - 1)}
           >
             上一页
           </button>
@@ -413,16 +430,15 @@ export default function RevisionSearch({
           <button
             type="button"
             className="button small"
-            disabled={(page + 1) * hitsPerPage >= count}
-            aria-disabled={!result || undefined}
-            onClick={() => result && showPage(page + 1)}
+            disabled={(page + 1) * hitsPerPage >= count || !result}
+            onClick={() => showResultPage(page + 1)}
           >
             下一页
           </button>
           <button
             type="button"
             className="button primary"
-            disabled={!result || disabled || !isHead || !changes.length || changes.length > 2000}
+            disabled={!canApply}
             onClick={() => void apply()}
           >
             替换已勾选的 {changes.length} 处

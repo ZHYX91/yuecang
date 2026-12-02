@@ -12,6 +12,8 @@ from yuecang.jobs import JobQueue, process_reservation_owner
 from yuecang.storage.project import DomainError, Project, canonical, digest, linked, uid
 
 from .rows import unpack
+from .source_block_index import SourceBlockIndexes, freeze_source_blocks
+from .source_preview import SourcePreview
 
 
 FINGERPRINT_LIMIT = 512
@@ -20,6 +22,8 @@ FINGERPRINT_LIMIT = 512
 class SourceLibrary:
     def __init__(self, project: Project):
         self.project = project
+        self.indexes = SourceBlockIndexes(project)
+        self.preview = SourcePreview(project, self.indexes)
 
     def source(self, source_id, *, include_dispositions=True):
         row = unpack(self.project.row("sources", source_id))
@@ -121,7 +125,9 @@ class SourceLibrary:
                     resource["sha256"] = sha
             if len({b["id"] for b in blocks}) != len(blocks):
                 raise DomainError("extract_contract", "内容块标识重复")
-            blocks_sha = self.project.put_json(blocks, "extraction", owner=owner)
+            payload, block_index = freeze_source_blocks(blocks)
+            blocks_sha = self.project.put_bytes(payload, "extraction", owner=owner)
+            del payload
             source_id = uid()
             metadata = dict(result.metadata)
             metadata["title"] = result.title or Path(name).stem
@@ -143,6 +149,7 @@ class SourceLibrary:
                 db.execute("INSERT INTO imports VALUES(?,?,?,?)", (uid(), source_id, name, time.time()))
                 self.project.ref(db, "source", source_id, asset, "original")
                 self.project.ref(db, "source", source_id, blocks_sha, "extraction")
+                self.indexes.publish(db, blocks_sha, block_index)
                 for sha in set(stored_resources.values()):
                     self.project.ref(db, "source", source_id, sha, "resource")
                 db.executemany("INSERT INTO dispositions VALUES(?,?,?,?,?,?,?)",
@@ -174,7 +181,7 @@ class SourceLibrary:
 
     def text_preview(self, source_id, *, encoding="auto", repair="none"):
         from yuecang.core.encoding import preview, MAX_RECOVERY_BYTES
-        source = self.source(source_id, include_dispositions=False)
+        source = self.preview.summary(source_id)
         if Path(source["name"]).suffix.lower() not in {".txt", ".md", ".markdown"}:
             raise DomainError("encoding_format", "编码恢复仅适用于 TXT / Markdown")
         path = self.project.object_path(source["asset_sha"])
@@ -193,7 +200,18 @@ class SourceLibrary:
             current_text = repair_text(decode(raw, source["metadata"]["encoding"])[0],
                                        source["metadata"]["text_recovery"]["repair"])[0]
         else:
-            current_text = "".join(b["text"] for b in source["blocks"])
+            checksum = hashlib.sha256()
+            parts, size = [], 0
+            with self.preview.open(source) as (file, index):
+                for number in range(len(index) if index is not None else 0):
+                    text = index.block(file, number)["text"]
+                    checksum.update(text.encode())
+                    if size < 8000:
+                        part = text[:8000 - size]
+                        parts.append(part)
+                        size += len(part)
+            result.update(original_preview="".join(parts), changed=result["text_sha256"] != checksum.hexdigest())
+            return {**result, "source_id": source_id, "expected_blocks_sha": source["blocks_sha"]}
         result["original_preview"] = current_text[:8000]
         result["changed"] = result["text_sha256"] != hashlib.sha256(current_text.encode()).hexdigest()
         return {**result, "source_id": source_id, "expected_blocks_sha": source["blocks_sha"]}

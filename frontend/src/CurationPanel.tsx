@@ -1,13 +1,17 @@
-import { useVisibleEffect } from './visibility';
 import { useMemo, useState } from 'react';
-import { api, post } from './api';
+import { post } from './api';
 import { useTargetRows } from './AssignmentTarget';
 import { Issues, JsonDetails, Pager, shortId, usePagination } from './components';
 import { usePlanJob } from './planJob';
 import PlanHistory from './PlanHistory';
-import { SourceResource } from './SourcePanel';
+import {
+  SourceRangeContent,
+  SourceRangeReadStatus,
+  useSourceRangePreviews,
+} from './SourceRangeContent';
+import { sourceSpanName, type SourceRange } from './sourceSpans';
 import { useWorkbench } from './store';
-import { nameOf, textOf, type RecordData } from './types';
+import { nameOf, spanKey, type RecordData } from './types';
 
 const planPath = '/api/curation-plans';
 const rowLabels: Record<string, string> = {
@@ -34,82 +38,48 @@ const reasonLabels: Record<string, string> = {
 function PlanRanges({
   spans,
   editionLabel,
-  sourceCache,
 }: {
-  spans: RecordData[];
+  spans: (SourceRange & { edition_ranges?: RecordData[] })[];
   editionLabel: (id: string) => string;
-  sourceCache: Map<string, RecordData>;
 }) {
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState<RecordData[]>();
-  const [error, setError] = useState('');
-  useVisibleEffect(() => {
-    if (!open || data) return;
-    const controller = new AbortController();
-    const sourceIds = [...new Set(spans.map((span) => span.source_id))];
-    void Promise.all(
-      sourceIds.map(async (id) => {
-        const cached = sourceCache.get(id);
-        if (cached) return cached;
-        const source = await api(`/api/sources/${id}`, { signal: controller.signal });
-        sourceCache.set(id, source);
-        return source;
-      }),
-    )
-      .then((sources) => {
-        if (!controller.signal.aborted) setData(sources);
-      })
-      .catch((error) => {
-        if (!controller.signal.aborted) setError(error.message);
-      });
-    return () => controller.abort();
-  }, [data, open, sourceCache, spans]);
+  const { page, setPage, size } = usePagination(spans, 8);
+  const visible = useMemo(() => spans.slice(page * size, (page + 1) * size), [spans, page, size]);
+  const { previews, error, retry } = useSourceRangePreviews(visible, open);
 
   return (
     <details onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>查看原文区间与资源</summary>
-      {spans.map((span) => {
-        const source = data?.find((item) => item.id === span.source_id);
-        const block = source?.blocks?.find((item: RecordData) => item.id === span.block_id);
-        const text = block && Array.from(textOf(block)).slice(span.start, span.end).join('');
-        return (
-          <div
-            className="alignment-ranges"
-            key={`${span.source_id}:${span.block_id}:${span.start}:${span.end}`}
-          >
-            <small>
-              {source ? nameOf(source) : `来源 ${shortId(span.source_id)}`} · 块{' '}
-              {shortId(span.block_id)} · 字符 {span.start}–{span.end}
-            </small>
-            {!!span.edition_ranges?.length && (
-              <p className="field-help">
-                {span.edition_ranges
-                  .map(
-                    (range: RecordData) =>
-                      `${editionLabel(range.edition_id)} · 字符 ${range.start}–${range.end}`,
-                  )
-                  .join('；')}
-              </p>
-            )}
-            {block && (
-              <>
-                <pre>{text || '（无文字）'}</pre>
-                {(block.resources || [])
-                  .filter((resource: RecordData) => resource.sha256)
-                  .map((resource: RecordData, index: number) => (
-                    <SourceResource
-                      key={`${resource.sha256}:${index}`}
-                      sourceId={span.source_id}
-                      resource={resource}
-                    />
-                  ))}
-              </>
-            )}
-          </div>
-        );
-      })}
-      {open && !data && !error && <p role="status">正在读取原文…</p>}
-      {error && <Issues issues={[error]} />}
+      {open && (
+        <>
+          {!previews && <SourceRangeReadStatus {...{ error, retry }} />}
+          {visible.map((span, index) => {
+            const preview = previews?.[index];
+            return (
+              <div className="alignment-ranges" key={spanKey(span)}>
+                <small>
+                  {preview ? sourceSpanName(preview) : `来源 ${shortId(span.source_id)}`} · 块{' '}
+                  {shortId(span.block_id)} · 字符 {span.start}–{span.end}
+                </small>
+                {!!span.edition_ranges?.length && (
+                  <p className="field-help">
+                    {span.edition_ranges
+                      .map(
+                        (range: RecordData) =>
+                          `${editionLabel(range.edition_id)} · 字符 ${range.start}–${range.end}`,
+                      )
+                      .join('；')}
+                  </p>
+                )}
+                {preview && <SourceRangeContent preview={preview} />}
+              </div>
+            );
+          })}
+          {spans.length > size && (
+            <Pager page={page} total={spans.length} size={size} onChange={setPage} />
+          )}
+        </>
+      )}
     </details>
   );
 }
@@ -136,7 +106,6 @@ export default function CurationPanel({
   const [historical, setHistorical] = useState<RecordData>();
   const job = usePlanJob(jobId, planPath, pollAttempt);
   const plan = historical || job.plan;
-  const sourceCache = useMemo(() => new Map<string, RecordData>(), [plan?.id]);
   const pending = ['queued', 'running', 'paused'].includes(job.status);
   const sources = useTargetRows(
     'sources',
@@ -412,11 +381,7 @@ export default function CurationPanel({
                       )}
                       {option.preview && <pre>{option.preview}</pre>}
                       {!!option.spans.length && (
-                        <PlanRanges
-                          spans={option.spans}
-                          editionLabel={editionLabel}
-                          sourceCache={sourceCache}
-                        />
+                        <PlanRanges spans={option.spans} editionLabel={editionLabel} />
                       )}
                     </div>
                   );

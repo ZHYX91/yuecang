@@ -1,9 +1,21 @@
-import { useState } from 'react';
-import { api, post } from './api';
+import { useMemo, useRef, useState } from 'react';
+import { post } from './api';
 import { Empty, Issues, Pager, shortId, usePagination } from './components';
-import { SourceResource } from './SourcePanel';
+import {
+  SourceRangeContent,
+  SourceRangeReadStatus,
+  useSourceRangePreviews,
+} from './SourceRangeContent';
+import {
+  readSourceSpans,
+  sourceSelectionPreviewLength,
+  sourceSpanSelection,
+  type SourceRange,
+  type SourceRangePreview,
+} from './sourceSpans';
 import { useWorkbench } from './store';
-import { sourceSpansToSelections, type Block, type RecordData, type SelectedSpan } from './types';
+import { spanKey, type SelectedSpan } from './types';
+import { useVisibleEffect } from './visibility';
 
 const kindLabels: Record<string, string> = {
   exact_duplicate: '相同文字',
@@ -13,55 +25,147 @@ const kindLabels: Record<string, string> = {
   ambiguous: '对齐关系待确认',
 };
 
-type AlignedSide = { selections: SelectedSpan[]; resources: Map<string, RecordData[]> };
-type AlignmentRow = {
+const rangesPerSide = 3;
+const sides = ['left', 'right'] as const;
+type Side = (typeof sides)[number];
+const sideLabels: Record<Side, string> = { left: '左侧', right: '右侧' };
+
+interface AlignmentRow {
   id: string;
   kind: string;
   reasons: string[];
-  left: AlignedSide;
-  right: AlignedSide;
-};
+  left: SourceRange[];
+  right: SourceRange[];
+}
 
-function AlignmentSide({
-  side,
-  label,
+interface AlignmentReport {
+  rows: AlignmentRow[];
+  incomplete: boolean;
+}
+
+function AlignmentResults({
+  rows,
   busy,
   add,
 }: {
-  side: AlignedSide;
-  label: string;
+  rows: AlignmentRow[];
   busy: boolean;
   add: (spans: SelectedSpan[]) => void;
 }) {
+  const [pages, setPages] = useState<Record<string, number>>({});
+  const requested = useMemo(
+    () =>
+      rows.flatMap((row) =>
+        sides.flatMap((side) => {
+          const offset = (pages[row.id + side] || 0) * rangesPerSide;
+          return row[side].slice(offset, offset + rangesPerSide);
+        }),
+      ),
+    [rows, pages],
+  );
+  const { previews, error, retry } = useSourceRangePreviews(requested);
+  const byRange = new Map(previews?.map((preview) => [spanKey(preview), preview]));
+  const selection = useRef<AbortController | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selectionError, setSelectionError] = useState('');
+
+  useVisibleEffect(() => {
+    setSelecting(false);
+    return () => {
+      selection.current?.abort();
+      selection.current = null;
+    };
+  }, []);
+
+  const adopt = async (ranges: SourceRange[]) => {
+    if (selection.current) return;
+    setSelectionError('');
+    const missing = ranges.filter((range) => !byRange.has(spanKey(range)));
+    if (!missing.length) {
+      add(ranges.map((range) => sourceSpanSelection(byRange.get(spanKey(range))!)));
+      return;
+    }
+    const controller = new AbortController();
+    selection.current = controller;
+    setSelecting(true);
+    try {
+      const loaded = await readSourceSpans(missing, {
+        signal: controller.signal,
+        previewLimit: sourceSelectionPreviewLength,
+      });
+      if (controller.signal.aborted) return;
+      const selected = new Map<string, SourceRangePreview>(byRange);
+      for (const preview of loaded) selected.set(spanKey(preview), preview);
+      add(ranges.map((range) => sourceSpanSelection(selected.get(spanKey(range))!)));
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setSelectionError(error instanceof Error ? error.message : '无法读取待采用的原文范围。');
+    } finally {
+      if (!controller.signal.aborted) {
+        selection.current = null;
+        setSelecting(false);
+      }
+    }
+  };
+
   return (
     <>
-      <small>
-        {label}已归属范围 · {side.selections.length} 段
-      </small>
-      <div className="alignment-ranges">
-        {side.selections.map((span) => (
-          <div key={`${span.block_id}:${span.start}:${span.end}`}>
-            <small>
-              块 {shortId(span.block_id)} · 字符 {span.start}–{span.end}
-            </small>
-            <pre>{span.text || '（无文字）'}</pre>
-            {side.resources.get(span.block_id)?.map((resource, index) => (
-              <SourceResource
-                key={`${resource.sha256}:${index}`}
-                sourceId={span.source_id}
-                resource={resource}
-              />
-            ))}
+      {requested.length > 0 && !previews && <SourceRangeReadStatus {...{ error, retry }} />}
+      {selecting && <p role="status">正在读取待采用的原文范围…</p>}
+      <Issues issues={selectionError ? [selectionError] : []} />
+      {rows.map((row) => (
+        <article className="difference-card" key={row.id}>
+          <div className="block-heading">
+            <strong>{kindLabels[row.kind] || row.kind}</strong>
+            <span>{(row.reasons || []).join('；')}</span>
           </div>
-        ))}
-      </div>
-      <button
-        className="button small"
-        disabled={busy || !side.selections.length}
-        onClick={() => add(side.selections)}
-      >
-        采用{label}范围
-      </button>
+          <div className="diff-grid">
+            {sides.map((side) => {
+              const id = row.id + side;
+              const label = sideLabels[side];
+              const ranges = row[side];
+              const page = pages[id] || 0;
+              const offset = page * rangesPerSide;
+              return (
+                <div className={side === 'left' ? 'diff-before' : 'diff-after'} key={side}>
+                  <small>
+                    {label}已归属范围 · {ranges.length} 段
+                  </small>
+                  <div className="alignment-ranges">
+                    {ranges.slice(offset, offset + rangesPerSide).map((range) => {
+                      const key = spanKey(range);
+                      const preview = byRange.get(key);
+                      return (
+                        <div key={key}>
+                          <small>
+                            块 {shortId(range.block_id)} · 字符 {range.start}–{range.end}
+                          </small>
+                          {preview && <SourceRangeContent preview={preview} />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {ranges.length > rangesPerSide && (
+                    <Pager
+                      page={page}
+                      total={ranges.length}
+                      size={rangesPerSide}
+                      onChange={(next) => setPages((previous) => ({ ...previous, [id]: next }))}
+                    />
+                  )}
+                  <button
+                    className="button small"
+                    disabled={busy || selecting || !ranges.length || !previews}
+                    onClick={() => void adopt(ranges)}
+                  >
+                    采用{label}范围
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </article>
+      ))}
     </>
   );
 }
@@ -80,39 +184,23 @@ export default function SourceAlignment({
   add: (spans: SelectedSpan[]) => void;
 }) {
   const { run, busy } = useWorkbench();
-  const [report, setReport] = useState<{ rows: AlignmentRow[]; incomplete: boolean } | null>(null);
-  const pagination = usePagination(report?.rows || [], 10);
+  const [report, setReport] = useState<AlignmentReport | null>(null);
+  const { page, setPage, size } = usePagination(report?.rows || [], 10);
+  const visible = useMemo(
+    () => report?.rows.slice(page * size, (page + 1) * size) || [],
+    [report, page, size],
+  );
   const align = async () => {
     setReport(null);
-    pagination.setPage(0);
-    const result = await run('', async () => {
-      const aligned = await post('/api/alignment', {
+    setPage(0);
+    const result = await run('', () =>
+      post<AlignmentReport>('/api/alignment', {
         book_id: bookId,
         edition_id: editionId,
         left_source_id: leftId,
         right_source_id: rightId,
-      });
-      if (!aligned.rows.length) return { rows: [], incomplete: aligned.incomplete };
-      const [left, right] = await Promise.all([
-        api(`/api/sources/${leftId}`),
-        api(`/api/sources/${rightId}`),
-      ]);
-      const leftResources = resourcesByBlock(left.blocks);
-      const rightResources = resourcesByBlock(right.blocks);
-      return {
-        incomplete: aligned.incomplete,
-        rows: aligned.rows.map((row: RecordData) => ({
-          id: row.id,
-          kind: row.kind,
-          reasons: row.reasons,
-          left: { selections: sourceSpansToSelections(row.left, [left]), resources: leftResources },
-          right: {
-            selections: sourceSpansToSelections(row.right, [right]),
-            resources: rightResources,
-          },
-        })),
-      };
-    });
+      }),
+    );
     if (result) setReport(result);
   };
   return (
@@ -140,44 +228,15 @@ export default function SourceAlignment({
           {report.incomplete && (
             <Issues issues={['本次对齐达到处理上限，未覆盖的范围须另行核对。']} />
           )}
-          {pagination.visible.map((row) => (
-            <article className="difference-card" key={row.id}>
-              <div className="block-heading">
-                <strong>{kindLabels[row.kind] || row.kind}</strong>
-                <span>{(row.reasons || []).join('；')}</span>
-              </div>
-              <div className="diff-grid">
-                <div className="diff-before">
-                  <AlignmentSide side={row.left} label="左侧" busy={busy > 0} add={add} />
-                </div>
-                <div className="diff-after">
-                  <AlignmentSide side={row.right} label="右侧" busy={busy > 0} add={add} />
-                </div>
-              </div>
-            </article>
-          ))}
-          {!report.rows?.length && (
+          <AlignmentResults rows={visible} busy={busy > 0} add={add} />
+          {!report.rows.length && (
             <Empty title="暂无可对齐的已归属范围">
               <p>先将两份来源中的相关片段归属到相同图书和版本，再重试。</p>
             </Empty>
           )}
-          <Pager
-            page={pagination.page}
-            total={report.rows?.length || 0}
-            size={pagination.size}
-            onChange={pagination.setPage}
-          />
+          <Pager page={page} total={report.rows.length} size={size} onChange={setPage} />
         </>
       )}
     </section>
-  );
-}
-
-function resourcesByBlock(blocks: Block[]): Map<string, RecordData[]> {
-  return new Map(
-    blocks.flatMap((block) => {
-      const resources = (block.resources || []).filter((resource: RecordData) => resource.sha256);
-      return resources.length ? [[block.id, resources] as const] : [];
-    }),
   );
 }

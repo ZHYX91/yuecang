@@ -4,6 +4,10 @@ from yuecang.storage.project import DomainError
 from .rows import unpack
 
 
+SOURCE_LIST_COLUMNS = """id, asset_sha, name, status, blocks_sha, block_count,
+    json_remove(metadata, '$.suggested_segments') AS metadata, issues, parser, created"""
+
+
 def state(project):
     out = {}
     with project.connect() as db:
@@ -78,10 +82,11 @@ def list_page(project, table, *, offset=0, limit=100, search="", source_id=None,
             conditions.append(f"{field}=?")
             args.append(value)
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    columns = SOURCE_LIST_COLUMNS if table == "sources" else "*"
     with project.connect() as db:
         db.execute("BEGIN")
         total = db.execute(f"SELECT count(*) FROM {table}{where}", args).fetchone()[0]
-        rows = db.execute(f"SELECT * FROM {table}{where} ORDER BY rowid DESC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+        rows = db.execute(f"SELECT {columns} FROM {table}{where} ORDER BY rowid DESC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
     items = [unpack(r) for r in rows]
     for r in items:
         r.pop("token", None)
