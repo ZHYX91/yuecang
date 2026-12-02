@@ -335,6 +335,7 @@ def main():
                 assert cold["id"] not in {item["id"] for item in snapshot["sources"]}
                 assert book["id"] not in {item["id"] for item in snapshot["books"]}
                 assert book["edition_id"] not in {item["id"] for item in snapshot["editions"]}
+                nav("来源与导入")
                 page.reload()
                 page.get_by_placeholder("查找文件").fill("冷启动来源")
                 expect(source_row(cold)).to_be_visible()
