@@ -52,7 +52,7 @@ def main():
                 job_id = response.json()["jobs"][0]["id"]
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
-                    job = next(j for j in get("/api/state")["jobs"] if j["id"] == job_id)
+                    job = get(f"/api/jobs/{job_id}")
                     if job["state"] == "succeeded":
                         return get("/api/sources/" + job["result"]["source_id"])
                     assert job["state"] not in {"failed", "cancelled", "needs_attention"}, job
@@ -136,16 +136,22 @@ def main():
 
             open_book(long_book)
             page.get_by_role("button", name="AI 校订", exact=True).click()
-            page.get_by_role("button", name="创建审阅请求", exact=True).click()
+            revision_id = long_draft["revision_id"]
+            with page.expect_response(lambda response: response.request.method == "POST" and
+                                      response.url.endswith(f"/api/revisions/{revision_id}/review")) as created:
+                page.get_by_role("button", name="创建审阅请求", exact=True).click()
+            assert created.value.ok, created.value.text()
             expect(page.get_by_role("heading", name="离线审阅", exact=True)).to_be_visible()
             request_id = page.get_by_label("审阅请求", exact=True).input_value()
             request = get("/api/review-requests/" + request_id)
             count = request["payload"]["batch"]["count"]
             assert count > 1
             expect(page.get_by_text(f"共 {count} 片 · 当前第 1 片", exact=True)).to_be_visible()
-            ids = [r["id"] for r in get("/api/state")["review_requests"] if r["revision_id"] == long_draft["revision_id"]]
-            assert len(ids) == count
-            last = next(get("/api/review-requests/" + i) for i in ids if get("/api/review-requests/" + i)["payload"]["batch"]["index"] == count)
+            ids = created.value.json()["request_ids"]
+            assert len(ids) == count and ids[0] == request_id
+            assert get(f"/api/review_requests?search={revision_id}&limit=1")["total"] == count
+            last = get(f"/api/review-requests/{ids[-1]}")
+            assert last["revision_id"] == revision_id and last["payload"]["batch"]["index"] == count
             page.get_by_label("审阅请求", exact=True).select_option(last["id"])
             expect(page.get_by_text(f"共 {count} 片 · 当前第 {count} 片", exact=True)).to_be_visible()
             page.get_by_text("本片范围（原始块的 Unicode 码点）", exact=True).click()

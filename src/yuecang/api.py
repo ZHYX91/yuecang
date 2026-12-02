@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import multiprocessing
 import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -18,6 +17,7 @@ from yuecang.http_api.library import library_router
 from yuecang.http_api.operations import operations_router
 from yuecang.http_api.uploads import uploads_router
 from yuecang.storage.project import DomainError, digest
+from yuecang.worker import WorkerCoordinator
 
 
 def is_local_host(host):
@@ -39,40 +39,20 @@ def create_app(project_root, *, start_worker=True):
     @contextlib.asynccontextmanager
     async def lifespan(app):
         app.state.stopping = False
-        process = stop_writer = None
-        if start_worker:
-            from yuecang.worker import worker_main
-            context = multiprocessing.get_context("spawn")
-            # EOF is a stop signal even if a process exits abruptly. Unlike
-            # Event.set(), closing this endpoint cannot wait for a dead waiter.
-            stop_reader, stop_writer = context.Pipe(duplex=False)
-            process = context.Process(target=worker_main, args=(str(project.root), stop_reader))
-            try:
-                process.start()
-            except BaseException:
-                stop_writer.close()
-                raise
-            finally:
-                stop_reader.close()
+        worker = app.state.worker = WorkerCoordinator(project.root, enabled=start_worker)
         try:
+            if start_worker:
+                worker.start()
             yield
         finally:
             app.state.stopping = True
-            if stop_writer is not None:
-                stop_writer.close()
-                await asyncio.to_thread(process.join, 4)
-                if process.is_alive():
-                    process.terminate()
-                    await asyncio.to_thread(process.join, 3)
-                if process.is_alive():
-                    process.kill()
-                    await asyncio.to_thread(process.join, 2)
-                if not process.is_alive():
-                    process.close()
+            if start_worker:
+                await asyncio.to_thread(worker.close)
 
     app = FastAPI(title="阅藏", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.workbench = wb
     app.state.stopping = False
+    app.state.worker = WorkerCoordinator(project.root, enabled=start_worker)
 
     @app.exception_handler(DomainError)
     async def domain_error(request, exc):

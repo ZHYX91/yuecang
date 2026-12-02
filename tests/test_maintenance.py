@@ -1,4 +1,5 @@
 from contextlib import closing
+import errno
 import gc
 import json
 import os
@@ -7,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from yuecang.storage.project import DomainError, Project, canonical, digest, uid
@@ -101,6 +103,13 @@ class MaintenanceTests(unittest.TestCase):
         report = {"destination": str(exported), "output_path": str(exported / "book.md"), "manifest_path": str(exported / "manifest.json")}
         with self.project.transaction() as db:
             db.execute("INSERT INTO exports VALUES(?,?,?,?,?,?)", (export_id, revision, "markdown", "exports/" + export_id, canonical(report), time.time()))
+        large_export = exported / "other-resource.bin"
+        large_export.write_bytes(b"test" * 2**20)
+        floor = self.project.settings()["storage"]["minimum_free_bytes"]
+        with patch.object(m.shutil, "disk_usage", return_value=SimpleNamespace(free=floor + 2**21)):
+            self.assert_code("disk_space", lambda: m.backup_project(self.project))
+        self.assertEqual(list((self.project.root / "backups").iterdir()), [])
+        large_export.unlink()
         snapshot = m.backup_project(self.project)
         restored = self.root / "restored"
         m.restore_project(snapshot["path"], restored)
@@ -115,7 +124,16 @@ class MaintenanceTests(unittest.TestCase):
     def test_snapshot_uses_database_snapshot_not_later_live_references(self):
         self.source("before snapshot")
         copy = m._copy_verified
+        check_space = m._check_backup_space
+        made_preflight_write = False
         injected = False
+
+        def add_source_during_preflight(*args):
+            nonlocal made_preflight_write
+            if not made_preflight_write:
+                made_preflight_write = True
+                self.source("arrived after the space estimate pinned the database")
+            return check_space(*args)
 
         def add_source_after_snapshot(*args, **kwargs):
             nonlocal injected
@@ -124,12 +142,13 @@ class MaintenanceTests(unittest.TestCase):
                 self.source("arrived after database snapshot")
             return copy(*args, **kwargs)
 
-        with patch.object(m, "_copy_verified", side_effect=add_source_after_snapshot):
+        with (patch.object(m, "_check_backup_space", side_effect=add_source_during_preflight),
+              patch.object(m, "_copy_verified", side_effect=add_source_after_snapshot)):
             report = m.backup_project(self.project)
         with closing(m._readonly_db(Path(report["path"]) / "library.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
         with closing(self.project.connect()) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 3)
         m.verify_snapshot(report["path"])
 
     def test_restore_pauses_active_jobs_and_drops_stale_reservations(self):
@@ -198,6 +217,44 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(m, "_copy_verified", side_effect=OSError("synthetic disk failure")), self.assertRaises(OSError):
             m.backup_project(self.project, destination)
         self.assertFalse(destination.exists())
+        self.assertTrue(m.verify_project(self.project)["ok"])
+
+    def test_backup_checks_destination_before_writing_snapshot(self):
+        self.source()
+        destination = self.root / "external-target" / "snapshot"
+        destination.parent.mkdir()
+        self.project.reserve("concurrent", 2**21, "test")
+
+        def disk_usage(path):
+            self.assertEqual(path, destination.parent)
+            self.assertFalse(list(path.glob(".yuecang-snapshot-*/library.sqlite3")))
+            return SimpleNamespace(free=self.project.settings()["storage"]["minimum_free_bytes"] + 2**21)
+
+        with (patch.object(m.shutil, "disk_usage", side_effect=disk_usage),
+              patch.object(m, "_copy_verified") as copy, self.assertRaises(DomainError) as raised):
+            m.backup_project(self.project, destination)
+
+        self.assertEqual((raised.exception.code, raised.exception.status), ("disk_space", 507))
+        self.assertGreater(raised.exception.details["required_bytes"], raised.exception.details["free_bytes"])
+        copy.assert_not_called()
+        self.assertEqual(list(destination.parent.iterdir()), [])
+        self.assertTrue(m.verify_project(self.project)["ok"])
+
+    def test_backup_is_durable_output_and_can_exceed_temporary_budget(self):
+        self.source()
+        self.project.save_settings({"storage": {"temporary_bytes": 1}})
+        report = m.backup_project(self.project)
+        self.assertGreater(report["bytes"], 1)
+        self.assertEqual(m.verify_snapshot(report["path"])["project_id"], report["project_id"])
+
+    def test_backup_maps_a_late_volume_full_error_and_removes_staging(self):
+        self.source()
+        sqlite_full = sqlite3.OperationalError("synthetic full SQLite destination")
+        sqlite_full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        for error in (OSError(errno.ENOSPC, "synthetic full volume"), sqlite_full):
+            with self.subTest(error=error), patch.object(m, "_copy_verified", side_effect=error):
+                self.assert_code("disk_space", lambda: m.backup_project(self.project))
+                self.assertEqual(list((self.project.root / "backups").iterdir()), [])
         self.assertTrue(m.verify_project(self.project)["ok"])
 
     def test_verify_detects_missing_reference_and_corrupted_object(self):
@@ -280,21 +337,58 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(self.project.object_path(durable).exists())
         self.assertTrue(self.project.object_path(failed_body).exists())
 
+    def test_cache_hashes_once_while_sqlite_accepts_writes(self):
+        sha = self.cache(self.job())
+        original = m._file_hash
+        hashed = []
+
+        def independent_write(path):
+            hashed.append(path.name)
+            with self.project.transaction() as db:
+                db.execute("INSERT INTO meta VALUES('cache_test_write','1')")
+            return original(path)
+
+        with patch.object(m, "_file_hash", side_effect=independent_write):
+            result = m.cleanup_cache(self.project, apply=True)
+        self.assertEqual(hashed, [sha])
+        self.assertEqual(result["deleted_objects"], 1)
+        self.assertEqual(self.project.meta("cache_test_write"), "1")
+
+    def test_cache_rechecks_protection_after_hashing(self):
+        job = self.job()
+        sha = self.cache(job)
+        original = m._file_hash
+
+        def protect(path):
+            checksum = original(path)
+            with self.project.transaction() as db:
+                self.project.ref(db, "pin", "manual", sha, "keep")
+            return checksum
+
+        with patch.object(m, "_file_hash", side_effect=protect):
+            self.assert_code("cache_drift", lambda: m.cleanup_cache(self.project, apply=True))
+        with self.project.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM object_refs WHERE sha=?", (sha,)).fetchone()[0], 2)
+        self.assertEqual(self.project.object_path(sha).read_bytes(), b"rebuildable cache")
+
     def test_cache_failure_after_metadata_commit_is_resumable_without_dangling_refs(self):
         job = self.job()
         cache = self.cache(job)
         original = m._idle
         calls = 0
 
-        def fail_second(db):
+        def fail_before_unlink(db):
             nonlocal calls
             calls += 1
-            if calls == 2:
+            if calls == 3:
                 raise DomainError("active_jobs", "simulated newly queued job", 409)
             return original(db)
 
-        with patch.object(m, "_idle", side_effect=fail_second):
+        with patch.object(m, "_idle", side_effect=fail_before_unlink):
             self.assert_code("active_jobs", lambda: m.cleanup_cache(self.project, apply=True))
+        with self.project.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM objects WHERE sha=?", (cache,)).fetchone())
+            self.assertEqual([item["sha"] for item in m._pending(db)], [cache])
         self.assertTrue(self.project.object_path(cache).exists())
         self.assertTrue(m.verify_project(self.project)["ok"])
         result = m.cleanup_cache(self.project, apply=True)
@@ -307,14 +401,14 @@ class MaintenanceTests(unittest.TestCase):
         original = m._idle
         calls = 0
 
-        def fail_second(db):
+        def fail_before_unlink(db):
             nonlocal calls
             calls += 1
-            if calls == 2:
+            if calls == 3:
                 raise DomainError("active_jobs", "simulated race", 409)
             return original(db)
 
-        with patch.object(m, "_idle", side_effect=fail_second):
+        with patch.object(m, "_idle", side_effect=fail_before_unlink):
             self.assert_code("active_jobs", lambda: m.cleanup_cache(self.project, apply=True))
         self.assertEqual(self.project.put_bytes(b"rebuildable cache", "content"), sha)
         with self.project.transaction() as db:
@@ -345,6 +439,60 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(expired.exists())
         self.assertTrue(recent.exists())
         self.assertTrue(unregistered.exists())
+
+    def test_temporary_cleanup_preserves_entries_added_after_inventory(self):
+        expired = self.project.root / "tmp" / "owned"
+        expired.mkdir()
+        child = expired / "old.txt"
+        child.write_text("temporary")
+        token = m.register_temporary(self.project, expired, self.job())
+        old = time.time() - 2 * 86400
+        for path in (expired, child):
+            os.utime(path, (old, old))
+        original = m._inventory_temporary
+        added = expired / "new.txt"
+
+        def inventory(*args, **kwargs):
+            result = original(*args, **kwargs)
+            with self.project.transaction() as db:
+                db.execute("INSERT INTO meta VALUES('temp_test_write','1')")
+            added.write_text("new work")
+            return result
+
+        with patch.object(m, "_inventory_temporary", side_effect=inventory), self.assertRaises(OSError):
+            m.cleanup_cache(self.project, apply=True)
+        self.assertEqual(added.read_text(), "new work")
+        self.assertIsNotNone(self.project.meta(m.TMP_PREFIX + token))
+        self.assertEqual(m.cleanup_cache(self.project, apply=True)["deleted_temporary"], 0)
+
+    def test_interrupted_temporary_cleanup_restarts_without_waiting_retention(self):
+        expired = self.project.root / "tmp" / "owned"
+        expired.mkdir()
+        children = [expired / str(i) for i in range(3)]
+        for child in children:
+            child.write_text("temporary")
+        token = m.register_temporary(self.project, expired, self.job())
+        old = time.time() - 2 * 86400
+        for path in (expired, *children):
+            os.utime(path, (old, old))
+        original = m._unlink_temporary
+        calls = 0
+
+        def unlink(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated interruption")
+            return original(*args)
+
+        with (patch.object(m, "CACHE_DELETE_BATCH", 1), patch.object(m, "_unlink_temporary", side_effect=unlink),
+              self.assertRaises(OSError)):
+            m.cleanup_cache(self.project, apply=True)
+        self.assertEqual(len(list(expired.iterdir())), 2)
+        self.assertTrue(json.loads(self.project.meta(m.TMP_PREFIX + token))["reclaiming"])
+        self.assertEqual(m.cleanup_cache(self.project, apply=True)["deleted_temporary"], 1)
+        self.assertFalse(expired.exists())
+        self.assertIsNone(self.project.meta(m.TMP_PREFIX + token))
 
     def test_temporary_registration_cannot_target_source_and_cannot_forget_live(self):
         job = self.job()

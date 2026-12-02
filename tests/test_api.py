@@ -7,12 +7,12 @@ from test_workbench import library
 def test_local_origin_csrf_and_json_text(tmp_path):
     app = create_app(tmp_path / "p", start_worker=False)
     client = TestClient(app)
-    assert client.get("/api/state").status_code == 403
+    assert client.get("/api/workspace-state").status_code == 403
     session = client.get("/api/session").json()
     token = session["csrf_token"]
     project = app.state.workbench.project
     assert session["project_key"] == digest([project.meta("project_id"), str(project.root)])
-    assert client.get("/api/state").status_code == 200
+    assert client.get("/api/workspace-state").status_code == 200
     assert client.post("/api/books", json={"title": "test"}).status_code == 403
     headers = {"X-Yuecang-CSRF": token}
     assert client.post("/api/books", headers={**headers, "Origin": "https://evil.example"}, json={"title": "bad"}).status_code == 403

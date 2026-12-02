@@ -320,7 +320,8 @@ pre {
   margin: 0 auto;
   flex: 1;
 }
-.project-changed {
+.project-changed,
+.worker-stopped {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -329,6 +330,13 @@ pre {
   border: 1px solid #c9b796;
   background: #fff8e8;
   border-radius: 7px;
+}
+.worker-stopped {
+  justify-content: space-between;
+  margin-bottom: 20px;
+}
+.worker-stopped p {
+  flex: 1 1 300px;
 }
 .screen-loading {
   color: var(--muted);

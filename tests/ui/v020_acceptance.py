@@ -87,7 +87,7 @@ def main():
                     def job_result(job):
                         deadline = time.monotonic() + 60
                         while time.monotonic() < deadline:
-                            row = next(item for item in get("/api/state")["jobs"] if item["id"] == job["id"])
+                            row = get(f"/api/jobs/{job['id']}")
                             assert row["state"] not in {"failed", "cancelled", "needs_attention"}, row
                             if row["state"] == "succeeded":
                                 return get("/api/sources/" + row["result"]["source_id"])
@@ -204,7 +204,12 @@ def main():
                         post("/api/assignments", {"book_id": target["id"], "edition_id": target["edition_id"],
                             "spans": [{"source_id": source["id"], "block_id": block["id"]} for block in source["blocks"]]})
                     mixed = upload_api("synthetic-interleaved-books.txt", A1 + "\n\n" + B3 + "\n\n" + A2)
-                    assignments_before = get("/api/state")["assignments"]
+                    def assignments():
+                        result = get("/api/assignments?limit=20")
+                        assert result["next_offset"] is None, result["total"]
+                        return result["items"]
+
+                    assignments_before = assignments()
                     inspected_requests = []
                     def record_inspection(request):
                         if request.url.endswith(f"/sources/{mixed['id']}/inspect") and request.method == "POST":
@@ -250,7 +255,7 @@ def main():
                     expect(inspection.get_by_label("边界核查结果", exact=True)).to_have_count(0)
                     saved = get("/api/boundary-reviews/" + request["id"])
                     assert saved["status"] == "completed" and saved["applied"] is False
-                    assert get("/api/state")["assignments"] == assignments_before
+                    assert assignments() == assignments_before
                     page.screenshot(path=str(output / "02-boundary-review.png"), full_page=True)
                     checks.append("boundary_decisions_and_offline_review_reload_without_auto_assignment")
                     checks.append("bounded_source_inspection_runs_when_details_open")

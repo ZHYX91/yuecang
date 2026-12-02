@@ -40,14 +40,21 @@ def main():
         expect(page.locator(".source-list-row").filter(has_text=name)).to_be_visible()
         client = page.context.request
         token = client.get(args.base_url + "/api/session").json()["csrf_token"]
+
+        def get(path, *, params=None):
+            response = client.get(args.base_url + path, params=params)
+            assert response.ok, response.text()
+            return response.json()
+
         def post(path, data):
             r = client.post(args.base_url+path, data=data, headers={"X-Yuecang-CSRF":token})
             assert r.ok, r.text()
             return r.json()
 
-        state = client.get(args.base_url + "/api/state").json()
-        row = next(s for s in state["sources"] if s["name"] == name)
-        source = client.get(args.base_url + "/api/sources/" + row["id"]).json()
+        sources = get("/api/sources", params={"search": name, "limit": 2})
+        row, = (item for item in sources["items"] if item["name"] == name)
+        source = get(f"/api/sources/{row['id']}/blocks", params={"limit": 18})
+        assert source["total"] == len(source["blocks"]) == 18
         book = post("/api/books", {"title":name})
         draft = post(f"/api/books/{book['id']}/assemble", {"selections":[
             {"source_id":row["id"],"block_id":b["id"]} for b in source["blocks"]]})
@@ -193,14 +200,20 @@ def main():
         second_chapter = board.get_by_role("listitem").filter(has_text="第二章 风景")
         second_chapter.get_by_role("button", name="审阅本章", exact=True).click()
         expect(page.get_by_label("审阅范围",exact=True)).to_have_value("chapter")
-        page.get_by_role("button",name="创建审阅请求").click()
+        with page.expect_response(
+            lambda response: response.request.method == "POST"
+            and urlsplit(response.url).path == f"/api/revisions/{revision_id}/review"
+        ) as created:
+            page.get_by_role("button",name="创建审阅请求").click()
         expect(page.locator(".review-request-form")).not_to_be_visible()
-        requests = client.get(args.base_url + "/api/state").json()["review_requests"]
-        branch_requests = [r for r in requests if r["branch_id"] == draft["branch_id"]]
-        assert branch_requests
-        for req in branch_requests:
-            payload = client.get(args.base_url + "/api/review-requests/" + req["id"]).json()["payload"]
-            assert all("开篇" not in block["text"] and "自己" not in block["text"] for block in payload["blocks"])
+        assert created.value.ok, created.value.text()
+        request_ids = created.value.json()["request_ids"]
+        assert request_ids
+        for request_id in request_ids:
+            request = get(f"/api/review-requests/{request_id}")
+            assert request["branch_id"] == draft["branch_id"] and request["revision_id"] == revision_id
+            blocks = request["payload"]["blocks"]
+            assert blocks and all("开篇" not in block["text"] and "自己" not in block["text"] for block in blocks)
         # A checkpoint can surface a change outside the visible manuscript page.
         long_title = name + "跨页对照"
         volume = post("/api/books", {"title":long_title})

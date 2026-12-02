@@ -75,10 +75,13 @@ def exercise(page, base, model):
     assert client.get(base + "/api/session").ok
     page.goto(base, wait_until="domcontentloaded", timeout=60000)
 
-    def get(path):
-        response = client.get(base + path)
+    def get(path, *, params=None):
+        response = client.get(base + path, params=params)
         assert response.ok, response.text()
         return response.json()
+
+    def count(collection, **filters):
+        return get(f"/api/{collection}", params={"limit": 1, **filters})["total"]
 
     def clicked_post(button, path):
         with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == path) as result:
@@ -91,7 +94,7 @@ def exercise(page, base, model):
         page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=name, exact=True).click()
 
     # This acceptance test owns its disposable provider settings and manuscript.
-    assert get("/api/state")["totals"]["books"] == 0, "Use a fresh test project."
+    assert count("books") == 0, "Use a fresh test project."
     navigate("项目设置")
     page.get_by_label("服务地址", exact=True).fill(endpoint)
     page.get_by_label("模型名称", exact=True).fill("synthetic-writing")
@@ -113,8 +116,7 @@ def exercise(page, base, model):
     switch.check()
     first_input = page.get_by_label("第一个正文块", exact=True)
     first_input.fill(FIRST)
-    before = get("/api/state")
-    assert not before["jobs"] and not before["review_requests"] and not payloads
+    assert count("jobs") == count("review_requests") == 0 and not payloads
     first = clicked_post(page.get_by_role("button", name="添加正文块"), branch + "/structure")
     assert first_received.wait(30), "The provider did not receive the saved paragraph."
 
@@ -142,12 +144,14 @@ def exercise(page, base, model):
     expect(accept).to_be_disabled()
     append.fill("")
     assert second_received.wait(30), "The second save should submit only the second paragraph."
-    def proposal_for(old):
-        matches = [p for p in get("/api/state")["proposals"] if p["operations"][0]["old_text"] == old]
-        proposal, = matches
+    def proposal_for(revision_id, old):
+        proposals = get("/api/proposals", params={"search": revision_id, "limit": 3})
+        assert proposals["next_offset"] is None, proposals
+        proposal, = (item for item in proposals["items"]
+                     if item["revision_id"] == revision_id and item["operations"][0]["old_text"] == old)
         return proposal
 
-    proposal = proposal_for(OLD)
+    proposal = proposal_for(first["revision_id"], OLD)
     assert proposal["revision_id"] == first["revision_id"] and proposal["state"] == "pending"
     clicked_post(accept, f"/api/proposals/{proposal['id']}/decide")
     polished = FIRST.replace(OLD, NEW)
@@ -203,7 +207,7 @@ def exercise(page, base, model):
     expect(held).to_have_count(0)
     expect(replacement).to_have_value("院檐上")
     reading.get_by_role("button", name="收起原件对照", exact=True).click()
-    location_id = proposal_for("屋檐上")["id"]
+    location_id = proposal_for(second["revision_id"], "屋檐上")["id"]
     clicked_post(location.get_by_role("button", name="保存并采纳"), f"/api/proposals/{location_id}/decide")
     adjusted = head()
     expect(second_input).to_have_value(prefix + SECOND.replace("屋檐上", "院檐上"))
@@ -233,19 +237,18 @@ def exercise(page, base, model):
     expect(rhythm).to_contain_text("原句已改变")
     expect(rhythm.get_by_role("button", name="采纳", exact=True)).to_be_disabled()
     before_reject = head()["id"]
-    rejected_id = proposal_for("还在落")["id"]
+    rejected_id = proposal_for(second["revision_id"], "还在落")["id"]
     clicked_post(rhythm.get_by_role("button", name="驳回"), f"/api/proposals/{rejected_id}/decide")
     expect(rhythm).to_have_count(0)
-    assert head()["id"] == before_reject and proposal_for("还在落")["state"] == "rejected"
+    assert head()["id"] == before_reject and proposal_for(second["revision_id"], "还在落")["state"] == "rejected"
 
     third = "他把门推开。"
     append.fill(third)
     clicked_post(page.get_by_role("button", name="保存新段落"), branch + "/structure")
     expect(page.get_by_label("编辑第 3 块", exact=True)).to_have_value(third)
-    state = get("/api/state")
-    assert len([job for job in state["jobs"] if job["kind"] == "writing_polish"]) == 2
-    assert len(state["review_requests"]) == len(payloads) == 2
-    assert not state["sources"] and not page_errors
+    assert count("jobs", kind="writing_polish") == 2
+    assert count("review_requests") == len(payloads) == 2
+    assert count("sources") == 0 and not page_errors
 
     # Reconfiguring the service while typing must revoke automatic sends to the new model.
     page.get_by_role("button", name="AI 校订", exact=True).click()
@@ -324,7 +327,7 @@ def exercise(page, base, model):
         offer.get_by_role("button", name="丢弃此草稿", exact=True).click()
         offer.get_by_role("button", name="确认丢弃", exact=True).click()
         expect(offer).to_have_count(0)
-        assert len(get("/api/state")["review_requests"]) == len(payloads) == 2
+        assert count("review_requests") == len(payloads) == 2
     finally:
         other.close()
 
@@ -385,12 +388,12 @@ def exercise(page, base, model):
     wording.get_by_role("button", name="调整后采纳").click()
     wording.get_by_role("textbox", name="调整建议文字").fill("门边")
     other_wording = row.get_by_label("段落润色建议", exact=True).filter(has_text="连接措辞")
-    other_id = proposal_for("他")["id"]
+    other_id = proposal_for(current["id"], "他")["id"]
     clicked_post(other_wording.get_by_role("button", name="驳回"), f"/api/proposals/{other_id}/decide")
     expect(wording.get_by_role("textbox", name="调整建议文字")).to_have_value("门边")
     page.locator(".revision-editor > .pager").get_by_role("button", name="下一页", exact=True).click()
     expect(held.get_by_role("textbox", name="调整建议文字")).to_have_value("门边")
-    proposal_id = proposal_for("门口")["id"]
+    proposal_id = proposal_for(current["id"], "门口")["id"]
     response = client.post(base + "/api/proposals/" + proposal_id + "/decide", headers=headers, data={"decision": "reject"})
     assert response.ok, response.text()
     page.locator(".revision-editor > .pager").get_by_role("button", name="上一页", exact=True).click()

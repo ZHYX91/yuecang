@@ -91,12 +91,18 @@ def test_large_compare_reaches_final_difference_with_index_only_matching(tmp_pat
     assert not reads
 
 
-def test_large_unaligned_block_is_covered_and_excerpt_is_bounded(tmp_path):
+def test_large_unaligned_block_is_covered_and_excerpt_is_bounded(tmp_path, monkeypatch):
     client, wb = _client(tmp_path)
     lhs = "甲" * 110_000 + "😀尾"
     rhs = "乙" * 110_000 + "😀尾"
     left = _import(wb, tmp_path, "甲.md", lhs)
     right = _import(wb, tmp_path, "乙.md", rhs)
+    monkeypatch.setattr(SourceBlockIndex, "block", _no_full_read)
+    page = client.get(f"/api/sources/{left}/blocks", params={"limit": 1}).json()
+    assert page["blocks"][0]["text"] == lhs[:8000]
+    block_id = page["blocks"][0]["id"]
+    witness = client.get(f"/api/sources/{left}/blocks/{block_id}/excerpt").json()
+    assert witness["text"] == lhs[:3000] and witness["truncated"]
     pair = {"left_source_id": left, "right_source_id": right}
     result = client.post("/api/compare", json=pair).json()
     assert result["complete_difference_coverage"] and result["unresolved_region_count"] == 1

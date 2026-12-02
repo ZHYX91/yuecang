@@ -331,7 +331,7 @@ def main():
                         "SELECT ?,asset_sha,?,status,blocks_sha,block_count,'{}',issues,?,? FROM sources WHERE id=?",
                         [(f"filler-source-{i}", f"合成填充来源 {i}", f"synthetic-filler-{i}", time.time(), cold["id"])
                          for i in range(1001)])
-                snapshot = get("/api/state")
+                snapshot = get("/api/workspace-state")
                 assert cold["id"] not in {item["id"] for item in snapshot["sources"]}
                 assert book["id"] not in {item["id"] for item in snapshot["books"]}
                 assert book["edition_id"] not in {item["id"] for item in snapshot["editions"]}

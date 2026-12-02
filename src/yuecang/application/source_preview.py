@@ -10,6 +10,7 @@ from threading import Lock
 from yuecang.storage.project import DomainError
 
 from .rows import unpack
+from .source_block_index import PREVIEW_FIELDS
 from .source_spans import selection_ids
 
 
@@ -93,7 +94,7 @@ class SourcePreview:
                 offset = _page_offset(offset, total, limit)
                 visible = [(i, 0) for i in numbers[offset:offset + limit]]
             cap = min(preview_limit, 120_000 // limit)
-            blocks = [_preview_block(index.block(file, i), source_id, i, start, cap) for i, start in visible]
+            blocks = [_preview_block(index, file, source_id, i, start, cap) for i, start in visible]
         ids = json.dumps([block["id"] for block in blocks])
         with self.project.connect() as db:
             dispositions = [dict(row) for row in db.execute("""SELECT block_id,kind FROM dispositions
@@ -153,10 +154,10 @@ class SourcePreview:
                 number = index.positions.get(bid) if index is not None else None
                 if number is None:
                     raise DomainError("source_block", "来源内容块不存在", 404)
-                block = index.block(file, number)
                 # Range display can examine individual text positions within a structured
                 # block. Selection/assembly still enforces whole structured blocks.
-                start, end = _span_bounds(span, block)
+                size = index.text_lengths[number]
+                start, end = _span_bounds(span, size)
                 a = span.get("preview_start", start)
                 if type(a) is not int or not start <= a <= end or (preview_limit is None and a != start):
                     raise DomainError("source_spans", "来源摘录预览起点无效")
@@ -164,10 +165,10 @@ class SourcePreview:
                 length += z - a
                 if length > 256 * 1024:
                     raise DomainError("source_spans", "来源摘录超过单次读取上限")
+                block, (text,) = index.excerpts(file, number, (a, z))
                 items.append({"source_id": sid, "block_id": bid, "source_name": source["name"],
                               "start": start, "end": end, "preview_start": a, "preview_end": z,
-                              "number": number + 1, "type": block["type"], "text": block["text"][a:z],
-                              "text_length": len(block["text"]),
+                              "number": number + 1, "type": block["type"], "text": text, "text_length": size,
                               **{key: block[key] for key in ("resource", "resources") if key in block}})
                 if source["derived_from"]:
                     items[-1]["source_metadata"] = {"derived_from": source["derived_from"],
@@ -213,17 +214,16 @@ def _match_start(text, search):
     return pos
 
 
-def _preview_block(block, source_id, index, match, limit):
-    text = block["text"]
-    start = max(0, min(match - limit // 4, len(text) - limit))
-    fields = ("id", "type", "level", "locator", "issues", "resources", "resource")
-    return {**{key: block[key] for key in fields if key in block}, "source_id": source_id,
-            "number": index + 1, "text_start": start, "text_length": len(text), "text": text[start:start + limit]}
+def _preview_block(index, file, source_id, number, match, limit):
+    size = index.text_lengths[number]
+    start = max(0, min(match - limit // 4, size - limit))
+    block, (text,) = index.excerpts(file, number, (start, start + limit))
+    return {**{key: block[key] for key in PREVIEW_FIELDS if key in block}, "source_id": source_id,
+            "number": number + 1, "text_start": start, "text_length": size, "text": text}
 
 
-def _span_bounds(span, block):
+def _span_bounds(span, size):
     start, end = span.get("start"), span.get("end")
-    size = len(block["text"])
     if start is None:
         start = 0
     if end is None:

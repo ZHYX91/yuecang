@@ -503,13 +503,14 @@ test('an expired tab refuses a new session for another local library', async (t)
   assert.deepEqual(calls, ['/api/session', state, state, '/api/session', '/api/session']);
 });
 
-test('permanently closed event feeds resume from the synced cursor; failures and disposal stay closed', async (t) => {
+test('worker notifications sync a visible workspace and closed feeds resume from its cursor', async (t) => {
   const streams = [];
-  class Stream {
+  class Stream extends EventTarget {
     static CONNECTING = 0;
     static OPEN = 1;
     static CLOSED = 2;
     constructor(url) {
+      super();
       this.url = url;
       this.readyState = Stream.CONNECTING;
       streams.push(this);
@@ -555,8 +556,22 @@ test('permanently closed event feeds resume from the synced cursor; failures and
     () => false,
   );
   assert.equal(streams[0].url, '/api/events?after=12');
+  streams[0].readyState = Stream.OPEN;
   poll();
+  assert.equal(tick, undefined);
+  document.visibilityState = 'hidden';
+  streams[0].dispatchEvent(new Event('worker'));
+  assert.equal(tick, undefined);
+  document.visibilityState = 'visible';
+  streams[0].dispatchEvent(new Event('worker'));
   let pending = tick();
+  ready(13);
+  await pending;
+  assert.equal(streams.length, 1);
+
+  streams[0].readyState = Stream.CONNECTING;
+  poll();
+  pending = tick();
   ready(15);
   await pending;
   assert.equal(streams.length, 1); // CONNECTING has its own native retry.
@@ -578,4 +593,7 @@ test('permanently closed event feeds resume from the synced cursor; failures and
   ready(21);
   await pending;
   assert.equal(streams.length, 2);
+  tick = undefined;
+  streams[1].dispatchEvent(new Event('worker'));
+  assert.equal(tick, undefined);
 });

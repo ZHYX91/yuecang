@@ -50,7 +50,7 @@ def main():
                 job_id = response.json()["jobs"][0]["id"]
                 deadline = time.monotonic() + 60
                 while time.monotonic() < deadline:
-                    job = next(j for j in get("/api/state")["jobs"] if j["id"] == job_id)
+                    job = get(f"/api/jobs/{job_id}")
                     if job["state"] == "succeeded":
                         return get("/api/sources/" + job["result"]["source_id"])
                     assert job["state"] not in {"failed", "cancelled", "needs_attention"}, job
@@ -65,7 +65,12 @@ def main():
             for source, edition_id in zip(sources, (book["edition_id"], edition_b["id"])):
                 post("/api/assignments", {"book_id": book["id"], "edition_id": edition_id,
                     "spans": [{"source_id": source["id"], "block_id": b["id"]} for b in source["blocks"]]})
-            original_assignments = {a["id"]: a for a in get("/api/state")["assignments"] if a["book_id"] == book["id"]}
+            def book_assignments():
+                result = get(f"/api/assignments?book_id={book['id']}&limit=20")
+                assert result["next_offset"] is None, result["total"]
+                return {row["id"]: row for row in result["items"]}
+
+            original_assignments = book_assignments()
             assert len(original_assignments) == 2
 
             page.reload(wait_until="domcontentloaded")
@@ -100,7 +105,7 @@ def main():
                 assert block["provenance"][0]["source"] == block["source_span"]
             issues = [issue for issue in revision["issues"] if issue["code"] == "edition_conflict"]
             assert len(issues) == 2 and all(issue["severity"] == "warning" for issue in issues)
-            after = {a["id"]: a for a in get("/api/state")["assignments"] if a["book_id"] == book["id"]}
+            after = book_assignments()
             assert all(after.get(identifier) == original for identifier, original in original_assignments.items())
             assert {a["source_id"] for a in after.values() if a["edition_id"] == composite["id"]} == {s["id"] for s in sources}
             while page.locator(".notice button").count():

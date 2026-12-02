@@ -1,9 +1,11 @@
 import hashlib
+import io
 
 import pytest
 
 from yuecang.application.revision_pages import DocumentIndex
 from yuecang.application.service import Workbench
+from yuecang.application.source_block_index import freeze_source_blocks
 from yuecang.storage.project import DomainError, canonical
 
 
@@ -68,3 +70,37 @@ def test_existing_sources_rebuild_once_and_reject_external_object_changes(tmp_pa
     with pytest.raises(DomainError, match="哈希"):
         with Workbench(wb.project.root).sources.indexes.open(sha):
             pytest.fail("Data changed outside the preview page must be rejected")
+
+
+def test_text_windows_bound_physical_reads_and_check_escaped_unicode(tmp_path):
+    class MeasuredFile(io.BytesIO):
+        bytes_read = 0
+
+        def read(self, size=-1):
+            chunk = super().read(size)
+            self.bytes_read += len(chunk)
+            return chunk
+
+    text = '甲😀\\\n"\t\x01é' * 80_000
+    block = {"id": "source-block", "type": "code", "text": text, "locator": {"page": 1},
+             "attributes": {"text": 'a nested text key may precede the actual text'}}
+    payload, prepared = freeze_source_blocks([block])
+    index = Workbench(tmp_path / "library").sources.indexes
+    sha = index.project.put_bytes(payload, "extraction")
+    with index.project.transaction() as db:
+        index.publish(db, sha, prepared)
+        # A deployed v1 cache must rebuild in place on first access.
+        db.execute("UPDATE source_block_indexes SET version=1 WHERE blocks_sha=?", (sha,))
+    with index.open(sha) as (_, blocks):
+        reader = MeasuredFile(payload)
+        ranges = ((8190, 8195), (len(text) - 9, len(text)))
+        fields, spans = blocks.excerpts(reader, 0, *ranges)
+        assert fields == {"id": "source-block", "type": "code", "locator": {"page": 1}}
+        assert spans == [text[a:z] for a, z in ranges]
+        assert reader.bytes_read < len(payload) // 10
+        reader.seek(blocks.document.starts[0] + blocks.windows[0].offsets[1])
+        reader.write(b"!")
+        with pytest.raises(DomainError, match="哈希"):
+            blocks.excerpts(reader, 0, (8192, 8193))
+    with index.project.connect() as db:
+        assert db.execute("SELECT version FROM source_block_indexes WHERE blocks_sha=?", (sha,)).fetchone()[0] == 2

@@ -525,10 +525,10 @@ def catalog_scenario(root):
             queries += 1
             return payload
 
-        legacy = query("state")
-        assert len(legacy["books"]) == len(legacy["sources"]) == 1000
-        assert old["id"] not in {item["id"] for item in legacy["books"]}
-        assert a["id"] not in {item["id"] for item in legacy["sources"]}
+        workspace = query("workspace-state")
+        assert len(workspace["books"]) == len(workspace["sources"]) == 1000
+        assert old["id"] not in {item["id"] for item in workspace["books"]}
+        assert a["id"] not in {item["id"] for item in workspace["sources"]}
         for collection, originals in (("books", [old["id"], other["id"]]), ("sources", [a["id"], b["id"], c["id"]])):
             total = seeded + len(originals)
             seen, offset = [], 0
@@ -541,7 +541,7 @@ def catalog_scenario(root):
                 offset = page["next_offset"]
             assert len(seen) == len(set(seen)) == total
             assert seen[-len(originals):] == originals[::-1]
-            assert legacy["totals"][collection] == total
+            assert workspace["totals"][collection] == total
 
         def ids(collection, **params):
             page = query(collection, **params)
@@ -556,7 +556,7 @@ def catalog_scenario(root):
         assert ids("sources", book_id=old["id"], edition_id=old["edition_id"]) == {a["id"]}
         assert ids("sources", book_id=old["id"], edition_id=second["id"]) == {b["id"]}
         assert ids("sources", book_id=other["id"], edition_id=second["id"]) == set()
-        assert query(f"sources/{a['id']}")["blocks"][0]["text"] == WATER
+        assert query(f"sources/{a['id']}/blocks", limit=1)["blocks"][0]["text"] == WATER
 
     return {"fixture_bulk_seeded": seeded, "sources": seeded + 3, "books": seeded + 2,
             "page_size": 113, "catalog_http_reads": queries,

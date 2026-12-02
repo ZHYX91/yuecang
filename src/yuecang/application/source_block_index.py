@@ -17,14 +17,60 @@ from yuecang.storage.project import DomainError, canonical
 from .revision_pages import DocumentIndex
 
 
-_VERSION = 1
+_VERSION = 2
 _MAX_CACHED_BLOCKS = 100_000
 _MAX_CACHED_SOURCES = 16
+_LARGE_BLOCK_BYTES = 128 * 1024
+_WINDOW_LENGTH = 8192
+PREVIEW_FIELDS = ("id", "type", "level", "locator", "issues", "resources", "resource")
 
 
 def _identity(file):
     stat = os.fstat(file.fileno())
     return canonical([stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+
+
+@dataclass
+class _TextWindows:
+    fields: dict
+    offsets: list[int]
+    hashes: bytes
+
+    @classmethod
+    def from_block(cls, block, encoded):
+        # Immutable extractions use canonical JSON. Locate the text value using
+        # its preceding top-level fields, then verify each escaped window in place.
+        prefix = 1 + sum(len(canonical(key).encode()) + len(canonical(block[key]).encode()) + 2
+                         for key in block if key < "text")
+        offset = prefix + len(b'"text":"')
+        if encoded[prefix:offset] != b'"text":"':
+            return None
+        text = block["text"]
+        offsets, hashes = [offset], bytearray()
+        for start in range(0, len(text), _WINDOW_LENGTH):
+            raw = canonical(text[start:start + _WINDOW_LENGTH]).encode()[1:-1]
+            if not encoded.startswith(raw, offset):
+                return None
+            offset += len(raw)
+            offsets.append(offset)
+            hashes.extend(hashlib.sha256(raw).digest())
+        if encoded[offset:offset + 1] != b'"':
+            return None
+        return cls({key: block[key] for key in PREVIEW_FIELDS if key in block}, offsets, bytes(hashes))
+
+    def read(self, file, block_start, start, end):
+        if start >= end:
+            return ""
+        parts = []
+        for window in range(start // _WINDOW_LENGTH, (end - 1) // _WINDOW_LENGTH + 1):
+            first, last = self.offsets[window:window + 2]
+            file.seek(block_start + first)
+            raw = file.read(last - first)
+            if hashlib.sha256(raw).digest() != self.hashes[32 * window:32 * (window + 1)]:
+                raise DomainError("corrupt_object", "来源文字区间哈希不匹配")
+            origin = window * _WINDOW_LENGTH
+            parts.append(json.loads(b'"' + raw + b'"')[max(0, start - origin):end - origin])
+        return "".join(parts)
 
 
 @dataclass
@@ -38,6 +84,7 @@ class SourceBlockIndex:
     text_sha: str
     pages: list[int | None]
     resources: dict
+    windows: dict[int, _TextWindows]
 
     def __len__(self):
         return len(self.block_ids)
@@ -49,21 +96,35 @@ class SourceBlockIndex:
     def block(self, file, ordinal):
         return self.document.block(file, ordinal)
 
+    def excerpts(self, file, ordinal, *ranges):
+        windows = self.windows.get(ordinal)
+        if windows is not None:
+            parts = [windows.read(file, self.document.starts[ordinal], start, min(end, self.text_lengths[ordinal]))
+                     for start, end in ranges]
+            return windows.fields, parts
+        block = self.block(file, ordinal)
+        return block, [block["text"][start:end] for start, end in ranges]
+
     def text_hash(self, ordinal):
         return self.text_hashes[32 * ordinal:32 * (ordinal + 1)]
 
     def package(self):
+        windows = {i: [value.fields, value.offsets, value.hashes.hex()] for i, value in self.windows.items()}
         payload = canonical([self.document.starts.tolist(), self.document.lengths.tolist(), self.document.hashes.hex(),
                              self.block_ids, self.text_offsets, self.text_lengths, self.text_hashes.hex(),
-                             self.text_length, self.text_sha, self.pages, self.resources]).encode()
+                             self.text_length, self.text_sha, self.pages, self.resources, windows]).encode()
         return payload, hashlib.sha256(payload).digest()
 
     @classmethod
     def unpack(cls, payload):
-        starts, lengths, hashes, ids, text_offsets, text_lengths, text_hashes, text_length, text_sha, pages, resources = json.loads(payload)
+        (starts, lengths, hashes, ids, text_offsets, text_lengths, text_hashes, text_length,
+         text_sha, pages, resources, entries) = json.loads(payload)
         document = DocumentIndex(array("Q", starts), array("Q", lengths),
                                  {identifier: i for i, identifier in enumerate(ids)}, [], bytearray.fromhex(hashes))
-        return cls(document, ids, text_offsets, text_lengths, bytes.fromhex(text_hashes), text_length, text_sha, pages, resources)
+        windows = {int(i): _TextWindows(fields, offsets, bytes.fromhex(hashes))
+                   for i, (fields, offsets, hashes) in entries.items()}
+        return cls(document, ids, text_offsets, text_lengths, bytes.fromhex(text_hashes), text_length, text_sha, pages,
+                   resources, windows)
 
 
 class _SourceMetadata:
@@ -76,8 +137,9 @@ class _SourceMetadata:
         self.text_checksum = hashlib.sha256()
         self.pages = []
         self.resources = {}
+        self.windows = {}
 
-    def add(self, block):
+    def add(self, block, encoded):
         value = block["text"]
         raw = value.encode()
         if self.ids:
@@ -89,6 +151,8 @@ class _SourceMetadata:
         self.text_hashes.extend(hashlib.sha256(raw).digest())
         self.text_checksum.update(raw)
         self.text_length += len(value)
+        if len(encoded) > _LARGE_BLOCK_BYTES and (windows := _TextWindows.from_block(block, encoded)) is not None:
+            self.windows[len(self.ids) - 1] = windows
         self.pages.append((block.get("locator") or {}).get("page"))
         for resource in block.get("resources", []):
             if sha := resource.get("sha256"):
@@ -98,7 +162,7 @@ class _SourceMetadata:
         if len(self.ids) != len(document.positions):
             raise DomainError("corrupt_object", "内容对象中的块标识重复")
         return SourceBlockIndex(document, self.ids, self.text_offsets, self.text_lengths, bytes(self.text_hashes),
-                                self.text_length, self.text_checksum.hexdigest(), self.pages, self.resources)
+                                self.text_length, self.text_checksum.hexdigest(), self.pages, self.resources, self.windows)
 
 
 def freeze_source_blocks(blocks):
@@ -116,7 +180,7 @@ def freeze_source_blocks(blocks):
         document.lengths.append(len(raw))
         document.hashes.extend(hashlib.sha256(raw).digest())
         file.write(raw)
-        metadata.add(block)
+        metadata.add(block, raw)
     file.write(b"]")
     return file.getvalue(), metadata.finish(document).package()
 

@@ -221,9 +221,8 @@ def manuscript_locations(wb, revision_id, source_id, block_id, start=None, end=N
 
 
 def _excerpt(source, file, index, number, anchor):
-    block = index.block(file, number)
     a, z = anchor["start"], anchor["end"]
-    if not 0 <= a <= z <= len(block["text"]):
+    if not 0 <= a <= z <= index.text_lengths[number]:
         raise DomainError("source_anchor", "原件摘录与保存的来源区间不一致")
     page = index.pages[number]
     source_format = source["source_format"]
@@ -237,8 +236,10 @@ def _excerpt(source, file, index, number, anchor):
                 return {"id": index.block_ids[i], "number": i + 1, "page": other_page}
         return None
 
-    return {**anchor, "name": source["name"], "text": block["text"][a:preview_end],
-            "before": block["text"][max(0, a - 40):a], "after": block["text"][z:z + 40],
+    relative_start = max(0, a - 40)
+    _, (excerpt, after) = index.excerpts(file, number, (relative_start, preview_end), (z, z + 40))
+    return {**anchor, "name": source["name"], "text": excerpt[a - relative_start:],
+            "before": excerpt[:a - relative_start], "after": after,
             "truncated": preview_end < z, "page": page, "page_preview": pdf_page,
             "image_asset": source["asset_sha"] if source_format == "image" and
                            source["name"].lower().endswith((".png", ".jpg", ".jpeg")) else None,

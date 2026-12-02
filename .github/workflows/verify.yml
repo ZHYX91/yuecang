@@ -59,6 +59,21 @@ jobs:
           npm run build --prefix frontend
       - name: Python tests
         run: uv run --no-sync python -m pytest -ra --durations=8
+      - name: Exercise optional document and OCR tools
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            libreoffice-writer tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim fonts-noto-cjk
+          libreoffice --version
+          tesseract --version
+          export YUECANG_FORMAT_RESULTS="$RUNNER_TEMP/optional-formats.xml"
+          uv run --no-sync python -m pytest -ra --junitxml "$YUECANG_FORMAT_RESULTS" \
+            tests/test_legacy_doc.py::test_real_libreoffice_doc_conversion_and_cleanup \
+            tests/test_ocr_integration.py \
+            tests/test_storage_budget.py::test_real_ocr_uses_local_bounded_stdout_and_removes_page_temps
+          uv run --no-sync python -c 'import os, xml.etree.ElementTree as xml; results = xml.parse(os.environ["YUECANG_FORMAT_RESULTS"]); assert not results.findall(".//skipped"), "Optional format acceptance unexpectedly skipped a test"'
       - name: Build distribution
         run: uv build
       - name: Install wheel outside the checkout
@@ -81,6 +96,7 @@ jobs:
           path: |
             ${{ runner.temp }}/wheel-smoke/*server.log
             ${{ runner.temp }}/wheel-smoke/smoke-report.json
+            ${{ runner.temp }}/optional-formats.xml
           if-no-files-found: ignore
 
   windows-candidate:

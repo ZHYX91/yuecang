@@ -93,7 +93,7 @@ class DocumentIndex:
                 index.lengths.append(len(encoded))
                 index.hashes.extend(hashlib.sha256(encoded).digest())
                 if on_block is not None:
-                    on_block(block)
+                    on_block(block, encoded)
                 cursor, byte_offset = end, byte_offset + len(encoded)
                 del block, encoded
             if buffer[cursor + 1:].strip(" \t\r\n") or utf8.getstate()[0]:
