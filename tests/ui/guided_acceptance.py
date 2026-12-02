@@ -22,6 +22,83 @@ VARIANT = "第三天记录水位五尺，船员随后补抄了船尾标尺读数
 ADDITION = "检修员在第二座灯塔附记备用油箱的位置，交班时还要复核库房钥匙。"
 
 
+def exercise_mixed_source(page, url):
+    name = "双书合刊验收.txt"
+    books = {
+        "山溪观测札记": "记录员在雨后沿溪测量水深，并在弯道外侧的三处石台留存标记。",
+        "石窑修护手记": "修护师逐块清点旧窑壁上的耐火砖，登记烧痕后绘出裂缝的位置。",
+    }
+    payload = "\n".join(f"《{title}》\n{body}" for title, body in books.items())
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    page.locator("summary", has_text="导入选项 · 文本编码与旧版 DOC 转换").click()
+    page.get_by_label("直接导入 TXT 分段方式", exact=True).select_option("lines")
+    page.get_by_label("导入来源文件", exact=True).set_input_files({
+        "name": name, "mimeType": "text/plain", "buffer": payload.encode("utf-8"),
+    })
+    source_row = page.locator(".source-list-row").filter(has_text=name)
+    expect(source_row).to_be_visible(timeout=60000)
+    source_id = source_row.get_attribute("data-source-id")
+
+    page.get_by_role("button", name="批量归属", exact=True).click()
+    page.get_by_label(f"选择归属检查来源 {name}", exact=True).check()
+    page.get_by_role("button", name="检查所选来源", exact=True).click()
+    panel = page.locator(".guided-panel").filter(has=page.get_by_role("heading", name="批量检查归属"))
+    for title, body in books.items():
+        candidate = panel.get_by_role("article").filter(has=page.get_by_text(title, exact=True))
+        expect(candidate.locator("pre")).to_have_text([f"《{title}》", body], timeout=60000)
+        candidate.get_by_label("本条决定").select_option("confirm")
+        candidate.get_by_label("归属目标").select_option("new")
+        candidate.get_by_label("新书名").fill(title)
+        candidate.get_by_label("版本名称").fill("合刊初校")
+    panel.get_by_role("button", name="保存 2 项决定", exact=True).click()
+    expect(panel.get_by_text("已确认 2 项，已拒绝 0 项，待处理 0 项。")).to_be_visible()
+
+    def get(path):
+        result = page.context.request.get(url + path)
+        assert result.ok, result.text()
+        return result.json()
+
+    assignments = get(f"/api/sources/{source_id}/assignments")["items"]
+    assert len(assignments) == 4
+    assert len({row["book_id"] for row in assignments}) == 2
+    for title, body in books.items():
+        selected = [row for row in assignments if row["book_title"] == title]
+        assert {row["preview"] for row in selected} == {f"《{title}》", body}
+
+    title, body = next(iter(books.items()))
+    assigned = next(row for row in assignments if row["book_title"] == title)
+    nav = page.get_by_role("navigation", name="工作台导航")
+    nav.get_by_role("button", name="整理工作台", exact=True).click()
+    page.get_by_label("目标图书", exact=True).select_option(assigned["book_id"])
+    page.get_by_label("目标版本", exact=True).select_option(assigned["edition_id"])
+    page.get_by_label("左侧来源", exact=True).select_option(source_id)
+    left = page.locator(".comparison-column").first
+    for index, text in enumerate((f"《{title}》", body), start=1):
+        expect(left.get_by_label(f"来源内容 {index}", exact=True)).to_have_value(text)
+        left.get_by_label(f"选择第 {index} 块", exact=True).check()
+    with page.expect_response(f"{url}/api/books/{assigned['book_id']}/assemble") as assembled:
+        page.get_by_role("button", name="生成整理稿", exact=True).click()
+    assert assembled.value.ok, assembled.value.text()
+    expect(page.get_by_label("编辑第 2 块", exact=True)).to_have_value(body)
+
+    draft = get(f"/api/revisions/{assembled.value.json()['revision_id']}")
+    assert draft["metadata"]["title"] == title
+    assert [block["text"] for block in draft["blocks"]] == [f"《{title}》", body]
+    range_keys = ("source_id", "block_id", "start", "end")
+    expected_spans = {row["preview"]: {key: row[key] for key in range_keys}
+                      for row in assignments if row["book_id"] == assigned["book_id"]}
+    for block in draft["blocks"]:
+        assert block["source_span"] == expected_spans[block["text"]]
+
+    reading = page.get_by_role("navigation", name="整理稿阅读导航")
+    reading.get_by_role("button", name="对照原件", exact=True).click()
+    reading.get_by_role("button", name="下一块", exact=True).click()
+    expect(page.get_by_role("complementary", name="原件对照").locator("mark")).to_have_text(body)
+    assert not errors, errors
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--product-python", required=True)
@@ -240,6 +317,9 @@ def main():
                     page.locator(".export-record").first.get_by_role("link", name="下载").click(timeout=60000)
                 assert corrected in Path(downloaded.value.path()).read_text(encoding="utf-8")
                 checks.append("guided_draft_edit_finalize_export")
+
+                exercise_mixed_source(page, url)
+                checks.append("mixed_source_distinct_books_selected_draft_and_witness")
 
                 with sqlite3.connect(library / "library.sqlite3") as db:
                     db.executemany("INSERT INTO books(id,title,author,created) VALUES(?,?,?,?)",

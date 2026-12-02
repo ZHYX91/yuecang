@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,6 @@ import socket
 import subprocess
 import time
 import zipfile
-import io
 
 import httpx
 
@@ -94,16 +94,27 @@ def job_result(client, job):
     raise TimeoutError("Release smoke job did not finish")
 
 
-def browser_writing(client, executable):
-    from playwright.sync_api import sync_playwright
-    spec = importlib.util.spec_from_file_location("original_writing_acceptance",
-                REPOSITORY / "tests/ui/original_writing_acceptance.py")
+def load_browser_scenario(name):
+    spec = importlib.util.spec_from_file_location(name, REPOSITORY / "tests/ui" / f"{name}.py")
     acceptance = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(acceptance)
-    with acceptance.local_model() as provider, sync_playwright() as playwright:
+    return acceptance
+
+
+def browser_acceptance(client, executable):
+    from playwright.sync_api import sync_playwright
+
+    original = load_browser_scenario("original_writing_acceptance")
+    guided = load_browser_scenario("guided_acceptance")
+    url = str(client.base_url).rstrip("/")
+    with sync_playwright() as playwright:
         options = {} if executable == "auto" else {"executable_path": executable}
         with playwright.chromium.launch(**options) as browser:
-            acceptance.exercise(browser.new_page(), str(client.base_url).rstrip("/"), provider)
+            with original.local_model() as provider:
+                page = browser.new_page()
+                original.exercise(page, url, provider)
+                page.close()
+            guided.exercise_mixed_source(browser.new_page(), url)
 
 
 def exercise(client):
@@ -148,11 +159,12 @@ def exercise(client):
             with zipfile.ZipFile(io.BytesIO(downloaded.content)) as archive:
                 assert archive.read("mimetype") == b"application/epub+zip"
                 assert archive.testzip() is None
+                assert updated in archive.read("OEBPS/content.xhtml").decode("utf-8")
         else:
             assert updated in downloaded.content.decode("utf-8")
-        exports[format] = exported["export_id"]
+        exports[format] = (exported["export_id"], downloaded.content)
     return {"revision_id": current["id"], "document_sha": current["document_sha"],
-            "exports": exports, "text": expected}
+            "exports": exports}
 
 
 def main():
@@ -174,7 +186,7 @@ print(json.dumps({"version":importlib.metadata.version("yuecang"),
     project = directory / "library"
     with server(python, project, directory) as client:
         if options.browser:
-            browser_writing(client, options.browser)
+            browser_acceptance(client, options.browser)
         expected = exercise(client)
     verified = run_python(python, ["-m", "yuecang", "--project", str(project), "verify"], directory)
     assert verified["ok"]
@@ -185,14 +197,16 @@ print(json.dumps({"version":importlib.metadata.version("yuecang"),
     with server(python, restored, directory) as client:
         revision = get_json(client, "/api/revisions/" + expected["revision_id"])
         assert revision["document_sha"] == expected["document_sha"]
-        for format, export_id in expected["exports"].items():
+        for format, (export_id, content) in expected["exports"].items():
             downloaded = client.get("/api/exports/" + export_id + "/download")
             downloaded.raise_for_status()
-            if format == "txt":
-                assert downloaded.content.decode("utf-8") == expected["text"]
+            assert downloaded.content == content, f"Restored {format} bytes differ from the original export"
     report = {"ok": True, "installed": identity, "browser_writing": bool(options.browser),
               "checks": ["frontend", "native_imports", "queued_import", "edit", "frozen_source",
-                         "finalize", "txt", "markdown", "epub", "console_shutdown", "backup", "restore"]}
+                         "finalize", "txt", "markdown", "epub", "console_shutdown", "backup", "restore",
+                         "restored_export_bytes"]}
+    if options.browser:
+        report["checks"].append("mixed_source_distinct_books_selected_draft_and_witness")
     (directory / "smoke-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False))
 
