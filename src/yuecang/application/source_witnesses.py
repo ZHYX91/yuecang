@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import ExitStack
 from functools import lru_cache
-import json
 
 from .source_index import WINDOW, WindowTooLarge
 
@@ -11,11 +11,8 @@ from yuecang.application.service import unpack
 from yuecang.storage.project import DomainError
 
 
-def _trace_reader(wb, db, revision, current_block=None, dependencies=None):
+def _trace_reader(wb, db, revision, current_block, dependencies=None):
     """Reuse revision indices and operation records while tracing one frozen manuscript."""
-    if current_block is None:
-        current_block = {b["id"]: b for b in revision["blocks"]}.get
-
     @lru_cache(maxsize=32)
     def historical_document(document):
         record = wb.project.row("revisions", document, db)
@@ -102,33 +99,39 @@ def _trace_reader(wb, db, revision, current_block=None, dependencies=None):
 
 
 def source_anchors(wb, revision_id, block_id, start=None, end=None):
-    revision = wb.revision(revision_id)
-    with wb.project.connect() as db:
-        trace = _trace_reader(wb, db, revision)
+    revision = wb.revision(revision_id, summary=True)
+    sha = revision["document_sha"]
+    with wb.project.object_path(sha).open("rb") as file, wb.project.connect() as db:
+        index = wb.document_pages.index(file, sha)
+
+        @lru_cache(maxsize=32)
+        def current_block(bid):
+            number = index.positions.get(bid)
+            return index.block(file, number) if number is not None else None
+
+        trace = _trace_reader(wb, db, revision, current_block)
         unique = dict.fromkeys(row[:5] for row in trace(block_id, start, end))
     return [{"source_id": sid, "block_id": bid, "start": a, "end": z, "role": role}
             for sid, bid, a, z, role in unique]
 
 
 def _targets(wb, source_id, block_id, start, end, page):
-    source = wb.project.row("sources", source_id)
-    sha = source["blocks_sha"]
-    if not sha:
-        raise DomainError("source_anchor", "来源中没有这个块", 404)
-    with wb.project.object_path(sha).open("rb") as file:
-        index = wb.document_pages.index(file, sha)
-        at = index.positions.get(block_id)
+    preview = wb.sources.preview
+    source = preview.header(source_id, metadata=page)
+    with preview.open(source) as (_, index):
+        at = index.positions.get(block_id) if index is not None else None
         if at is None:
             raise DomainError("source_anchor", "来源中没有这个块", 404)
-        block = index.block(file, at)
         if page:
-            number = (block.get("locator") or {}).get("page")
-            if start is not None or end is not None or not number or json.loads(source["metadata"]).get("source_format") != "pdf":
+            number = index.pages[at]
+            if start is not None or end is not None or not number or source["source_format"] != "pdf":
                 raise DomainError("source_page", "原件没有可靠的 PDF 页码")
-            return wb.source_locations.pdf_targets(sha, number, index, file)
+            return {index.block_ids[i]: (0, index.text_lengths[i]) for i, reported in enumerate(index.pages)
+                    if reported == number}
+        length = index.text_lengths[at]
         if start is None and end is None:
-            start, end = 0, len(block["text"])
-        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= len(block["text"]):
+            start, end = 0, length
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end <= length:
             raise DomainError("source_anchor", "来源选区无效")
         return {block_id: (start, end)}
 
@@ -217,23 +220,21 @@ def manuscript_locations(wb, revision_id, source_id, block_id, start=None, end=N
     return {"items": items, "next": {"cursor": stop, "skip": 0} if stop < total else None}
 
 
-def _excerpt(source, index, anchor):
-    blocks = source["blocks"]
-    block = blocks[index]
+def _excerpt(source, file, index, number, anchor):
+    block = index.block(file, number)
     a, z = anchor["start"], anchor["end"]
     if not 0 <= a <= z <= len(block["text"]):
         raise DomainError("source_anchor", "原件摘录与保存的来源区间不一致")
-    page = (block.get("locator") or {}).get("page")
-    source_format = source["metadata"].get("source_format")
+    page = index.pages[number]
+    source_format = source["source_format"]
     preview_end = min(z, a + 3000)
     pdf_page = bool(page and source_format == "pdf")
 
     def neighbor(direction):
-        for i in range(index + direction, len(blocks) if direction > 0 else -1, direction):
-            item = blocks[i]
-            other_page = (item.get("locator") or {}).get("page")
+        for i in range(number + direction, len(index) if direction > 0 else -1, direction):
+            other_page = index.pages[i]
             if not pdf_page or (other_page and other_page != page):
-                return {"id": item["id"], "number": i + 1, "page": other_page}
+                return {"id": index.block_ids[i], "number": i + 1, "page": other_page}
         return None
 
     return {**anchor, "name": source["name"], "text": block["text"][a:preview_end],
@@ -241,15 +242,17 @@ def _excerpt(source, index, anchor):
             "truncated": preview_end < z, "page": page, "page_preview": pdf_page,
             "image_asset": source["asset_sha"] if source_format == "image" and
                            source["name"].lower().endswith((".png", ".jpg", ".jpeg")) else None,
-            "previous": neighbor(-1), "following": neighbor(1), "number": index + 1}
+            "previous": neighbor(-1), "following": neighbor(1), "number": number + 1}
 
 
 def original_excerpt(wb, source_id, block_id):
-    source = wb.source(source_id)
-    for i, block in enumerate(source["blocks"]):
-        if block["id"] == block_id:
-            return _excerpt(source, i, {"source_id": source_id, "block_id": block_id, "start": 0,
-                                        "end": len(block["text"]), "role": "source"})
+    preview = wb.sources.preview
+    source = preview.header(source_id, metadata=True)
+    with preview.open(source) as (file, index):
+        number = index.positions.get(block_id) if index is not None else None
+        if number is not None:
+            return _excerpt(source, file, index, number, {"source_id": source_id, "block_id": block_id, "start": 0,
+                                                        "end": index.text_lengths[number], "role": "source"})
     raise DomainError("source_anchor", "来源中没有这个块", 404)
 
 
@@ -258,16 +261,19 @@ def source_witnesses(wb, revision_id, block_id, start=None, end=None, *, offset=
         raise DomainError("source_anchor", "来源摘录起点无效")
     anchors = source_anchors(wb, revision_id, block_id, start, end)
     items, sources = [], {}
-    for anchor in anchors[offset:offset + 8]:
-        sid = anchor["source_id"]
-        if sid not in sources:
-            source = wb.source(sid)
-            sources[sid] = (source, {b["id"]: i for i, b in enumerate(source["blocks"])})
-        source, indices = sources[sid]
-        index = indices.get(anchor["block_id"])
-        if index is None:
-            raise DomainError("source_anchor", "原件摘录引用的块不存在")
-        items.append(_excerpt(source, index, anchor))
+    preview = wb.sources.preview
+    with ExitStack() as stack:
+        for anchor in anchors[offset:offset + 8]:
+            sid = anchor["source_id"]
+            if sid not in sources:
+                source = preview.header(sid, metadata=True)
+                file, index = stack.enter_context(preview.open(source))
+                sources[sid] = source, file, index
+            source, file, index = sources[sid]
+            number = index.positions.get(anchor["block_id"]) if index is not None else None
+            if number is None:
+                raise DomainError("source_anchor", "原件摘录引用的块不存在")
+            items.append(_excerpt(source, file, index, number, anchor))
     next_offset = offset + len(items)
     return {"items": items, "total": len(anchors), "offset": offset,
             "next_offset": next_offset if next_offset < len(anchors) else None}

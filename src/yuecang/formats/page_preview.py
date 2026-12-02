@@ -14,11 +14,13 @@ MAX_SIDE = 1440
 
 
 def source_page_png(wb, source_id, block_id):
-    source = wb.source(source_id)
-    if source.get("metadata", {}).get("source_format") != "pdf":
+    preview = wb.sources.preview
+    source = preview.header(source_id, metadata=True)
+    if source["source_format"] != "pdf":
         raise DomainError("page_preview", "此来源没有 PDF 原页", 404)
-    block = next((item for item in source["blocks"] if item["id"] == block_id), None)
-    number = (block or {}).get("locator", {}).get("page")
+    with preview.open(source) as (_, index):
+        ordinal = index.positions.get(block_id) if index is not None else None
+        number = index.pages[ordinal] if ordinal is not None else None
     if type(number) is not int or number < 1:
         raise DomainError("page_preview", "这个来源块没有原页定位", 404)
     sha = source["asset_sha"]

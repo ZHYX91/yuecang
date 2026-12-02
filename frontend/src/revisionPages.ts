@@ -51,23 +51,3 @@ export function useRevisionPage(revisionId: string, reload: number, remember: (r
     setPage,
   };
 }
-
-export function useSearchText(revisionId: string, enabled: boolean) {
-  const [attempt, setAttempt] = useState(0);
-  const [loaded, setLoaded] = useState<{ id: string; attempt: number; blocks?: Block[]; error?: string }>();
-  const blocks = loaded?.id === revisionId ? loaded.blocks : undefined;
-  const error = loaded?.id === revisionId && loaded.attempt === attempt ? loaded.error : undefined;
-  useVisibleEffect(() => {
-    if (!enabled || !revisionId || blocks) return;
-    const controller = new AbortController();
-    api<Block[]>('/api/revisions/' + encodeURIComponent(revisionId) + '/search-text', { signal: controller.signal })
-      .then(result => {
-        if (!controller.signal.aborted) setLoaded({ id: revisionId, attempt, blocks: result });
-      }).catch(e => {
-        if (!controller.signal.aborted) setLoaded({ id: revisionId, attempt, error: e.message });
-      });
-    return () => controller.abort();
-  }, [enabled, revisionId, blocks, attempt]);
-  return { blocks, error, loading: enabled && !!revisionId && !blocks && !error,
-    retry: () => setAttempt(value => value + 1) };
-}

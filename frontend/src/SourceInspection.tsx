@@ -1,16 +1,20 @@
 import { useVisibleEffect } from './visibility';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { api, post } from './api';
 import { Issues, JsonDetails, Pager, shortId, usePagination } from './components';
-import { useWorkbench } from './store';
 import {
-  sourceSpansToSelections,
-  textOf,
-  type RecordData,
-  type SelectedSpan,
-  type Source,
-  type Block,
-} from './types';
+  SourceRangeContent,
+  SourceRangeReadStatus,
+  useSourceRangePreviews,
+} from './SourceRangeContent';
+import {
+  readSourceSpans,
+  sourceSelectionPreviewLength,
+  sourceSpanSelection,
+  type SourceRange,
+} from './sourceSpans';
+import { useWorkbench } from './store';
+import type { RecordData, SelectedSpan, Source } from './types';
 
 const decisionLabels: Record<string, string> = {
   pending: '待核查',
@@ -34,13 +38,86 @@ function saveJson(value: unknown, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function MatchRange({
+  span,
+  inspectionOpen,
+  busy,
+  add,
+}: {
+  span: SourceRange;
+  inspectionOpen: boolean;
+  busy: boolean;
+  add?: (spans: SelectedSpan[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selectionError, setSelectionError] = useState('');
+  const selectedRead = useRef<AbortController | null>(null);
+  const spans = useMemo(() => [span], [span]);
+  const { previews, error, retry } = useSourceRangePreviews(spans, inspectionOpen && open);
+  const preview = previews?.[0];
+  useVisibleEffect(() => {
+    setSelecting(false);
+    return () => {
+      selectedRead.current?.abort();
+      selectedRead.current = null;
+    };
+  }, [inspectionOpen, span]);
+
+  const choose = async () => {
+    if (!add || selectedRead.current) return;
+    setSelectionError('');
+    if (preview) {
+      add([sourceSpanSelection(preview)]);
+      return;
+    }
+    const controller = new AbortController();
+    selectedRead.current = controller;
+    setSelecting(true);
+    try {
+      const [item] = await readSourceSpans(spans, {
+        signal: controller.signal,
+        previewLimit: sourceSelectionPreviewLength,
+      });
+      if (!controller.signal.aborted) add([sourceSpanSelection(item)]);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        setSelectionError(error instanceof Error ? error.message : '无法选择来源范围。');
+    } finally {
+      if (!controller.signal.aborted) {
+        selectedRead.current = null;
+        setSelecting(false);
+      }
+    }
+  };
+
+  return (
+    <>
+      <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <summary>核对原文区间</summary>
+        {open &&
+          inspectionOpen &&
+          (preview ? (
+            <SourceRangeContent preview={preview} />
+          ) : (
+            <SourceRangeReadStatus {...{ error, retry }} />
+          ))}
+      </details>
+      {add && (
+        <button className="button small" disabled={busy || selecting} onClick={() => void choose()}>
+          {selecting ? '正在读取原文…' : '选入整理片段'}
+        </button>
+      )}
+      <Issues issues={selectionError ? [selectionError] : []} />
+    </>
+  );
+}
+
 export default function SourceInspection({
   source,
-  blocks,
   add,
 }: {
   source: Source;
-  blocks: Block[];
   add?: (spans: SelectedSpan[]) => void;
 }) {
   const { state, run, busy, notify } = useWorkbench();
@@ -168,13 +245,6 @@ export default function SourceInspection({
         previous.map((item) => (item.id === completed.id ? completed : item)),
       );
       setResponseText('');
-    }
-  };
-  const chooseSpans = (spans: RecordData[]) => {
-    try {
-      add?.(sourceSpansToSelections(spans, [{ source, blocks }]));
-    } catch (error) {
-      notify(error instanceof Error ? error.message : '无法选择来源范围。', 'error');
     }
   };
   const pendingCount = (report?.boundaries || []).filter(
@@ -306,8 +376,6 @@ export default function SourceInspection({
             <h3>已知图书匹配 · {report.matches?.length || 0}</h3>
             {matches.visible.map((match: RecordData) => {
               const { block_id, start, end } = match.span;
-              const block = blocks.find((item) => item.id === block_id);
-              const text = block && Array.from(textOf(block)).slice(start, end).join('');
               return (
                 <article className="candidate-preview" key={match.id}>
                   <strong>
@@ -318,20 +386,12 @@ export default function SourceInspection({
                   <p className="field-help">
                     块 {shortId(block_id)} · 字符 {start}–{end}
                   </p>
-                  <pre>{text || match.preview}</pre>
+                  <pre>{match.preview}</pre>
                   <p className="field-help">
                     {match.uncertainty || '局部文本相似，归属仍需核实。'}
                   </p>
                   <JsonDetails title="查看匹配证据与原始区间" value={match.evidence} />
-                  {add && (
-                    <button
-                      className="button small"
-                      disabled={busy > 0 || !text}
-                      onClick={() => chooseSpans([match.span])}
-                    >
-                      选入整理片段
-                    </button>
-                  )}
+                  <MatchRange span={match.span} inspectionOpen={open} busy={busy > 0} add={add} />
                 </article>
               );
             })}

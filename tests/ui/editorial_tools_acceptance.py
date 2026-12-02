@@ -1,7 +1,14 @@
 """Exercise TXT layout preview, selective replacement and chapter review on a disposable server."""
 import argparse
 import time
+from urllib.parse import parse_qs, urlsplit
+
 from playwright.sync_api import expect, sync_playwright
+
+
+def search_response(response):
+    path = urlsplit(response.url).path
+    return response.request.method == "POST" and path.startswith("/api/revisions/") and path.endswith("/search")
 
 
 def main():
@@ -11,14 +18,15 @@ def main():
     args = parser.parse_args()
     marker = str(time.time_ns())
     name = f"分段验收-{marker}.txt"
-    content = "第一章 开篇\r\n😀己甲己乙己。\r\n第二章 风景\r\n" + "\n".join(f"风景{i} 明" for i in range(15))
+    repeated = "庚" * 42
+    content = "第一章 开篇\r\n😀己甲己乙己。\r\n第二章 风景\r\n" + "\n".join(f"风景{i} 明" for i in range(15)) + repeated
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=args.browser)
         page = browser.new_page()
         errors = []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
-        reads = []
-        page.on("request", lambda r: reads.append(r.url) if r.method == "GET" else None)
+        page_requests = []
+        page.on("request", lambda request: page_requests.append(request))
         page.goto(args.base_url)
         page.get_by_text("预览 TXT 分段后导入", exact=True).click()
         page.get_by_label("预览分段的 TXT 文件").set_input_files(
@@ -48,11 +56,33 @@ def main():
         page.locator(".book-card").filter(has_text=name).click()
         page.locator(".branch-row").first.click()
         expect(page.get_by_label("编辑第 12 块", exact=True)).to_be_visible()
-        assert any(f"/api/revisions/{draft['revision_id']}/blocks?" in url for url in reads)
-        assert not any("capabilities=true" in url or "/search-text" in url for url in reads)
-        page.get_by_text("全稿查找与选择替换", exact=True).click()
+        revision_path = f"/api/revisions/{draft['revision_id']}"
+        assert any(urlsplit(request.url).path == revision_path + "/blocks" for request in page_requests)
+        with page.expect_response(
+            lambda response: urlsplit(response.url).path == revision_path + "/search-chapters"
+        ) as chapters:
+            page.get_by_text("全稿查找与选择替换", exact=True).click()
+        assert chapters.value.ok, chapters.value.text()
+        assert chapters.value.request.method == "GET"
+        assert parse_qs(urlsplit(chapters.value.url).query)["limit"] == ["40"]
+        assert [chapter["title"] for chapter in chapters.value.json()["items"]] == ["第一章 开篇", "第二章 风景"]
+        assert not any(
+            urlsplit(request.url).path in {revision_path + "/search", revision_path + "/search-text"}
+            or (urlsplit(request.url).path == revision_path and "summary=true" not in request.url)
+            or "capabilities=true" in request.url
+            for request in page_requests
+        )
         page.get_by_label("查找原文").fill("己")
-        page.get_by_role("button",name="查找全稿").click()
+        with page.expect_response(search_response) as first_search:
+            page.get_by_role("button",name="查找全稿").click()
+        search = first_search.value
+        assert search.ok, search.text()
+        assert urlsplit(search.url).path == revision_path + "/search"
+        assert {key: search.request.post_data_json[key] for key in ("query", "offset", "limit")} == {
+            "query": "己", "offset": 0, "limit": 40,
+        }
+        first_page = search.json()
+        assert first_page["count"] == len(first_page["matches"]) == 3
         expect(page.locator(".match-results li")).to_have_count(3)
         page.get_by_label("替换为（留空表示删除）").fill("自己")
         page.locator(".match-results input").nth(0).check()
@@ -73,13 +103,19 @@ def main():
         find.get_by_label("查找范围").select_option(label="第二章 风景")
         field.fill("风景[0-9]+")
         find.get_by_label("正则表达式").check()
-        # A worker that never replies must be stopped; a subsequent real search still works.
-        page.route("**/assets/textSearch.worker-*.js",
-                   lambda route: route.fulfill(content_type="text/javascript", body="self.onmessage = () => {};"),
-                   times=1)
+        # Retry keeps the original chapter scope and query.
+        search_error = "合成查找失败，请重试。"
+        page.route(
+            "**/api/revisions/*/search",
+            lambda route: route.fulfill(status=503, json={"error": {"message": search_error}}),
+            times=1,
+        )
         find.get_by_role("button", name="查找本章").click()
-        expect(find.get_by_text("查找超时，已停止。", exact=False)).to_be_visible(timeout=8000)
-        find.get_by_role("button", name="查找本章").click()
+        expect(find.get_by_text(search_error, exact=False)).to_be_visible()
+        with page.expect_response(search_response) as retry:
+            find.get_by_role("button", name="重试查找").click()
+        assert retry.value.ok, retry.value.text()
+        assert retry.value.request.post_data_json["chapter_id"]
         hits = find.locator(".match-results li")
         expect(hits).to_have_count(15)
         find.get_by_label("替换为（留空表示删除）").fill("$1")
@@ -109,6 +145,39 @@ def main():
         expect(page.get_by_label("编辑第 5 块", exact=True)).to_have_value("第1景 明")
         expect(page.get_by_label("编辑第 6 块", exact=True)).to_have_value("第2景 明")
         expect(page.get_by_label("编辑第 7 块", exact=True)).to_have_value("风景3 明")
+        if not field.is_visible():
+            find.locator("summary").click()
+        field.fill("庚")
+        find.get_by_label("查找范围").select_option(label="全稿")
+        find.get_by_label("正则表达式").uncheck()
+        find.get_by_role("button", name="查找全稿").click()
+        expect(hits).to_have_count(40)
+        hits.first.get_by_role("checkbox").check()
+        with page.expect_response(search_response) as second_page:
+            find.get_by_role("button", name="下一页").click()
+        result_page = second_page.value
+        assert result_page.ok, result_page.text()
+        assert result_page.request.post_data_json["offset"] == 40
+        assert result_page.request.post_data_json["limit"] == 40
+        assert result_page.json()["count"] == 42
+        expect(hits).to_have_count(2)
+        hits.last.get_by_role("checkbox").check()
+        find.get_by_label("替换为（留空表示删除）").fill("辛")
+        apply_matches = find.get_by_role("button", name="替换已勾选的 2 处")
+        draft_field = page.get_by_label("编辑第 7 块", exact=True)
+        draft_field.fill("待保存的校订")
+        expect(apply_matches).to_be_disabled()
+        draft_field.fill("风景3 明")
+        with page.expect_response(
+            lambda response: response.request.method == "POST" and urlsplit(response.url).path.endswith("/replace-matches")
+        ) as replaced:
+            apply_matches.click()
+        assert replaced.value.ok, replaced.value.text()
+        revision_id = replaced.value.json()["revision_id"]
+        expect(page.get_by_label("查看修订", exact=True)).to_have_value(revision_id)
+        final_page = client.get(args.base_url + f"/api/revisions/{revision_id}/blocks", params={"offset": 17, "limit": 1})
+        assert final_page.ok, final_page.text()
+        assert [block["text"] for block in final_page.json()["blocks"]] == ["风景14 明辛" + repeated[1:-1] + "辛"]
         page.get_by_text("章节进度与续审",exact=True).click()
         board = page.locator(".chapter-board-panel")
         expect(board).to_be_visible()
@@ -176,9 +245,10 @@ def main():
         assert set(result) == {"revision_id", "branch_id"}
         frozen = client.get(args.base_url + "/api/revisions/" + result["revision_id"]).json()["blocks"]
         assert frozen[1]["text"] == "首页校订" and frozen[17]["text"] == "末页校订"
+        assert all(not urlsplit(request.url).path.endswith("/search-text") for request in page_requests)
         assert not errors, errors
         browser.close()
-    print("Passed TXT preview/import, cross-hit selective replacement, Unicode text and chapter-scoped review.")
+    print("Passed TXT import, paged manuscript search and retry, cross-page replacement, Unicode and chapter review.")
 
 
 if __name__ == "__main__":

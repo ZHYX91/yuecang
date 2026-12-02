@@ -18,10 +18,12 @@ class Workbench:
     def __init__(self, project: Project | str | Path):
         from .editorial_checks import ExportChecks
         from .revision_pages import RevisionPages
+        from .source_comparison import SourceComparison
         from .source_index import SourceLocationIndex
 
         self.project = project if isinstance(project, Project) else Project(project)
         self.sources = SourceLibrary(self.project)
+        self.source_comparison = SourceComparison(self.sources.preview)
         self.export_checks = ExportChecks()
         self.document_pages = RevisionPages(self)
         self.source_locations = SourceLocationIndex()
@@ -468,13 +470,8 @@ class Workbench:
             suggestions.extend({"kind": "boundary", "source_id": sid, **s} for s in source["metadata"].get("suggested_segments", []))
         return {"suggestions": suggestions, "automatic_merge": False}
 
-    def compare(self, left_source_id, right_source_id):
-        from yuecang.core.text_diff import compare_texts
-        left = self.sources.source(left_source_id, include_dispositions=False)
-        right = self.sources.source(right_source_id, include_dispositions=False)
-        a = "\n".join(b["text"] for b in left["blocks"])
-        b = "\n".join(b["text"] for b in right["blocks"])
-        return compare_texts(a, b)
+    def compare(self, left_source_id, right_source_id, *, offset=0, limit=10):
+        return self.source_comparison.page(left_source_id, right_source_id, offset=offset, limit=limit)
 
     def export(self, revision_id, format="markdown", allow_draft=False, job=None):
         from .delivery import deliver_export

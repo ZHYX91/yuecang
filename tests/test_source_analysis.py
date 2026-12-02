@@ -157,14 +157,19 @@ def test_malformed_review_and_alignment_options_are_domain_errors(analysis_libra
     assert exc.value.code == "alignment_scope"
 
 
-def test_same_edition_alignment_and_explicit_selection_provenance(analysis_library):
+def test_same_edition_alignment_and_explicit_selection_provenance(analysis_library, monkeypatch):
     wb, source = analysis_library
     left = source("left.txt", A1 + "\n\n" + A2 + "\n\n" + B3)
     right = source("right.txt", A1 + "\n\n" + A2.replace("清晨", "傍晚") + "\n\n" + B3)
     book = wb.create_book("合成手册")
     for item in [left, right]:
         wb.assign(book["id"], book["edition_id"], selections(item))
-    result = SourceAnalysis(wb).align(book["id"], book["edition_id"], left["id"], right["id"])
+    def no_full_source(*args, **kwargs):
+        raise AssertionError("alignment must read only assigned source blocks")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wb.sources, "source", no_full_source)
+        result = SourceAnalysis(wb).align(book["id"], book["edition_id"], left["id"], right["id"])
     assert [r["kind"] for r in result["rows"]] == ["exact_duplicate", "different_text", "exact_duplicate"]
     chosen = [s for row in result["rows"] for s in (row["right"] if row["kind"] == "different_text" else row["left"])]
     draft = wb.assemble(book["id"], chosen, edition_id=book["edition_id"])

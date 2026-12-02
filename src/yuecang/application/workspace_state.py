@@ -1,6 +1,8 @@
 """Incremental state for the local browser. Durable events and rows share a read snapshot."""
-from yuecang.application.service import unpack
 from yuecang.storage.project import DomainError, digest
+
+from .catalog import SOURCE_LIST_COLUMNS
+from .rows import unpack
 
 # Collections with independent pagers need a change token. Only the lookup
 # lists actually used across screens also need rows in the shared snapshot.
@@ -78,8 +80,9 @@ def workspace_state(project, after=None):
         for table in sorted(scopes & LOOKUPS):
             # Plans can contain a whole book. The source list uses similarity candidates only.
             where = " WHERE kind IN ('related_content','exact_text')" if table == "candidates" else ""
+            columns = SOURCE_LIST_COLUMNS if table == "sources" else "*"
             result[table] = [unpack(row) for row in db.execute(
-                f"SELECT * FROM {table}{where} ORDER BY rowid DESC LIMIT 1000")]
+                f"SELECT {columns} FROM {table}{where} ORDER BY rowid DESC LIMIT 1000")]
         result["totals"] = {name: db.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                             for name in scopes & {"books", "sources"}}
         result["state_counts"] = {name: dict(db.execute(f"SELECT state,count(*) FROM {name} GROUP BY state"))

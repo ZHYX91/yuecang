@@ -15,8 +15,18 @@ def library_router(wb):
     router = APIRouter(prefix="/api")
 
     @router.get("/sources/{source_id}")
-    def source(source_id: str):
-        return wb.source(source_id)
+    def source(source_id: str, summary: bool = False):
+        return wb.sources.preview.summary(source_id) if summary else wb.source(source_id)
+
+    @router.get("/sources/{source_id}/blocks")
+    def source_blocks(source_id: str, offset: int = 0, limit: int = 15, search: str = "",
+                      block_id: str | None = None, segment: int | None = None, preview_limit: int = 8000):
+        return wb.sources.preview.page(source_id, offset=offset, limit=limit, search=search, block_id=block_id,
+                                       segment=segment, preview_limit=preview_limit)
+
+    @router.post("/source-spans/preview")
+    def source_spans_preview(payload: dict):
+        return wb.sources.preview.spans(**fields(payload, {"spans", "preview_limit"}, {"spans"}))
 
     @router.post("/sources/{source_id}/text-preview")
     def text_preview(source_id: str, payload: dict):
@@ -29,7 +39,7 @@ def library_router(wb):
         preview = wb.text_preview(source_id, encoding=payload["encoding"], repair=payload["repair"])
         if payload["expected_blocks_sha"] != preview["expected_blocks_sha"]:
             raise DomainError("source_changed", "来源与预览不一致，请重新预览", 409)
-        source = wb.source(source_id)
+        source = wb.sources.preview.summary(source_id)
         parameters = {"asset_sha": source["asset_sha"], "name": source["name"], "encoding": preview["encoding"],
                       "repair": payload["repair"], "derived_from": source_id, "expected_blocks_sha": preview["expected_blocks_sha"]}
         if source["metadata"].get("txt_layout"):
@@ -84,18 +94,12 @@ def library_router(wb):
     @router.get("/sources/{source_id}/resources/{sha}")
     def source_resource(source_id: str, sha: str):
         import mimetypes
-        source = wb.source(source_id)
-        resource = next((r for b in source["blocks"] for r in b.get("resources", []) if r.get("sha256") == sha), None)
-        if source["asset_sha"] == sha:
-            name = source["name"]
-        elif resource:
-            name = resource.get("name", "resource.bin")
-        else:
-            raise DomainError("resource_scope", "资源不属于当前来源", 404)
+        resource = wb.sources.preview.resource(source_id, sha)
+        name = resource.get("name") or "resource.bin"
         path = project.object_path(sha)
         if project.hash_file(path) != sha:
             raise DomainError("corrupt_object", "资源校验失败")
-        mime = (resource or {}).get("mime") or mimetypes.guess_type(name)[0]
+        mime = resource.get("mime") or mimetypes.guess_type(name)[0]
         inline = mime in {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"}
         return FileResponse(path, filename=Path(name).name, media_type=mime if inline else "application/octet-stream", content_disposition_type="inline" if inline else "attachment")
 
@@ -214,6 +218,12 @@ def library_router(wb):
 
     @router.post("/compare")
     def compare(payload: dict):
-        return wb.compare(**fields(payload, {"left_source_id", "right_source_id"}, {"left_source_id", "right_source_id"}))
+        scope = {"left_source_id", "right_source_id"}
+        return wb.compare(**fields(payload, scope | {"offset", "limit"}, scope))
+
+    @router.post("/compare/excerpt")
+    def compare_excerpt(payload: dict):
+        scope = {"left_source_id", "right_source_id", "index"}
+        return wb.source_comparison.excerpt(**fields(payload, scope | {"left_offset", "right_offset", "limit"}, scope))
 
     return router

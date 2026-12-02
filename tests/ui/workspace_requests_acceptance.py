@@ -69,6 +69,7 @@ def exercise(page, base):
     full_reads = [r.geturl() for r in requests if r.path == doc_path + "/search-text" or
                   (r.path == doc_path and parse_qs(r.query).get("summary") != ["true"])]
     assert not full_reads, full_reads
+    assert not any(r.path in {doc_path + "/search", doc_path + "/search-chapters"} for r in requests)
     assert not any(r.path == "/api/state" for r in requests)
     unsaved = "本地尚未保存的校订文字。"
     editor.fill(unsaved)

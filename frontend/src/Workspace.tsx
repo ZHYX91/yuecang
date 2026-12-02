@@ -311,45 +311,53 @@ export default function Workspace({
             </div>
             <p className="muted">按下方顺序生成整理稿。可选择整个内容块，也可在原文中划选一段。</p>
             <div className="tray-items">
-              {selections.map((span, index) => (
-                <article key={spanKey(span)} className="tray-item">
-                  <div>
-                    <span className="block-number">{String(index + 1).padStart(2, '0')}</span>
-                    <strong title={span.source_name}>{span.source_name}</strong>
-                  </div>
-                  <p>
-                    {span.text.slice(0, 130) || `[${span.type}]`}
-                    {span.text.length > 130 ? '…' : ''}
-                  </p>
-                  {span.start !== undefined && (
-                    <small>
-                      选取字符 {span.start}–{span.end}
-                    </small>
-                  )}
-                  <div className="tray-actions">
-                    <button
-                      aria-label={`片段 ${index + 1} 上移`}
-                      disabled={index === 0}
-                      onClick={() => reorder(index, -1)}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      aria-label={`片段 ${index + 1} 下移`}
-                      disabled={index === selections.length - 1}
-                      onClick={() => reorder(index, 1)}
-                    >
-                      ↓
-                    </button>
-                    <button
-                      aria-label={`移除片段 ${index + 1}`}
-                      onClick={() => remove(spanKey(span))}
-                    >
-                      移除
-                    </button>
-                  </div>
-                </article>
-              ))}
+              {selections.map((span, index) => {
+                const text = Array.from(span.text);
+                const spanLength =
+                  span.start !== undefined && span.end !== undefined
+                    ? span.end - span.start
+                    : text.length;
+                const preview = text.slice(0, 130).join('');
+                return (
+                  <article key={spanKey(span)} className="tray-item">
+                    <div>
+                      <span className="block-number">{String(index + 1).padStart(2, '0')}</span>
+                      <strong title={span.source_name}>{span.source_name}</strong>
+                    </div>
+                    <p>
+                      {preview || `[${span.type}]`}
+                      {spanLength > Math.min(130, text.length) ? '…' : ''}
+                    </p>
+                    {span.start !== undefined && (
+                      <small>
+                        选取字符 {span.start}–{span.end}
+                      </small>
+                    )}
+                    <div className="tray-actions">
+                      <button
+                        aria-label={`片段 ${index + 1} 上移`}
+                        disabled={index === 0}
+                        onClick={() => reorder(index, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        aria-label={`片段 ${index + 1} 下移`}
+                        disabled={index === selections.length - 1}
+                        onClick={() => reorder(index, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        aria-label={`移除片段 ${index + 1}`}
+                        onClick={() => remove(spanKey(span))}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
             {!selections.length && (
               <Empty title="选择要采用的内容" icon="workspace">

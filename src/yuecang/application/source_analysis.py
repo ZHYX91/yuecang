@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import ExitStack
 
 from yuecang.core.source_analysis import AnalysisLimits, align_fragments, identifier, inspect_source, span
 from yuecang.storage.project import DomainError, canonical, uid
@@ -25,38 +26,42 @@ class SourceAnalysis:
             raise DomainError("analysis_budget", "来源提取结果超过本次分析预算，请按较小来源处理")
         return self.wb.source(source_id)
 
-    def _fragments(self, rows, *, sources=None, job=None):
-        blocks_by_source = {source_id: {b["id"]: b for b in source["blocks"]}
-                            for source_id, source in (sources or {}).items()}
+    def _fragments(self, rows, *, readers=None, job=None):
+        readers = {} if readers is None else readers.copy()
         fragments = []
         total = loaded_bytes = 0
-        incomplete = False
-        for row in rows:
-            self._check(job)
-            source_id = row["source_id"]
-            if source_id not in blocks_by_source:
-                if len(blocks_by_source) >= 32:
-                    incomplete = True
-                    break
-                source_row = self.project.row("sources", source_id)
-                loaded_bytes += self.project.object_path(source_row["blocks_sha"]).stat().st_size if source_row["blocks_sha"] else 0
-                if loaded_bytes > 32 * 1024**2:
-                    incomplete = True
-                    break
-                blocks_by_source[source_id] = {b["id"]: b for b in self._source(source_id)["blocks"]}
-            block = blocks_by_source[source_id].get(row["block_id"])
-            if block is None or not 0 <= row["start"] <= row["end"] <= len(block["text"]):
-                raise DomainError("analysis_provenance", "已归属范围与来源不一致，需先核查书库")
-            text = block["text"][row["start"]:row["end"]]
-            if total + len(text) > self.limits.max_chars:
-                incomplete = True
-                break
-            total += len(text)
-            fragments.append({"span": span(row["source_id"], row["block_id"], row["start"], row["end"]),
-                              "book_id": row["book_id"], "edition_id": row["edition_id"],
-                              "text": text, "type": block.get("type", "paragraph"), "level": block.get("level"),
-                              "resources": block.get("resources", []), "attributes": block.get("attributes", {})})
-        return fragments, incomplete
+        previous = None
+        preview = self.wb.sources.preview
+        with ExitStack() as stack:
+            for row in rows:
+                self._check(job)
+                source_id, bid = row["source_id"], row["block_id"]
+                if source_id not in readers:
+                    if len(readers) >= 32:
+                        return fragments, True
+                    source = preview.header(source_id)
+                    readers[source_id] = stack.enter_context(preview.open(source))
+                file, index = readers[source_id]
+                number = index.positions.get(bid) if index is not None else None
+                start, end = row["start"], row["end"]
+                if number is None or not 0 <= start <= end <= index.text_lengths[number]:
+                    raise DomainError("analysis_provenance", "已归属范围与来源不一致，需先核查书库")
+                total += end - start
+                if total > self.limits.max_chars:
+                    return fragments, True
+                key = source_id, number
+                if previous != key:
+                    loaded_bytes += index.document.lengths[number]
+                    if loaded_bytes > 32 * 1024**2:
+                        return fragments, True
+                    block = index.block(file, number)
+                    previous = key
+                fragments.append({"span": span(source_id, bid, start, end),
+                                  "book_id": row["book_id"], "edition_id": row["edition_id"],
+                                  "text": block["text"][start:end], "type": block.get("type", "paragraph"),
+                                  "level": block.get("level"), "resources": block.get("resources", []),
+                                  "attributes": block.get("attributes", {})})
+        return fragments, False
 
     def inspect(self, source_id, *, job=None):
         self._check(job)
@@ -104,24 +109,26 @@ class SourceAnalysis:
         if edition["book_id"] != book_id or left_source_id == right_source_id:
             raise DomainError("alignment_scope", "请选择同一图书版本下的两个不同来源")
         sides, loading_incomplete = [], False
+        preview = self.wb.sources.preview
         for source_id in (left_source_id, right_source_id):
-            source = self._source(source_id)
+            source = preview.header(source_id)
             with self.project.connect() as db:
                 rows = db.execute("SELECT * FROM assignments WHERE book_id=? AND edition_id=? AND source_id=? ORDER BY rowid LIMIT ?",
                                   (book_id, edition_id, source_id, self.limits.max_blocks + 1)).fetchall()
             if not rows:
                 raise DomainError("alignment_scope", "双方来源须先明确归属到所选图书和版本；不会跨版本推测对齐")
-            order = {b["id"]: i for i, b in enumerate(source["blocks"])}
-            ordered = sorted(rows[:self.limits.max_blocks], key=lambda r: (order.get(r["block_id"], -1), r["start"], r["end"]))
-            # The union preserves the exact covered range when assignments overlap.
-            merged = []
-            for row in ordered:
-                previous = merged[-1] if merged else None
-                if previous and previous["block_id"] == row["block_id"] and row["start"] < previous["end"]:
-                    previous["end"] = max(previous["end"], row["end"])
-                else:
-                    merged.append(dict(row))
-            fragments, incomplete = self._fragments(merged, sources={source_id: source}, job=job)
+            with preview.open(source) as (file, index):
+                order = index.positions if index is not None else {}
+                ordered = sorted(rows[:self.limits.max_blocks], key=lambda r: (order.get(r["block_id"], -1), r["start"], r["end"]))
+                # The union preserves the exact covered range when assignments overlap.
+                merged = []
+                for row in ordered:
+                    previous = merged[-1] if merged else None
+                    if previous and previous["block_id"] == row["block_id"] and row["start"] < previous["end"]:
+                        previous["end"] = max(previous["end"], row["end"])
+                    else:
+                        merged.append(dict(row))
+                fragments, incomplete = self._fragments(merged, readers={source_id: (file, index)}, job=job)
             loading_incomplete |= incomplete or len(rows) > self.limits.max_blocks
             sides.append(fragments)
         result = align_fragments(*sides, limits=self.limits, check=lambda: self._check(job))

@@ -10,6 +10,7 @@ import json
 import re
 from pathlib import Path
 import time
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from PIL import Image
@@ -35,6 +36,7 @@ def main():
         scan.save(image)
     events = []
     errors = []
+    source_requests = []
     started = time.time()
 
     with sync_playwright() as playwright:
@@ -43,6 +45,8 @@ def main():
         page = context.new_page()
         page.set_default_timeout(20000)
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: source_requests.append(urlsplit(request.url))
+                if request.method == "GET" and "/api/sources/" in request.url else None)
 
         def step(name):
             events.append({"step": name, "elapsed_seconds": round(time.time() - started, 2)})
@@ -104,6 +108,12 @@ def main():
             page.get_by_label("右侧来源", exact=True).select_option(label=second.name)
             page.get_by_role("button", name="比较左右来源", exact=True).click()
             expect(page.get_by_text("存在差异，需确认版本关系", exact=True)).to_be_visible()
+            assert any(re.fullmatch(r"/api/sources/[^/]+/blocks", request.path)
+                       and parse_qs(request.query).get("search") == ["晨光从窗前洒落"]
+                       for request in source_requests), "source search must request a server-side block page"
+            assert not [request.path for request in source_requests
+                        if re.fullmatch(r"/api/sources/[^/]+", request.path)
+                        and parse_qs(request.query).get("summary") != ["true"]], "source UI fetched an entire extraction"
             while page.locator(".notice button").count():
                 page.locator(".notice button").first.click()
             page.evaluate("window.scrollTo(0, 0)")

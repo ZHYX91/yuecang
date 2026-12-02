@@ -84,7 +84,6 @@ class SourceLocationIndex:
         self.windows = OrderedDict()
         self.weight = 0
         self.lock = Lock()
-        self.pdf_pages = OrderedDict()
 
     def window(self, key, wb, db, book_id, verified, build):
         with self.lock:
@@ -105,21 +104,3 @@ class SourceLocationIndex:
             self.windows[key] = result
             self.weight += result.weight
         return result
-
-    def pdf_targets(self, sha, page, index, file):
-        key = sha, page
-        with self.lock:
-            if key in self.pdf_pages:
-                self.pdf_pages.move_to_end(key)
-                return self.pdf_pages[key]
-        targets = {}
-        for i in range(len(index.starts)):
-            block = index.block(file, i)
-            if (block.get("locator") or {}).get("page") == page:
-                targets[block["id"]] = (0, len(block["text"]))
-        if len(targets) <= 256 and all(len(k) <= 128 for k in targets):
-            with self.lock:
-                self.pdf_pages[key] = targets
-                if len(self.pdf_pages) > 32:
-                    self.pdf_pages.popitem(last=False)
-        return targets

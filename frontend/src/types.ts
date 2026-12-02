@@ -144,38 +144,6 @@ export const textRecoveryPayload = (preview: RecordData) => ({
   repair: preview.repair,
   expected_blocks_sha: preview.expected_blocks_sha,
 });
-export const sourceSpansToSelections = (
-  spans: RecordData[],
-  sources: RecordData[],
-): SelectedSpan[] =>
-  spans.map((span) => {
-    const detail = sources.find((item) => (item.source?.id || item.id) === span.source_id);
-    const source = detail?.source || detail;
-    const block = (detail?.blocks || source?.blocks || []).find(
-      (item: Block) => item.id === span.block_id,
-    );
-    if (!source || !block) throw new Error('来源范围已无法读取，请重新分析后再选择。');
-    const characters = Array.from(textOf(block));
-    const start = span.start ?? 0;
-    const end = span.end ?? characters.length;
-    if (
-      !Number.isInteger(start) ||
-      !Number.isInteger(end) ||
-      start < 0 ||
-      end < start ||
-      end > characters.length
-    )
-      throw new Error('来源范围不完整，请重新分析后再选择。');
-    return {
-      source_id: span.source_id,
-      block_id: span.block_id,
-      start,
-      end,
-      text: characters.slice(start, end).join(''),
-      source_name: nameOf(source),
-      type: block.type,
-    };
-  });
 export const normalizeRecord = (item: RecordData): RecordData => ({
   ...item,
   status: item.status ?? item.state,

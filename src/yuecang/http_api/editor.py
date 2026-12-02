@@ -1,8 +1,15 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+import asyncio
+import json
+from contextlib import suppress
+from threading import Event
+
+from fastapi import APIRouter, Request
+from starlette.concurrency import run_in_threadpool
 
 from yuecang.ai import ReviewService
+from yuecang.application.revision_search import RevisionSearch
 from yuecang.storage.project import DomainError
 
 from .requests import fields
@@ -12,6 +19,7 @@ def editor_router(wb):
     project = wb.project
     review = ReviewService(wb)
     pages = wb.document_pages
+    searcher = RevisionSearch(wb)
     router = APIRouter(prefix="/api")
 
     @router.get("/revisions/{revision_id}")
@@ -213,8 +221,40 @@ def editor_router(wb):
     def targets(revision_id: str, number: int = 0, query: str = "", exclude: str = ""):
         return pages.targets(revision_id, number, query, exclude)
 
-    @router.get("/revisions/{revision_id}/search-text")
-    def search_text(revision_id: str):
-        return pages.search_text(revision_id)
+    @router.get("/revisions/{revision_id}/search-chapters")
+    def search_chapters(revision_id: str, offset: int = 0, limit: int = 40):
+        return searcher.chapters(revision_id, offset, limit)
+
+    @router.post("/revisions/{revision_id}/search")
+    async def search(revision_id: str, request: Request):
+        keys = {"query", "regex", "case_sensitive", "whole_word", "chapter_id", "block_ids", "offset", "limit"}
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 128 * 1024:
+                raise DomainError("search_request", "查找请求超出大小上限", 413)
+            body.extend(chunk)
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise DomainError("search_request", "查找参数格式无效") from exc
+        if not isinstance(payload, dict):
+            raise DomainError("search_request", "查找参数格式无效")
+        fields(payload, keys, {"query"})
+
+        cancelled = Event()
+
+        async def watch_disconnect():
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            cancelled.set()
+
+        watcher = asyncio.create_task(watch_disconnect())
+        try:
+            return await run_in_threadpool(searcher.search, revision_id, cancelled, **payload)
+        finally:
+            cancelled.set()
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
 
     return router
