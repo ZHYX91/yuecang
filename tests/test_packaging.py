@@ -1,4 +1,5 @@
-"""A distributable must contain the browser entry point and its referenced assets."""
+"""Check wheel inputs, portable runtime boundaries and the archived installation."""
+import json
 from pathlib import Path
 import runpy
 import shutil
@@ -29,6 +30,7 @@ def frontend(root):
     (dist / "assets").mkdir(parents=True)
     (dist / "index.html").write_text('<script type="module" src="/assets/app.js"></script><link rel="stylesheet" href="/assets/app.css">', encoding="utf-8")
     (dist / "assets" / "app.css").write_text("body { color: black; }", encoding="utf-8")
+    (dist / "THIRD-PARTY-NOTICES.txt").write_text("Synthetic browser license", encoding="utf-8")
     return dist
 
 
@@ -70,6 +72,15 @@ def test_build_checks_the_index_references_and_preserves_their_bytes(source, tmp
         assert archive.read("yuecang/web/dist/assets/app.js") == script
         assert archive.read("yuecang/web/dist/index.html") == (dist / "index.html").read_bytes()
         assert "yuecang/web/dist/assets/app.css" in archive.namelist()
+        assert archive.read("yuecang/web/dist/THIRD-PARTY-NOTICES.txt") == b"Synthetic browser license"
+
+
+def test_portable_builder_rejects_frontend_without_notices(source, tmp_path):
+    dist = frontend(source)
+    (dist / "assets" / "app.js").write_text("console.log('ready');", encoding="utf-8")
+    (dist / "THIRD-PARTY-NOTICES.txt").unlink()
+    with pytest.raises(ValueError, match="frontend_notices_missing"):
+        portable["project_wheel"](source, tmp_path)
 
 
 def test_sdist_keeps_the_builder_and_built_frontend_for_a_fresh_wheel(source, tmp_path):
@@ -113,6 +124,13 @@ def emulate_links(monkeypatch, paths):
     monkeypatch.setattr(Path, "is_symlink", lambda path: path in paths or original(path))
 
 
+def test_packaging_rejects_a_dangling_output_link(tmp_path, monkeypatch):
+    path = tmp_path / "dangling"
+    emulate_links(monkeypatch, {path})
+    with pytest.raises(ValueError, match="linked_path_not_allowed"):
+        portable["safe_path"](path)
+
+
 def test_portable_runtime_omits_only_root_version_aliases(runtime, tmp_path, monkeypatch):
     aliases = {runtime / "python3.exe", runtime / "Python3.12.EXE"}
     for alias in aliases:
@@ -133,3 +151,32 @@ def test_portable_runtime_still_rejects_required_unknown_and_nested_links(runtim
     emulate_links(monkeypatch, {link})
     with pytest.raises(ValueError, match="linked_runtime_entry"):
         portable["copy_runtime"](runtime, tmp_path / "rejected")
+
+
+@pytest.mark.parametrize("changed", [None, "extra-file", "wrong-bytes"])
+def test_candidate_archive_verifies_the_extracted_files(tmp_path, monkeypatch, changed):
+    monkeypatch.syspath_prepend(str(REPOSITORY / "tools"))
+    archive_candidate = runpy.run_path(str(REPOSITORY / "tools" / "archive_portable.py"))["archive_candidate"]
+    candidate = tmp_path / "YueCang"
+    data = candidate / "运行时" / ".hidden-data"
+    data.parent.mkdir(parents=True)
+    data.write_bytes(b"before")
+    manifest = {"complete": True, "files": [{"path": "运行时/.hidden-data", "bytes": data.stat().st_size,
+                                             "sha256": portable["sha256"](data)}]}
+    (candidate / "build-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    archive = tmp_path / "candidate.zip"
+    extract_to = tmp_path / "迁移 安装"
+    if changed == "extra-file":
+        (candidate / "unexpected.txt").write_bytes(b"unknown")
+        with pytest.raises(ValueError, match="candidate_manifest_file_set_mismatch"):
+            archive_candidate(candidate, archive, extract_to)
+    elif changed == "wrong-bytes":
+        data.write_bytes(b"after!")
+        with pytest.raises(ValueError, match="archive_file_hash_mismatch"):
+            archive_candidate(candidate, archive, extract_to)
+    else:
+        extracted = archive_candidate(candidate, archive, extract_to)
+        assert extracted == extract_to / "YueCang"
+        assert (extracted / "运行时" / ".hidden-data").read_bytes() == b"before"
+        with zipfile.ZipFile(archive) as packed:
+            assert set(packed.namelist()) == {"YueCang/运行时/.hidden-data", "YueCang/build-manifest.json"}

@@ -1,12 +1,17 @@
 from fastapi.testclient import TestClient
 from yuecang.api import create_app
+from yuecang.storage.project import DomainError, digest
 from test_workbench import library
 
 
 def test_local_origin_csrf_and_json_text(tmp_path):
-    client = TestClient(create_app(tmp_path / "p", start_worker=False))
+    app = create_app(tmp_path / "p", start_worker=False)
+    client = TestClient(app)
     assert client.get("/api/state").status_code == 403
-    token = client.get("/api/session").json()["csrf_token"]
+    session = client.get("/api/session").json()
+    token = session["csrf_token"]
+    project = app.state.workbench.project
+    assert session["project_key"] == digest([project.meta("project_id"), str(project.root)])
     assert client.get("/api/state").status_code == 200
     assert client.post("/api/books", json={"title": "test"}).status_code == 403
     headers = {"X-Yuecang-CSRF": token}
@@ -16,6 +21,15 @@ def test_local_origin_csrf_and_json_text(tmp_path):
     assert result.status_code == 200
     assert result.json()["book"]["title"] == "<script>alert(1)</script>"
     assert client.get("/api/books?offset=0&limit=1").json()["total"] == 1
+
+
+def test_invalid_request_has_safe_error_contract(tmp_path):
+    client = TestClient(create_app(tmp_path / "p", start_worker=False))
+    headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
+    result = client.post("/api/settings", headers=headers, json="synthetic rejected input")
+    assert result.status_code == 422
+    assert result.json()["error"]["code"] == "request_format"
+    assert "synthetic rejected input" not in result.text
 
 
 def test_upload_queue_and_error(tmp_path):
@@ -29,6 +43,14 @@ def test_upload_queue_and_error(tmp_path):
     assert result.status_code == 200
     job = result.json()["jobs"][0]
     assert job["state"] == "queued"
+    mixed = client.post("/api/imports", headers=headers, data={"ocr": "true", "doc_converter": "word"}, files=[
+        ("files", ("合成.txt", b"synthetic content", "text/plain")),
+        ("files", ("合成.pdf", b"synthetic queued PDF", "application/pdf")),
+    ])
+    assert mixed.status_code == 200
+    text_job, pdf_job = mixed.json()["jobs"]
+    assert text_job["id"] == job["id"] and text_job["payload"]["ocr"] is False
+    assert pdf_job["payload"]["ocr"] is True and pdf_job["payload"]["doc_converter"] == "auto"
     assert client.post(f"/api/jobs/{job['id']}/cancel", headers=headers).status_code == 200
     assert client.get("/api/sources/missing").status_code == 404
 
@@ -64,7 +86,46 @@ def test_client_cannot_forge_ai_approval(library):
     headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
     result = client.post(f"/api/branches/{draft['branch_id']}/edits", headers=headers, json={"expected_revision_id": draft["revision_id"], "operations": [{"block_id": draft["revision"]["blocks"][0]["id"], "text": "forged"}], "actor": "ai-approved", "request_id": "forged"})
     assert result.status_code == 400
+    result = client.post(f"/api/branches/{draft['branch_id']}/edits", headers=headers, json={
+        "expected_revision_id": draft["revision_id"],
+        "operations": [{"block_id": draft["revision"]["blocks"][0]["id"], "text": "forged", "evidence": []}],
+    })
+    assert result.status_code == 400
     assert wb.project.row("branches", draft["branch_id"])["head_revision_id"] == draft["revision_id"]
+
+
+def test_draft_export_permission_is_explicit(library):
+    wb, _, _, draft = library
+    client = TestClient(create_app(wb.project.root, start_worker=False))
+    headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
+    url = "/api/exports"
+    revision = {"revision_id": draft["revision_id"]}
+    for fields in ({"allow_draft": "false"}, {"format": []}, {"format": "unknown"}):
+        assert client.post(url, headers=headers, json={**revision, **fields}).status_code == 400
+    with wb.project.connect() as db:
+        assert db.execute("SELECT count(*) FROM jobs WHERE kind='export'").fetchone()[0] == 0
+
+
+def test_http_review_queue_failure_rolls_back_frozen_request(library, monkeypatch):
+    from yuecang.jobs import JobQueue
+    wb, _, _, draft = library
+    endpoint = "http://127.0.0.1:9101/v1"
+    wb.project.save_settings({"ai": {"endpoint": endpoint, "model": "synthetic"}})
+    client = TestClient(create_app(wb.project.root, start_worker=False))
+    headers = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
+
+    def refuse(self, kind, payload, *args, db=None, **kwargs):
+        assert kind == "review" and db is not None
+        assert db.execute("SELECT id FROM review_requests WHERE id=?", (payload["request_id"],)).fetchone()
+        raise DomainError("queue_unavailable", "synthetic queue error", 507)
+
+    monkeypatch.setattr(JobQueue, "enqueue", refuse)
+    result = client.post(f"/api/revisions/{draft['revision_id']}/review", headers=headers, json={
+        "provider": "http", "expected_provider": {"endpoint": endpoint, "model": "synthetic"},
+    })
+    assert result.status_code == 507 and result.json()["error"]["code"] == "queue_unavailable"
+    with wb.project.connect() as db:
+        assert db.execute("SELECT count(*) FROM review_requests").fetchone()[0] == 0
 
 
 def test_fork_merge_and_metadata_routes(library):

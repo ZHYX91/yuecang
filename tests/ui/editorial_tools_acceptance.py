@@ -43,7 +43,7 @@ def main():
         book = post("/api/books", {"title":name})
         draft = post(f"/api/books/{book['id']}/assemble", {"selections":[
             {"source_id":row["id"],"block_id":b["id"]} for b in source["blocks"]]})
-        page.get_by_role("navigation").get_by_role("button", name="图书与版本").click()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("link", name="图书与版本").click()
         page.get_by_placeholder("搜索书名或作者").fill(name)
         page.locator(".book-card").filter(has_text=name).click()
         page.locator(".branch-row").first.click()
@@ -143,7 +143,7 @@ def main():
         corrected = post(f"/api/branches/{initial['branch_id']}/edits", {"expected_revision_id":initial["revision_id"],
             "operations":[{"block_id":final_block["id"],"text":final_block["text"] + "新校"}]})
         page.reload()
-        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name="图书与版本").click()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("link", name="图书与版本").click()
         page.get_by_placeholder("搜索书名或作者").fill(long_title)
         page.locator(".book-card").filter(has_text=long_title).click()
         page.locator(".branch-row").first.click()

@@ -37,7 +37,7 @@ def run(page, base_url, output):
         {"source_id": s["id"], "block_id": s["blocks"][0]["id"]} for s in sources]})
 
     def nav(name):
-        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=name, exact=True).click()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=name, exact=True).click()
 
     def open_head():
         nav("图书与版本")
@@ -112,7 +112,7 @@ def run(page, base_url, output):
             assert kept.evaluate("""(card, options) => card.dispatchEvent(
                 new KeyboardEvent('keydown', {...options, bubbles: true, cancelable: true}))""",
                 {"key": key, **modifiers})
-    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as decision:
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.partition("?")[0].endswith("/decide")) as decision:
         page.keyboard.press("x")
     assert decision.value.ok, decision.value.text()
     expect(cards).to_have_count(2)
@@ -132,20 +132,23 @@ def run(page, base_url, output):
     expect(replacement).to_be_focused()
     replacement.fill("")
     expect(correction.locator("ins")).to_contain_text("删除")
-    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/decide")) as response:
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.partition("?")[0].endswith("/decide")) as response:
         correction.focus()
         page.keyboard.press("a")
     accepted_response = response.value
     assert accepted_response.ok, accepted_response.text()
     corrected = accepted_response.json()
-    assert corrected["revision"]["blocks"][0]["text"] == "他😀来了。"
-    assert corrected["revision"]["changes"][0]["actor"] == "user-adjusted-ai"
+    assert "revision" not in corrected
+    corrected_revision = call("GET", f"/api/revisions/{corrected['revision_id']}")
+    assert corrected_revision["blocks"][0]["text"] == "他😀来了。"
+    assert corrected_revision["changes"][0]["actor"] == "user-adjusted-ai"
 
     joined_card = page.locator(".proposal-card").filter(has_text="同一句被分为两个段落")
     expect(joined_card.locator("del")).to_contain_text("¶")
     expect(joined_card.locator("ins")).to_contain_text("她望向窗外。")
     joined = click_commit(button(joined_card, "接受修改"), "/decide")
-    assert [b["text"] for b in joined["revision"]["blocks"]] == ["他😀来了。", "她望向窗外。\r\n夜深了。"]
+    joined_blocks = call("GET", f"/api/revisions/{joined['revision_id']}/blocks")["blocks"]
+    assert [b["text"] for b in joined_blocks] == ["他😀来了。", "她望向窗外。\r\n夜深了。"]
     button(page, "已接受").click()
     expect(correction.get_by_text("人工调整后实际采纳")).to_be_visible()
     expect(correction.locator(".diff-after ins")).to_contain_text("就")
@@ -253,7 +256,7 @@ def run(page, base_url, output):
          "reason":f"第{i}处", "evidence":[{"source_id":many["id"],"block_id":many["blocks"][0]["id"],"start":i,"end":i+1}]} for i in range(14)]}})
     nav("校订待办")
     if not page.get_by_label("审阅请求", exact=True).is_visible():
-        button(page, "离线审阅请求").click()
+        button(page, "审阅请求").click()
     page.get_by_label("审阅请求", exact=True).select_option(req_id)
     expect(cards).to_have_count(12)
     cards.last.focus()

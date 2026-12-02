@@ -5,44 +5,67 @@ from yuecang.core.text_diff import compare_texts
 from yuecang.storage.project import DomainError, uid
 
 
+_BRANCH_HISTORY = """WITH RECURSIVE
+    moves AS MATERIALIZED (
+        SELECT id, created, json_extract(payload,'$.revision_id') AS revision_id,
+               json_extract(payload,'$.previous_revision_id') AS previous_id
+        FROM events WHERE kind='branch.selected' AND object_id=:branch_id
+    ),
+    current_path(id) AS (
+        SELECT :head WHERE :head IS NOT NULL
+        UNION SELECT r.parent_id FROM revisions r JOIN current_path p ON r.id=p.id
+              WHERE r.parent_id IS NOT NULL
+    ),
+    history(id) AS (
+        SELECT id FROM current_path
+        UNION SELECT previous_id FROM moves WHERE previous_id IS NOT NULL
+        UNION SELECT r.parent_id FROM revisions r JOIN history h ON r.id=h.id
+              WHERE r.parent_id IS NOT NULL
+    )
+"""
+
+
+def select_revision(wb, branch_id, expected_revision_id, revision_id):
+    if not isinstance(revision_id, str) or not revision_id:
+        raise DomainError("revision_history", "请提供有效的历史修订标识")
+    with wb.project.transaction() as db:
+        branch = wb.project.row("branches", branch_id, db)
+        if branch["head_revision_id"] != expected_revision_id:
+            raise DomainError("revision_conflict", "分支已变化", 409)
+        revision = wb.project.row("revisions", revision_id, db)
+        if branch["book_id"] != revision["book_id"]:
+            raise DomainError("revision_book", "不能选择另一图书的修订")
+        if revision_id != expected_revision_id:
+            binding = {"branch_id": branch_id, "head": expected_revision_id, "target": revision_id}
+            allowed = db.execute(_BRANCH_HISTORY + "SELECT 1 FROM history WHERE id=:target", binding).fetchone()
+            if not allowed:
+                raise DomainError("revision_history", "所选修订不在本分支的时间线中", 409)
+            db.execute("UPDATE branches SET head_revision_id=?,version=version+1 WHERE id=?", (revision_id, branch_id))
+            wb.project.event(db, "branch.selected", branch_id, {
+                "revision_id": revision_id, "previous_revision_id": expected_revision_id,
+            })
+    return {"revision_id": revision_id, "branch_id": branch_id}
+
+
 def revision_timeline(wb, branch_id, offset=0, limit=20):
     if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
         raise DomainError("pagination", "修订时间线分页参数无效")
     with wb.project.connect() as db:
         db.execute("BEGIN")
         branch = wb.project.row("branches", branch_id, db)
-        rows = db.execute("""
-            WITH RECURSIVE
-            moves AS MATERIALIZED (
-                SELECT id, created, json_extract(payload,'$.revision_id') AS revision_id,
-                       json_extract(payload,'$.previous_revision_id') AS previous_id
-                FROM events WHERE kind='branch.selected' AND object_id=?
-            ),
-            current_path(id) AS (
-                SELECT ? WHERE ? IS NOT NULL
-                UNION ALL
-                SELECT r.parent_id FROM revisions r JOIN current_path p ON r.id=p.id
-                WHERE r.parent_id IS NOT NULL
-            ),
-            history(id) AS (
-                SELECT id FROM current_path
-                UNION SELECT previous_id FROM moves WHERE previous_id IS NOT NULL
-                UNION
-                SELECT r.parent_id FROM revisions r JOIN history h ON r.id=h.id
-                WHERE r.parent_id IS NOT NULL
-            ),
+        rows = db.execute(_BRANCH_HISTORY + """,
             entries AS MATERIALIZED (
                 SELECT 'revision' AS category, r.id, r.id AS revision_id, r.created, NULL AS name
                 FROM history h JOIN revisions r ON r.id=h.id
                 UNION ALL
                 SELECT 'checkpoint', id, revision_id, created, name
-                FROM revision_checkpoints WHERE branch_id=?
+                FROM revision_checkpoints WHERE branch_id=:branch_id
                 UNION ALL
                 SELECT 'restore', CAST(id AS TEXT), revision_id, created, NULL
                 FROM moves WHERE revision_id IS NOT NULL
             ),
             page AS MATERIALIZED (
-                SELECT * FROM entries ORDER BY created DESC, category, id LIMIT ? OFFSET ?
+                SELECT * FROM entries ORDER BY created DESC, category, id LIMIT :limit OFFSET :offset
             )
             SELECT tally.total, p.*, r.parent_id, r.status,
                    EXISTS(SELECT 1 FROM current_path WHERE id=r.id) AS on_current_path,
@@ -54,7 +77,7 @@ def revision_timeline(wb, branch_id, offset=0, limit=20):
                 SELECT id FROM operations WHERE output_revision=p.revision_id ORDER BY rowid LIMIT 1
             )
             ORDER BY p.created DESC, p.category, p.id
-        """, (branch_id, branch["head_revision_id"], branch["head_revision_id"], branch_id, limit, offset)).fetchall()
+        """, {"branch_id": branch_id, "head": branch["head_revision_id"], "limit": limit, "offset": offset}).fetchall()
     total = rows[0]["total"]
     items = []
     for row in rows:
@@ -82,6 +105,10 @@ def create_checkpoint(wb, branch_id, expected_revision_id, name):
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
         raise DomainError("checkpoint_name", "请输入 1 至 120 字的检查点名称")
     name = name.strip()
+    try:
+        name.encode("utf-8")
+    except UnicodeError as exc:
+        raise DomainError("checkpoint_name", "检查点名称包含无效字符") from exc
     with wb.project.transaction() as db:
         branch = wb.project.row("branches", branch_id, db)
         if branch["head_revision_id"] != expected_revision_id:
@@ -289,3 +316,30 @@ def reinsert_block(wb, branch_id, expected_revision_id, removal_id, before_block
     record = {"id": uid(), "type": "reinsert_block", "removal_id": removal_id, "output_block": block["id"],
               "before_block_id": before_block_id}
     return wb._commit_edits(branch, revision, blocks, [record], "user", None, None)
+
+
+def list_ancestors(wb, revision_id, branch_id, offset=0, limit=30):
+    if not 0 <= offset < 2**63 or not 1 <= limit <= 100:
+        raise DomainError("pagination", "对照修订分页参数无效")
+    with wb.project.connect() as db:
+        revision = wb.project.row("revisions", revision_id, db)
+        branch = wb.project.row("branches", branch_id, db)
+        if revision["book_id"] != branch["book_id"]:
+            raise DomainError("revision_book", "修订与分支不属于同一本书")
+        rows = db.execute("""
+            WITH RECURSIVE ancestors(id, parent_id, created, depth) AS (
+                SELECT id, parent_id, created, 1 FROM revisions WHERE id=?
+                UNION ALL
+                SELECT r.id, r.parent_id, r.created, a.depth+1
+                FROM ancestors a JOIN revisions r ON r.id=a.parent_id
+            ), page AS MATERIALIZED (
+                SELECT id, created, depth FROM ancestors ORDER BY depth LIMIT ? OFFSET ?
+            )
+            SELECT tally.total, p.id, p.created, p.depth,
+                   (SELECT name FROM revision_checkpoints c
+                    WHERE c.branch_id=? AND c.revision_id=p.id ORDER BY c.created DESC, c.id LIMIT 1) AS checkpoint
+            FROM (SELECT count(*) AS total FROM ancestors) tally LEFT JOIN page p ON 1
+            ORDER BY p.depth
+        """, (revision["parent_id"], limit, offset, branch_id)).fetchall()
+    return {"items": [{key: row[key] for key in ("id", "created", "depth", "checkpoint")}
+                      for row in rows if row["id"] is not None], "total": rows[0]["total"]}

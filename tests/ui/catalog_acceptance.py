@@ -90,7 +90,7 @@ def exercise(page, base, library, output, checks):
         raise AssertionError(f"Synthetic job did not complete: {job_id}")
 
     def nav(label):
-        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=label, exact=True).click()
+        page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=label, exact=True).click()
 
     upload = request.post(base + "/api/imports", headers=headers, multipart={
         "files": {"name": "synthetic-catalog.txt", "mimeType": "text/plain", "buffer": TEXT.encode()},

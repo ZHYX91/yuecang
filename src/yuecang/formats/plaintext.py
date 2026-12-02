@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from collections import defaultdict
 from functools import cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .common import ExtractionError, ExtractionResult, MAX_MEMBER_BYTES, resource_bytes
+from .common import ExtractionError, ExtractionResult, MAX_MEMBER_BYTES, resource_file
 from yuecang.core.encoding import decode, repair_text, text_issues
 
 
@@ -13,13 +15,6 @@ from yuecang.core.encoding import decode, repair_text, text_issues
 def markdown_parser():
     from markdown_it import MarkdownIt
     return MarkdownIt("commonmark").enable("table")
-
-
-def decode_text(raw: bytes) -> tuple[str, str, bool]:
-    try:
-        return decode(raw)
-    except ValueError as exc:
-        raise ExtractionError(str(exc)) from exc
 
 
 def _local_images(path: Path, tokens, directory: Path | None, result: ExtractionResult) -> list[dict]:
@@ -39,7 +34,7 @@ def _local_images(path: Path, tokens, directory: Path | None, result: Extraction
             if not candidate.is_file() or candidate.stat().st_size > MAX_MEMBER_BYTES:
                 result.issue("resource_missing", "资源缺失或超过大小上限", reference=href)
                 continue
-            resource = resource_bytes(candidate.read_bytes(), candidate.name, directory)
+            resource = resource_file(candidate, candidate.name, directory)
             resource["original_reference"] = href
             images.append(resource)
         if token.children:
@@ -94,13 +89,22 @@ def extract_plain(path: Path, *, markdown: bool, resource_dir: Path | None, enco
             spans.append((a, b, kind, int(token.tag[1:]) if kind == "heading" else None, token.type))
     if not spans:
         spans = [(0, len(lines), "paragraph", None, "unmapped")]
+    # A top-level span owns every nested token whose line map starts inside it.
+    # Assign image-bearing tokens once instead of rescanning the document for each span.
+    span_starts = [a for a, _, _, _, _ in spans]
+    image_tokens = defaultdict(list)
+    for token in tokens:
+        if token.map and (token.children or token.type == "image"):
+            line = token.map[0]
+            index = bisect_right(span_starts, line) - 1
+            if index >= 0 and line < spans[index][1]:
+                image_tokens[index].append(token)
     cursor = 0
-    for a, b, kind, level, token_type in spans:
+    for index, (a, b, kind, level, token_type) in enumerate(spans):
         start, end = offsets[a], offsets[b]
         if start > cursor:
             result.add("paragraph", text[cursor:start], {"start": cursor, "end": start, "offset_space": "decoded_codepoints"}, attributes={"raw_markdown": True, "markdown_block_type": "unmapped"})
-        selected = [t for t in tokens if t.map and a <= t.map[0] < b]
-        resources = _local_images(path, selected, resource_dir, result)
+        resources = _local_images(path, image_tokens.get(index, ()), resource_dir, result)
         result.add(kind, text[start:end], {"start": start, "end": end, "offset_space": "decoded_codepoints"},
                    level=level, attributes={"raw_markdown": True, "markdown_block_type": token_type}, resources=resources)
         cursor = end

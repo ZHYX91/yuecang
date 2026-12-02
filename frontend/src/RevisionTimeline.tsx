@@ -27,6 +27,7 @@ const labels: Record<string, string> = {
 };
 const day = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full' });
 const clock = new Intl.DateTimeFormat('zh-CN', { timeStyle: 'medium' });
+const eventKey = (row: RecordData) => row.category + '/' + row.id;
 
 function label(item: RecordData) {
   if (item.category === 'checkpoint') return item.name;
@@ -51,7 +52,6 @@ export default function RevisionTimeline({
   const closed = useRef(false);
   const [selected, setSelected] = useState('');
   const rows = useCollection(`branches/${branch.id}/timeline`, {}, 16);
-  const eventKey = (row: RecordData) => row.category + '/' + row.id;
   const item = rows.items.find(row => eventKey(row) === selected) || rows.items[0];
   const head = branch.head_revision_id;
   useEffect(() => {
@@ -64,10 +64,12 @@ export default function RevisionTimeline({
     onClose();
   };
   const dismiss = () => {
-    dialog.current?.close();
+    if (!dialog.current?.open) return;
+    dialog.current.close();
     finishClose();
   };
   const navigate: Navigate = (id, focus) => {
+    if (!dialog.current?.open) return;
     dismiss();
     onNavigate(id, focus);
   };
@@ -135,11 +137,19 @@ function RevisionEntry({
   const [mode, setMode] = useState<'previous' | 'current'>('previous');
   const [confirmedHead, setConfirmedHead] = useState<string>();
   const [restoreProblem, setRestoreProblem] = useState(false);
+  const restoreButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
   const id: string = item.revision_id;
   const canCompareHead = id !== head && item.on_current_path;
   const compareHead = canCompareHead && (mode === 'current' || !item.parent_id);
   const after = compareHead ? head : id;
   const before = compareHead ? id : item.parent_id;
+  useEffect(() => {
+    if (confirmedHead) cancelButton.current?.focus();
+    else if (restoreFocus.current) restoreButton.current?.focus();
+    restoreFocus.current = false;
+  }, [confirmedHead]);
   return (
     <section className="timeline-detail" aria-label="修订详情">
       <div className="timeline-detail-title">
@@ -150,22 +160,27 @@ function RevisionEntry({
       <div className="timeline-actions">
         {id !== viewing && <button type="button" className="button small" disabled={dirty || !!busy}
           onClick={() => onNavigate(id)}>打开此版本</button>}
-        {id !== head && !confirmedHead && <button type="button" className="button small" disabled={dirty || !!busy}
+        {id !== head && !confirmedHead && <button ref={restoreButton} type="button" className="button small" disabled={dirty || !!busy}
           onClick={() => {
             setRestoreProblem(false);
             setConfirmedHead(head);
           }}>恢复整稿</button>}
       </div>
-      {confirmedHead && <div className="timeline-confirm">
-        <p>将此版本设为当前稿。之后保存的版本仍可从时间线打开。</p>
+      {confirmedHead && <div className="timeline-confirm" role="group" aria-label="确认整稿恢复">
+        <p id="timeline-confirm-text">将此版本设为当前稿。之后保存的版本仍可从时间线打开。</p>
         {confirmedHead !== head && <p role="alert">当前稿已更新。请取消并核对新版本后再恢复。</p>}
         <div className="timeline-actions">
-          <button type="button" className="button primary small" disabled={dirty || !!busy || confirmedHead !== head}
+          <button type="button" className="button primary small" aria-describedby="timeline-confirm-text"
+            disabled={dirty || !!busy || confirmedHead !== head}
             onClick={async () => {
               if (await onRestore(id, confirmedHead)) setConfirmedHead(undefined);
               else setRestoreProblem(true);
             }}>确认恢复整稿</button>
-          <button type="button" className="button small" onClick={() => setConfirmedHead(undefined)}>取消</button>
+          <button ref={cancelButton} type="button" className="button small" aria-describedby="timeline-confirm-text"
+            disabled={!!busy} onClick={() => {
+              restoreFocus.current = true;
+              setConfirmedHead(undefined);
+            }}>取消</button>
         </div>
         {restoreProblem && <p role="alert">恢复未完成。请核对当前稿后再试。</p>}
       </div>}
@@ -219,7 +234,8 @@ function TimelineChanges({
         {changes.items.map(row => {
           const number = row.number ?? row.old_number;
           const text = row.kind === 'current_only' ? '新增或结构变化' : row.kind === 'historical_only'
-            ? '删除或结构变化' : row.reordered ? '顺序变化' : '正文或来源变化';
+            ? '删除或结构变化' : row.kind === 'changed'
+              ? (row.reordered ? '正文或来源及顺序变化' : '正文或来源变化') : '顺序变化';
           return <li key={row.kind + (row.block_id || row.old_id)}>
             <strong>第 {number} 块</strong> <span>{text}</span>
             <p>{row.excerpt || '（空块）'}</p>
@@ -239,6 +255,9 @@ function TimelineChanges({
                 <div><strong>改动前</strong><HighlightedText value={diff.historical_text} changes={diff.differences} side="before" /></div>
                 <div><strong>改动后</strong><HighlightedText value={diff.current_text} changes={diff.differences} side="after" /></div>
                 {diff.coarse && <p>改动范围较大，已按整块对照。</p>}
+                {!diff.differences.length && <p className="muted">
+                  {diff.changed ? '文字相同，块属性或来源记录有变化。' : '此块的文字与来源一致。'}
+                </p>}
                 {canRestore && diff.changed && <button type="button" className="button small" disabled={disabled}
                   onClick={async () => {
                     setRestoreProblem(false);

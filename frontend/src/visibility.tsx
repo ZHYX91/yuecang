@@ -1,5 +1,6 @@
 import {
   createContext,
+  Suspense,
   useContext,
   useEffect,
   type DependencyList,
@@ -16,10 +17,21 @@ export function VisiblePanel({ active, children }: Props) {
   return <Visible.Provider value={parent && active}>{children}</Visible.Provider>;
 }
 
-export function Screen({ active, children }: Props) {
+export function Screen({ active, suspended = false, children }: Props & { suspended?: boolean }) {
+  const visible = active && !suspended;
   return (
-    <VisiblePanel active={active}>
-      <div hidden={!active}>{children}</div>
+    <VisiblePanel active={visible}>
+      <div hidden={!visible}>
+        <Suspense
+          fallback={
+            <p className="screen-loading" role="status">
+              正在打开页面…
+            </p>
+          }
+        >
+          {children}
+        </Suspense>
+      </div>
     </VisiblePanel>
   );
 }

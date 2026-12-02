@@ -5,6 +5,7 @@ from collections import Counter, OrderedDict, defaultdict
 from threading import Lock
 
 from .review_scope import chapters
+from .structure import has_manuscript_content
 
 from yuecang.storage.project import DomainError, canonical, uid
 
@@ -207,7 +208,7 @@ QUALITY_CATEGORIES = ("empty", "empty_chapter", "empty_heading", "duplicate", "s
 
 
 def _scan_blocks(blocks, format, report):
-    if not blocks:
+    if not has_manuscript_content(blocks):
         report("empty", "整理稿没有内容")
     headings = []  # (level, block number, had body)
     seen = {}

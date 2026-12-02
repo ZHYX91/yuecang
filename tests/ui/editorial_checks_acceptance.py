@@ -26,7 +26,7 @@ def verify(page, base_url):
     page.goto(base_url)
     nav = page.get_by_role("navigation", name="工作台导航")
     def open_draft():
-        nav.get_by_role("button", name="图书与版本", exact=True).click()
+        nav.get_by_role("link", name="图书与版本", exact=True).click()
         page.get_by_placeholder("搜索书名或作者").fill(title)
         page.locator(".book-card").filter(has_text=title).click()
         page.locator(".branch-row").first.click()
@@ -58,7 +58,7 @@ def verify(page, base_url):
         save(records.get_by_role("button", name="添加词条"), "/terms")
         expect(records.locator("li").filter(has_text=spelling).last).to_be_visible()
     def check_export(total):
-        nav.get_by_role("button", name="整理稿导出", exact=True).click()
+        nav.get_by_role("link", name="整理稿导出", exact=True).click()
         page.get_by_label("导出整理稿").select_option(draft["revision_id"])
         page.get_by_role("button", name="纯文本").click()
         panel = page.locator(".export-checks")
@@ -76,7 +76,11 @@ def verify(page, base_url):
     records.get_by_label("批注状态").select_option("resolved")
     expect(records).to_contain_text("此字待核")
     panel = check_export(1)
-    panel.get_by_label("检查项目").select_option("term")
+    category = panel.get_by_label("检查项目")
+    category.focus()
+    category.select_option("term")
+    expect(panel.get_by_role("status")).to_have_text("发现 1 项待核事项")
+    expect(category).to_be_focused()
     panel.get_by_role("button",name="定位正文").click()
     expect(field).to_be_focused()
     assert field.evaluate("(el) => el.value.slice(el.selectionStart, el.selectionEnd)") == "旧塟"

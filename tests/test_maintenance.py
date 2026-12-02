@@ -144,12 +144,44 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(tuple(db.execute("SELECT state,token,lease_until FROM jobs").fetchone()), ("paused", None, None))
             self.assertEqual(db.execute("SELECT count(*) FROM reservations").fetchone()[0], 0)
 
+    def test_restore_marks_uncertain_calls_and_drops_source_process_identities(self):
+        job = self.job("running", age=0, lease=time.time() + 3600)
+        checkpoint = {"external_started": True, "external_finished": False, "last_step": "synthetic",
+                      "worker_id": "old-worker", "task_process": {"pid": 12}, "attempt_processes": {"old-token": {"pid": 12}}}
+        with self.project.transaction() as db:
+            db.execute("UPDATE jobs SET checkpoint=? WHERE id=?", (canonical(checkpoint), job))
+        snapshot = m.backup_project(self.project)
+        destination = self.root / "restored"
+        result = m.restore_project(snapshot["path"], destination)
+        self.assertEqual(result["unresolved_jobs"], 1)
+        restored = Project(destination)
+        row = restored.row("jobs", job)
+        self.assertEqual(row["state"], "needs_attention")
+        self.assertEqual(row["error"], "external_outcome_unknown")
+        self.assertIsNone(row["token"])
+        self.assertIsNone(row["lease_until"])
+        self.assertEqual(json.loads(row["checkpoint"]), {"external_started": True, "external_finished": False, "last_step": "synthetic"})
+        self.assertEqual(m.cleanup_cache(restored)["mode"], "dry-run")
+
     def test_backup_rejects_stale_job_before_publishing(self):
         self.source()
         job_id = self.job("running", age=0, lease=time.time() + 3600)
         destination = self.root / "stale-backup"
         self.assert_code("stale_job", lambda: m.backup_project(self.project, destination, job={"id": job_id, "token": "old-token"}))
         self.assertFalse(destination.exists())
+
+    def test_resumed_backup_job_reuses_verified_published_snapshot(self):
+        self.source()
+        queue = m.JobQueue(self.project)
+        job = queue.enqueue("backup", {})
+        first = queue.claim()
+        report = m.backup_project(self.project, job=first)
+        queue.pause(job["id"])
+        queue.resume(job["id"])
+        retried = queue.claim()
+        with patch.object(m, "_snapshot_contents", side_effect=AssertionError("retry should not republish")):
+            self.assertEqual(m.backup_project(self.project, job=retried), report)
+        self.assertEqual(list((self.project.root / "backups").iterdir()), [Path(report["path"])])
 
     def test_backup_and_restore_never_overwrite_existing_target(self):
         existing = self.root / "existing"
@@ -180,10 +212,13 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_verify_detects_resource_missing_from_reference_closure(self):
         sha = self.project.put_bytes(b"image", "resource")
-        source_id, _, _ = self.source(resources=[{"sha256": sha}])
+        source_id, _, extracted = self.source(resources=[{"sha256": sha}])
         with self.project.transaction() as db:
+            # A content hash can already exist under a different object kind when it is reused as a document.
+            db.execute("UPDATE objects SET kind='upload' WHERE sha=?", (extracted,))
             db.execute("DELETE FROM object_refs WHERE owner_id=? AND sha=?", (source_id, sha))
         self.assert_code("resource_reference_missing", lambda: m.verify_project(self.project))
+        self.assert_code("resource_reference_missing", lambda: m.backup_project(self.project))
 
     def test_snapshot_manifest_tamper_and_extra_key_are_rejected(self):
         self.source()

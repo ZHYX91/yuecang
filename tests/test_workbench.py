@@ -53,6 +53,30 @@ def test_concurrent_edit_is_compare_and_swap(library):
     assert "revision_conflict" in results
 
 
+def test_restore_accepts_detached_history_and_rejects_other_manuscripts(library):
+    from yuecang.application.merge import fork_revision
+
+    wb, _, book, draft = library
+    branch, original = draft["branch_id"], draft["revision_id"]
+    block_id = draft["revision"]["blocks"][0]["id"]
+    newer = wb.edit(branch, original, [{"block_id": block_id, "text": "历史修改"}])["revision_id"]
+    sibling_branch = fork_revision(wb, original, "另一分支")["id"]
+    sibling = wb.edit(sibling_branch, original, [{"block_id": block_id, "text": "另一方向"}])["revision_id"]
+    independent = wb.create_original(book_id=book["id"])["revision_id"]
+    edition = wb.create_edition(book["id"], "独立版本")
+    alternate = wb.create_original(book_id=book["id"], edition_id=edition["id"])["revision_id"]
+
+    for target in (sibling, independent, alternate):
+        with pytest.raises(DomainError) as rejected:
+            wb.select_revision(branch, newer, target)
+        assert rejected.value.code == "revision_history"
+        assert wb.project.row("branches", branch)["head_revision_id"] == newer
+
+    wb.select_revision(branch, newer, original)
+    wb.select_revision(branch, original, newer)
+    assert wb.project.row("branches", branch)["head_revision_id"] == newer
+
+
 def test_mixed_source_can_feed_two_books(library):
     wb, source, _, _ = library
     second = wb.create_book("另一图书")
@@ -108,6 +132,45 @@ def test_same_bytes_different_format_preserves_distinct_extraction(tmp_path):
     assert a["parser"] != b["parser"]
     assert a["metadata"]["extractor"] != b["metadata"]["extractor"]
     assert wb.import_file(markdown)["duplicate"] is True
+    assert wb.import_file(plain, ocr=True, doc_converter="libreoffice") == {"source_id": a["id"], "duplicate": True}
+
+
+def test_concurrent_import_reuses_committed_extraction(tmp_path, monkeypatch):
+    from threading import Barrier
+    from yuecang import formats
+
+    wb = Workbench(tmp_path / "project")
+    path = tmp_path / "book.txt"
+    path.write_text("由合成材料生成的图书正文。", encoding="utf-8")
+    extract = formats.extract
+    ready = Barrier(2)
+
+    def simultaneous(*args, **kwargs):
+        ready.wait(timeout=5)
+        return extract(*args, **kwargs)
+
+    monkeypatch.setattr(formats, "extract", simultaneous)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: wb.import_file(path), range(2)))
+    assert results[0]["source_id"] == results[1]["source_id"]
+    assert {result["duplicate"] for result in results} == {False, True}
+    with wb.project.connect() as db:
+        assert db.execute("SELECT count(*) FROM sources").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM imports").fetchone()[0] == 2
+
+
+def test_import_fingerprint_sample_is_exact_and_bounded():
+    from yuecang.application.sources import SourceLibrary
+
+    text = "".join(chr(0x4e00 + index) for index in range(2500))
+    blocks = [{"text": text[index:index + 100]} for index in range(0, len(text), 100)]
+    blocks.extend((blocks[0], {"text": "短文"}, {"text": " "}))
+    samples = {"短文"}
+    for block in blocks[:25]:
+        samples.update(block["text"][i:i + 12] for i in range(89))
+    expected = sorted({hashlib.sha256(sample.encode()).hexdigest()[:24] for sample in samples})[:512]
+    assert len(expected) == 512
+    assert SourceLibrary._tokens(blocks) == expected
 
 
 def test_budget_and_hash_failure(tmp_path):
@@ -130,6 +193,23 @@ def test_assignment_uses_default_edition_when_omitted(library):
     wb, source, book, _ = library
     result = wb.assign(book["id"], spans=[{"source_id": source["id"], "block_id": source["blocks"][0]["id"]}])
     assert result["assigned"] == 1
+
+
+def test_analyze_book_without_sources_does_not_scan_another_book(library):
+    wb, source, _, _ = library
+    unassigned = wb.create_book("尚未归属来源的图书")
+    assert wb.analyze(source_id=source["id"])["suggestions"]
+    assert wb.analyze(book_id=unassigned["id"]) == {"suggestions": [], "automatic_merge": False}
+
+
+def test_repeated_assignment_preserves_manual_disposition(library):
+    wb, source, book, _ = library
+    block_id = source["blocks"][0]["id"]
+    wb.dispose(source["id"], block_id, None, None, "attachment", "保留人工说明")
+    before = wb.source(source["id"])["dispositions"]
+    wb.assign(book["id"], spans=[{"source_id": source["id"], "block_id": block_id}])
+    assert wb.source(source["id"])["dispositions"] == before
+    assert next(row for row in before if row["block_id"] == block_id)["kind"] == "attachment"
 
 
 def test_structural_slice_rejected_and_edited_table_exports_current_text(tmp_path):
@@ -218,3 +298,33 @@ def test_export_job_recovers_partial_directory_without_completion_manifest(libra
     wb.export(draft["revision_id"], allow_draft=True, job=job)
     assert not (partial / "partial.tmp").exists()
     assert verify_export(partial)["complete"] is True
+
+
+def test_export_attempt_that_loses_lease_cannot_publish_its_staged_output(library, monkeypatch):
+    from yuecang.application import delivery
+    from yuecang.jobs import JobQueue
+
+    wb, _, _, draft = library
+    queue = JobQueue(wb.project)
+    queue.enqueue("export", {"revision_id": draft["revision_id"], "allow_draft": True})
+    old_job = queue.claim()
+    render = delivery.export_revision
+
+    def pause_after_render(*args, **kwargs):
+        result = render(*args, **kwargs)
+        queue.pause(old_job["id"])
+        queue.resume(old_job["id"])
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery, "export_revision", pause_after_render)
+        with pytest.raises(DomainError) as expired:
+            wb.export(draft["revision_id"], allow_draft=True, job=old_job)
+    assert expired.value.code == "stale_job"
+    assert not (wb.project.root / "exports" / old_job["id"]).exists()
+    assert not list((wb.project.root / "tmp").iterdir())
+
+    new_job = queue.claim()
+    result = wb.export(draft["revision_id"], allow_draft=True, job=new_job)
+    assert result["export_id"] == old_job["id"]
+    assert wb.project.row("exports", result["export_id"])["path"] == "exports/" + old_job["id"]

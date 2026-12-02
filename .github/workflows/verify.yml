@@ -11,6 +11,7 @@ permissions:
 
 env:
   PYTHONUTF8: '1'
+  UV_PYTHON: '3.12'
 
 concurrency:
   group: verify-${{ github.ref }}
@@ -28,7 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
@@ -45,6 +45,12 @@ jobs:
           enable-cache: true
       - name: Install locked development environment
         run: uv sync --locked --extra dev
+      - name: Check the runtime lock export
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.lock
+          git diff --exit-code -- requirements.lock
       - name: Build and test frontend
         shell: bash
         run: |
@@ -110,10 +116,20 @@ jobs:
         run: |
           python tools/build_portable.py --python-runtime "$env:pythonLocation" --uv (Get-Command uv).Source --output "$env:RUNNER_TEMP/YueCang"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Relocate the portable installation
+      - name: Archive and verify the portable installation
+        id: candidate
         run: |
-          New-Item -ItemType Directory "$env:RUNNER_TEMP/portable install 中文"
-          Move-Item "$env:RUNNER_TEMP/YueCang" "$env:RUNNER_TEMP/portable install 中文/YueCang"
+          $manifest = Get-Content "$env:RUNNER_TEMP/YueCang/build-manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.source_dirty -or -not $manifest.source_revision) { throw 'Candidate must identify a clean source commit' }
+          $identity = $manifest.source_revision.Substring(0, 12)
+          $directory = New-Item -ItemType Directory "$env:RUNNER_TEMP/release"
+          $filename = "yuecang-$($manifest.version)-windows-x64.zip"
+          $archive = Join-Path $directory $filename
+          python tools/archive_portable.py --candidate "$env:RUNNER_TEMP/YueCang" --archive "$archive" --extract-to "$env:RUNNER_TEMP/portable install 中文"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $filename" | Set-Content "$directory/SHA256SUMS.txt" -Encoding utf8
+          "name=yuecang-windows-x64-$identity" | Add-Content $env:GITHUB_OUTPUT
       - name: Verify the launcher with a Unicode library path
         run: |
           $created = & "$env:RUNNER_TEMP/portable install 中文/YueCang/start.cmd" --project "$env:RUNNER_TEMP/launcher library 中文" init
@@ -121,9 +137,7 @@ jobs:
           if (-not ($created | ConvertFrom-Json).project) { throw 'Launcher did not initialize a library' }
       - name: Prepare browser driver
         run: |
-          uv sync --locked --extra dev
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --python .venv/Scripts/python.exe playwright==1.62.0
+          uv sync --locked --extra dev --extra browser
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .venv/Scripts/python.exe -m playwright install chromium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -131,20 +145,8 @@ jobs:
         run: |
           .venv/Scripts/python.exe tools/smoke_release.py --python "$env:RUNNER_TEMP/portable install 中文/YueCang/runtime/python.exe" --work-dir "$env:RUNNER_TEMP/portable smoke 中文" --browser auto
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Archive verified candidate
-        id: candidate
-        run: |
-          $manifest = Get-Content "$env:RUNNER_TEMP/portable install 中文/YueCang/build-manifest.json" -Raw | ConvertFrom-Json
-          if ($manifest.source_dirty -or -not $manifest.source_revision) { throw 'Candidate must identify a clean source commit' }
-          $identity = $manifest.source_revision.Substring(0, 12)
-          $directory = New-Item -ItemType Directory "$env:RUNNER_TEMP/release"
-          $filename = "yuecang-$($manifest.version)-windows-x64.zip"
-          $archive = Join-Path $directory $filename
-          Compress-Archive -LiteralPath "$env:RUNNER_TEMP/portable install 中文/YueCang" -DestinationPath $archive
-          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $filename" | Set-Content "$directory/SHA256SUMS.txt" -Encoding utf8
-          Copy-Item "$env:RUNNER_TEMP/portable smoke 中文/smoke-report.json" "$directory/smoke-report.json"
-          "name=yuecang-windows-x64-$identity" | Add-Content $env:GITHUB_OUTPUT
+      - name: Attach verification report
+        run: Copy-Item "$env:RUNNER_TEMP/portable smoke 中文/smoke-report.json" "$env:RUNNER_TEMP/release/smoke-report.json"
       - name: Upload verified candidate
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

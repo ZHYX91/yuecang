@@ -23,16 +23,16 @@ import {
   focusText,
   frozenOffset,
   reviewModes,
-  visibleWhitespace,
   textareaEdit,
   changedRange,
   type ReviewMode,
 } from './editorial';
 import './editorial.css';
-import { WritingSuggestion, WritingToggle, useWritingSuggestions, type Suggestion } from './WritingAssistant';
+import { WritingSuggestion, WritingToggle, configuredModel, modelDestination, useWritingSuggestions, type ModelTarget, type Suggestion } from './WritingAssistant';
 import RevisionAdvanced from './RevisionAdvanced';
 import RevisionHistory from './RevisionHistory';
 import RevisionTimeline from './RevisionTimeline';
+import { BlockChanges, Provenance } from './RevisionBlockDetails';
 import DraftRecovery from './DraftRecovery';
 import { useManuscriptDraft } from './manuscriptDraft';
 
@@ -50,7 +50,8 @@ export default function RevisionEditor({
   onReviewRequest: (id: string) => void;
 }) {
   const { state, run, busy, notify, remember, setHasUnsavedEdits } = useWorkbench();
-  const [provider, setProvider] = useState('offline');
+  const [provider, setProvider] = useState<'offline' | 'http'>('offline');
+  const [reviewTarget, setReviewTarget] = useState<ModelTarget | null>(null);
   const [instruction, setInstruction] = useState(
     '检查错字、OCR 错误和标点。保留原意，不补写缺失内容。',
   );
@@ -65,8 +66,9 @@ export default function RevisionEditor({
   const [checked, setChecked] = useState<{ id: string; number: number; length: number }[]>([]);
   const checkedIds = useMemo(() => checked.map(b => b.id), [checked]);
   const [suggestionDraft, setSuggestionDraft] = useState<{ item: Suggestion; text: string } | null>(null);
-  const [writingConsent, setWritingConsent] = useState<string | null>(null);
+  const [writingConsent, setWritingConsent] = useState<{ modelKey: string; branch: string } | null>(null);
   const appended = useRef<{ revision: string; index: number } | null>(null);
+  const saving = useRef(false);
   const [emptySource, setEmptySource] = useState('');
   const emptySelection = selections.find((s) => spanKey(s) === emptySource);
   const [range, setRange] = useState<RevisionFocus | null>(null);
@@ -75,7 +77,7 @@ export default function RevisionEditor({
   const [readingId, setReadingId] = useState('');
   const fields = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const composer = useRef<HTMLTextAreaElement>(null);
-  const timelineTrigger = useRef<HTMLButtonElement>(null);
+  const timelineTrigger = useRef<HTMLElement | null>(null);
   const reviewForm = useRef<HTMLDivElement>(null);
   const [showReview, setShowReview] = useState(false);
   const [showTimeline, setShowTimeline] = useState(false);
@@ -144,21 +146,31 @@ export default function RevisionEditor({
     return () => controller.abort();
   }, [missingBranch, state.versions.branches]);
   const detail = branchDetail?.id === branchId ? branchDetail : null;
-  const branch = pageBranch || recentBranch || (detail?.row?.book_id === bookId ? detail?.row : undefined);
+  const branch = recentBranch || pageBranch || (detail?.row?.book_id === bookId ? detail?.row : undefined);
   const bookBranches = branch && !pageBranch ? [branch, ...branches.items] : branches.items;
   const selectHistory = (id: string, target?: RevisionFocus) => {
     if (branch) setBranchChoice({ id: branch.id, revisionId: id });
     selectRevision(id, target);
   };
   const isHead = !!branch && branch.head_revision_id === revisionId;
-  const draft = useManuscriptDraft(branch?.id, revisionId);
+  const projectKey: string | undefined = state.project?.key;
+  const draft = useManuscriptDraft(projectKey, branch?.id, revisionId);
   const { edits, append: emptyText } = draft;
   const config = state.settings.ai || {};
-  const consentKey = JSON.stringify([branch?.id, config.endpoint, config.model]);
-  const writingEnabled = !!config.configured && writingConsent === consentKey;
-  const polishOption = writingEnabled ? { auto_polish: { endpoint: config.endpoint, model: config.model } } : {};
-  const suggestions = useWritingSuggestions(revisionId, isHead ? branch!.id : '', blocks.map(b => b.id).join(','));
+  const modelTarget = configuredModel(config);
+  const modelKey = JSON.stringify([projectKey, modelTarget]);
+  const writingEnabled = !!modelTarget && !!branch && writingConsent?.modelKey === modelKey &&
+    writingConsent.branch === branch.id;
+  useEffect(() => {
+    setWritingConsent(consent => consent?.modelKey === modelKey ? consent : null);
+  }, [modelKey]);
+  const polishOption = writingEnabled ? { auto_polish: modelTarget } : {};
+  const reviewTargetChanged = provider === 'http' && !!modelTarget &&
+    (modelTarget.endpoint !== reviewTarget?.endpoint || modelTarget.model !== reviewTarget?.model);
+  const reviewTargetReady = provider === 'offline' || (!!reviewTarget && !!modelTarget && !reviewTargetChanged);
   const reading = blocks.find(b => b.id === readingId) || blocks[0];
+  const suggestionBlocks = compareSource ? reading?.id || '' : blocks.map(block => block.id).join(',');
+  const suggestions = useWritingSuggestions(revisionId, isHead ? branch!.id : '', suggestionBlocks);
   const readingIndex = reading ? offset + blocks.indexOf(reading) : -1;
   const sourceRange = reading && edits[reading.id] === undefined && range?.blockId === reading.id
     && (range.end ?? 0) > (range.start ?? 0) ? range : undefined;
@@ -173,7 +185,7 @@ export default function RevisionEditor({
   const restored = useRef('');
   useEffect(() => {
     if (!revision || !branch?.id) return;
-    const key = revision.id + '/' + branch.id;
+    const key = JSON.stringify([projectKey, branch.id, revision.id]);
     if (restored.current === key) return;
     restored.current = key;
     if (focus) return;
@@ -183,9 +195,9 @@ export default function RevisionEditor({
       setJump({ blockId: '', index: target.index, reading: true });
       return;
     }
-    const blockId = savedReading(branch.id);
+    const blockId = savedReading(projectKey, branch.id);
     if (blockId) setJump({ blockId });
-  }, [revision, branch?.id, focus]);
+  }, [revision, projectKey, branch?.id, focus]);
   useEffect(() => {
     if (focus && revision?.id) setJump(focus);
   }, [focus, revision?.id]);
@@ -211,16 +223,18 @@ export default function RevisionEditor({
       const article = field.closest('article');
       article?.focus({ preventScroll: true });
       article?.scrollIntoView({ block: 'center' });
-      rememberReading(branch?.id, block.id);
+      rememberReading(projectKey, branch?.id, block.id);
     } else {
-      focusText(field, textOf(block), jump);
+      const edited = edits[block.id] !== undefined;
+      focusText(field, edited ? field.value : textOf(block), edited ? { blockId: block.id } : jump);
       // A programmatic selection across editor pages need not fire React's onSelect.
-      setRange(jump.start === undefined ? null : { blockId: jump.blockId, start: jump.start, end: jump.end ?? jump.start });
+      setRange(edited || jump.start === undefined ? null : { blockId: jump.blockId, start: jump.start, end: jump.end ?? jump.start });
     }
     setJump(null);
-  }, [jump, data, readingId, branch?.id, missing, loading, setPage, locate]);
+  }, [jump, data, readingId, projectKey, branch?.id, missing, loading, setPage, locate, edits]);
   const beginReview = (next: typeof scope) => {
     setScope(next);
+    setReviewTarget(provider === 'http' ? modelTarget : null);
     setShowReview(true);
     requestAnimationFrame(() => reviewForm.current?.scrollIntoView({ block: 'center' }));
   };
@@ -264,7 +278,7 @@ export default function RevisionEditor({
     if (status === 'no_paragraphs') notify('已保存。本次修改没有可润色的普通正文段落。');
   };
   const save = async () => {
-    if (!revision || !branch || !isHead || busy > 0 || !dirty || suggestionDraft || advancedDirty) return;
+    if (!revision || !branch || !isHead || saving.current || busy > 0 || !dirty || suggestionDraft || advancedDirty) return;
     if (emptyText && !textDirty) {
       await applyStructure({ type: 'insert_block', before_block_id: null, text: emptyText });
       return;
@@ -272,34 +286,44 @@ export default function RevisionEditor({
     const operations = Object.entries(edits).map(([id, edit]) => ({
       block_id: id, ...changedRange(edit.original, edit.text),
     }));
-    const result = await run('修改已保存为新修订，原有版本仍可查看。', () =>
-      post(`/api/branches/${branch.id}/edits?compact=true`, { expected_revision_id: revisionId, operations, ...polishOption }),
-    );
-    if (result) {
-      reportPolish(result);
-      draft.clear();
-      const next = result.revision_id || result.revision?.id || result.id;
-      if (next) selectRevision(next);
-      else setReloadKey((value) => value + 1);
+    saving.current = true;
+    try {
+      const result = await run('修改已保存为新修订，原有版本仍可查看。', () =>
+        post(`/api/branches/${branch.id}/edits?compact=true`, { expected_revision_id: revisionId, operations, ...polishOption }),
+      );
+      if (result) {
+        reportPolish(result);
+        if (!draft.markSaved()) return;
+        const next = result.revision_id || result.revision?.id || result.id;
+        if (next) selectHistory(next);
+        else setReloadKey((value) => value + 1);
+      }
+    } finally {
+      saving.current = false;
     }
   };
   const applyStructure = async (operation: RecordData) => {
-    const addingDraft = operation.type === 'insert_block' && operation.before_block_id === null && operation.text === emptyText;
-    if (!isHead || !branch || suggestionDraft || textDirty || (emptyText && !addingDraft) || advancedDirty) return false;
-    const result = await run('块结构已保存为新修订。', () =>
-      post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation, ...(operation.type === 'insert_block' && polishOption) }),
-    );
-    if (result?.revision_id) {
-      reportPolish(result);
-      if (addingDraft) {
-        draft.clear();
-        appended.current = { revision: result.revision_id, index: total };
+    const addingDraft = !!emptyText && operation.type === 'insert_block' && operation.before_block_id === null && operation.text === emptyText;
+    if (!isHead || !branch || saving.current || busy > 0 || suggestionDraft || textDirty || (emptyText && !addingDraft) || advancedDirty) return false;
+    saving.current = true;
+    try {
+      const result = await run('块结构已保存为新修订。', () =>
+        post(`/api/branches/${branch.id}/structure?compact=true`, { expected_revision_id: revisionId, operation, ...(operation.type === 'insert_block' && polishOption) }),
+      );
+      if (result?.revision_id) {
+        reportPolish(result);
+        if (addingDraft) {
+          if (!draft.markSaved()) return true;
+          appended.current = { revision: result.revision_id, index: total };
+        }
+        selectHistory(result.revision_id);
       }
-      selectRevision(result.revision_id);
+      return !!result;
+    } finally {
+      saving.current = false;
     }
-    return !!result;
   };
-  const restoreRevision = async (id: string, expectedHead = branch?.head_revision_id) => {
+  const restoreRevision = async (id: string, expectedHead: string) => {
     if (!branch || !expectedHead || expectedHead !== branch.head_revision_id ||
         !!dirty || advancedDirty || busy > 0) return false;
     const result = await run('已将所选版本设为当前稿。', () =>
@@ -314,7 +338,7 @@ export default function RevisionEditor({
     return true;
   };
   const requestReview = async () => {
-    if (!scopeValid || !isHead || dirty || advancedDirty) return;
+    if (!scopeValid || !isHead || dirty || advancedDirty || !reviewTargetReady || busy > 0) return;
     let reviewRanges = scope === 'remaining' ? remaining : undefined;
     if (scope === 'selected' && range)
       reviewRanges = [{ block_id: range.blockId, start: range.start!, end: range.end! }];
@@ -331,6 +355,7 @@ export default function RevisionEditor({
           ranges: reviewRanges,
           chapter_id: scope === 'chapter' ? chapter.id : undefined,
           branch_id: branch?.id,
+          ...(provider === 'http' && { expected_provider: reviewTarget }),
         }),
     );
     if (result) {
@@ -342,6 +367,10 @@ export default function RevisionEditor({
       );
     }
   };
+  const loadError = error && <div className="inline-banner warm" role="alert">
+    <Issues issues={[error]} />
+    <button className="button small" onClick={() => setReloadKey(value => value + 1)}>重试加载内容</button>
+  </div>;
   if (!revisionId)
     return (
       <Empty title="尚未打开整理稿">
@@ -355,12 +384,12 @@ export default function RevisionEditor({
         正在打开整理稿…
       </div>
     );
-  if (error) return <Issues issues={[error]} />;
-  if (!revision) return null;
+  if (!revision) return loadError || null;
   return (
     <div className="revision-editor" onKeyDown={event => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey ||
-          event.key.toLowerCase() !== 's' || event.nativeEvent.isComposing || showTimeline) return;
+          event.key.toLowerCase() !== 's' || event.defaultPrevented || event.nativeEvent.isComposing ||
+          event.nativeEvent.keyCode === 229 || showTimeline) return;
       event.preventDefault();
       if (!event.repeat) void save();
     }}>
@@ -419,6 +448,7 @@ export default function RevisionEditor({
         </div>
       </details>
       <Issues issues={[branches.error, history.error, detail?.error].filter(Boolean)} />
+      {loadError}
       <div className="editor-toolbar">
         <label>
           整理分支
@@ -463,8 +493,11 @@ export default function RevisionEditor({
           </select>
         </label>
         <div className="button-group">
-          <button type="button" className="button" ref={timelineTrigger} aria-haspopup="dialog" disabled={!branch}
-            onClick={() => setShowTimeline(true)}>修订时间线</button>
+          <button type="button" className="button" aria-haspopup="dialog" disabled={!branch}
+            onClick={event => {
+              timelineTrigger.current = event.currentTarget;
+              setShowTimeline(true);
+            }}>修订时间线</button>
           <button
             className="button"
             disabled={busy > 0 || dirty > 0 || advancedDirty || !isHead}
@@ -515,16 +548,17 @@ export default function RevisionEditor({
         busy={busy > 0} discard={draft.discard} restore={entry => {
           if (!draft.recover(entry)) return;
           const first = Object.entries(entry.draft.edits).sort((a, b) => a[1].number - b[1].number)[0];
-          if (first) setJump({ blockId: first[0], reading: true });
+          if (first) setJump({ blockId: first[0] });
+          else composer.current?.focus();
           notify('已恢复本地草稿。');
         }} />}
       {isHead && <WritingToggle config={config} enabled={writingEnabled}
-        toggle={on => setWritingConsent(on ? consentKey : null)} />}
+        toggle={on => setWritingConsent(on && branch ? { modelKey, branch: branch.id } : null)} />}
       {!isHead && (
         <div className="inline-banner">
           <span>
             {dirty || advancedDirty
-              ? '当前稿已在别处更新。未保存的文字仍在本页，可先复制，再放弃本次修改并查看当前稿。'
+              ? '当前稿已在别处更新。未保存的内容仍在本页。'
               : branch ? '正在查看历史修订，内容为只读。' : '请选择整理分支，查看当前稿或恢复此修订。'}
           </span>
           <button
@@ -534,13 +568,19 @@ export default function RevisionEditor({
           >
             查看当前稿
           </button>
-          <button
-            className="button small"
+          {branch && !!(textDirty || emptyText) && !suggestionDraft && !advancedDirty && (
+            <button className="button small" disabled={busy > 0} onClick={() => {
+              if (!draft.keep()) return;
+              selectHistory(branch.head_revision_id);
+              notify('未保存正文已保留在本地草稿中。');
+            }}>保留草稿，打开新稿</button>
+          )}
+          <button type="button" className="button small" aria-haspopup="dialog"
             disabled={busy > 0 || !branch || !!dirty || advancedDirty}
-            onClick={() => void restoreRevision(revisionId)}
-          >
-            恢复此修订
-          </button>
+            onClick={event => {
+              timelineTrigger.current = event.currentTarget;
+              setShowTimeline(true);
+            }}>在时间线中恢复</button>
         </div>
       )}
       {dirty > 0 && (
@@ -548,6 +588,7 @@ export default function RevisionEditor({
           <span>{suggestionDraft ? '建议调整尚未保存，请在该建议上采纳或取消调整。' : `${dirty} 处修改尚未保存。保存前，修订切换和AI校订暂不可用。`}</span>
           <button
             className="text-button"
+            disabled={busy > 0}
             onClick={() => {
               draft.clear();
               setSuggestionDraft(null);
@@ -567,7 +608,7 @@ export default function RevisionEditor({
       <Issues issues={revision.issues} />
       {branch && <RevisionHistory
         key={'history/' + revision.id + '/' + branch.id} revision={revision} branchId={branch.id} isHead={isHead}
-        dirty={dirty > 0 || advancedDirty} history={history.items} visible={blocks}
+        dirty={dirty > 0 || advancedDirty} visible={blocks}
         firstIndex={offset} onNavigate={selectHistory}
         onComparePage={number => setPage(Math.floor((number - 1) / manuscriptPageSize))} onLocate={setJump}
       />}
@@ -636,7 +677,11 @@ export default function RevisionEditor({
             <select
               aria-label="审阅方式"
               value={provider}
-              onChange={(event) => setProvider(event.target.value)}
+              onChange={(event) => {
+                const next = event.target.value === 'http' ? 'http' : 'offline';
+                setReviewTarget(next === 'http' ? modelTarget : null);
+                setProvider(next);
+              }}
             >
               <option value="offline">离线审阅 · 导出请求后导入响应</option>
               <option value="http">已配置的模型服务</option>
@@ -650,16 +695,22 @@ export default function RevisionEditor({
               onChange={(event) => setInstruction(event.target.value)}
             />
           </label>
-          <p className="muted">
-            {provider === 'http'
-              ? `本次会向设置中的 ${state.settings.ai?.model || '模型服务'} 发送当前整理稿及允许的来源证据。修改以提案返回，接受后才写入新修订。`
-              : '生成包含当前文本和证据范围的请求。处理后导入结构化响应，逐项审阅。'}{' '}
-            长书自动拆成多个请求，每片分别计量和处理。
-          </p>
+          {provider === 'offline' && <p className="muted">生成包含当前文本和证据范围的请求。处理后导入结构化响应，逐项审阅。</p>}
+          {provider === 'http' && reviewTarget && <p className="muted">
+            本次会将所选范围的正文及允许的来源证据发送至 {modelDestination(reviewTarget)}。修改以提案返回，接受后才写入新修订。
+          </p>}
+          <p className="muted">长书自动拆成多个请求，每片分别计量和处理。</p>
+          {provider === 'http' && !modelTarget && <p role="status">请先在项目设置中配置模型。</p>}
+          {reviewTargetChanged && <div className="inline-banner warm">
+            <span role="status">模型设置已更新。请核对服务后再发送正文。</span>
+            <button className="button small" disabled={busy > 0} onClick={() => setReviewTarget(modelTarget)}>
+              使用 {modelTarget && modelDestination(modelTarget)}
+            </button>
+          </div>}
           <div className="button-group">
             <button
               className="button primary"
-              disabled={busy > 0 || !isHead || !!dirty || advancedDirty || !scopeValid}
+              disabled={busy > 0 || !isHead || !!dirty || advancedDirty || !scopeValid || !reviewTargetReady}
               onClick={() => void requestReview()}
             >
               创建审阅请求
@@ -709,7 +760,7 @@ export default function RevisionEditor({
         <div className="editorial-operation writing-composer">
           <label>
             第一个正文块
-            <textarea readOnly={!isHead || busy > 0 || advancedDirty} value={emptyText}
+            <textarea ref={composer} readOnly={!isHead || busy > 0 || advancedDirty} value={emptyText}
               placeholder="从第一段开始" onChange={event => draft.appendText(event.target.value)} />
           </label>
           <button
@@ -797,7 +848,7 @@ export default function RevisionEditor({
               ref={(el) => {
                 fields.current[block.id] = el;
               }}
-              onFocus={() => rememberReading(branch?.id, block.id)}
+              onFocus={() => rememberReading(projectKey, branch?.id, block.id)}
               readOnly={!isHead || busy > 0 || !!emptyText || !!suggestionDraft || advancedDirty}
               onSelect={(e) => {
                 const el = e.currentTarget,
@@ -883,119 +934,5 @@ export default function RevisionEditor({
         onChange={setPage}
       />
     </div>
-  );
-}
-function Provenance({ block, metadata }: { block: RecordData; metadata?: RecordData }) {
-  const edges =
-    block.provenance ||
-    block.sources ||
-    block.source_spans ||
-    (block.source_id
-      ? [{ source_id: block.source_id, block_id: block.source_block_id || block.id }]
-      : []);
-  const list = Array.isArray(edges) ? edges : [edges];
-  return (
-    <div className="provenance">
-      {list.length ? (
-        list.map((edge: any, index: number) => {
-          if (metadata?.writing_mode === 'original' && edge.actor === 'user' && edge.kind === 'authored') {
-            return <span key={index} title={JSON.stringify(edge)}>
-              作者自写{metadata.author && ` · ${metadata.author}`}
-              {` · 字符 ${edge.output_start}–${edge.output_end}`}
-            </span>;
-          }
-          return (
-            <span key={index} title={JSON.stringify(edge)}>
-              {edge.kind === 'edit' ||
-              edge.kind === 'authored' ||
-              edge.operation === 'edit' ||
-              edge.type === 'manual'
-                ? actorLabel(edge.actor, edge.creative)
-                : '来源'}{' '}
-              ·{' '}
-              {edge.source_name || shortId(edge.source_id || edge.source?.source_id || edge.block_id)}
-              {(edge.start ?? edge.source?.start) !== undefined
-                ? ` / ${edge.start ?? edge.source?.start}–${edge.end ?? edge.source?.end}`
-                : ''}
-            </span>
-          );
-        })
-      ) : (
-        <span>此内容的来源信息请查看修订记录</span>
-      )}
-      {block.source_edition_ranges?.length > 0 && (
-        <details>
-          <summary>选材时的来源版本</summary>
-          {block.source_edition_ranges.map((range: RecordData) => (
-            <p
-              key={`${range.source_id}:${range.block_id}:${range.start}:${range.end}:${range.edition_id}`}
-            >
-              {metadata?.source_editions?.[range.edition_id]?.label || shortId(range.edition_id)} · 来源{' '}
-              {shortId(range.source_id)} · 块 {shortId(range.block_id)} · 字符 {range.start}–
-              {range.end}
-            </p>
-          ))}
-        </details>
-      )}
-    </div>
-  );
-}
-
-function actorLabel(actor?: string, creative?: boolean) {
-  if (actor === 'user-adjusted-ai-creative') return '人工调整的 AI 扩写（创作）';
-  if (actor === 'user-adjusted-ai') return '人工调整的 AI 建议';
-  if (creative || actor?.includes('creative')) return 'AI 扩写（创作）';
-  if (actor?.startsWith('ai-')) return '已采纳 AI 建议';
-  if (actor === 'merge' || actor === 'merge-approved') return '分支合并';
-  return '人工编辑';
-}
-function BlockChanges({ changes, blockId }: { changes: RecordData[]; blockId: string }) {
-  const relevant = changes.filter((row) => {
-    const p = row.payload || {};
-    return (
-      p.output_block === blockId ||
-      (p.type === 'move_block' && p.block_id === blockId) ||
-      (p.output_blocks || []).includes(blockId)
-    );
-  });
-  if (!relevant.length) return null;
-  return (
-    <details className="editorial-history">
-      <summary>查看此块本次改动</summary>
-      {relevant.map((row) => (
-        <div key={row.id}>
-          <strong>{actorLabel(row.actor, row.payload?.creative)}</strong>
-          {
-            (
-              {
-                join_blocks: ' · 合并相邻段落',
-                split_block: ' · 拆分段落',
-                insert_block: ' · 新增自写段落',
-                insert_source: ' · 插入来源段落',
-                move_block: ' · 移动段落',
-                restore_block: ' · 恢复历史块',
-                reinsert_block: ' · 恢复已删除的块',
-              } as Record<string, string>
-            )[row.payload?.type as string]
-          }
-          {row.payload?.start !== undefined && (
-            <small>
-              {' '}
-              · 字符 {row.payload.start}–{row.payload.end}
-            </small>
-          )}
-          {typeof row.payload?.old_text === 'string' && (
-            <p>
-              原文 <del>{visibleWhitespace(row.payload.old_text) || '（空）'}</del>
-            </p>
-          )}
-          {typeof row.payload?.text === 'string' && (
-            <p>
-              改为 <ins>{visibleWhitespace(row.payload.text) || '（空）'}</ins>
-            </p>
-          )}
-        </div>
-      ))}
-    </details>
   );
 }

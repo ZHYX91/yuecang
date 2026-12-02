@@ -35,19 +35,19 @@ const labels: Record<string, string> = {
   complete: '已审完',
   needs_attention: '需处理',
 };
-const bookmarkKey = (branch: string) => 'yuecang:reading:' + branch;
-export function rememberReading(branch: string | undefined, blockId: string) {
-  if (branch) {
+const bookmarkKey = (project: string, branch: string) => `yuecang:reading:${project}:${branch}`;
+export function rememberReading(project: string | undefined, branch: string | undefined, blockId: string) {
+  if (project && branch) {
     try {
-      localStorage.setItem(bookmarkKey(branch), blockId);
+      localStorage.setItem(bookmarkKey(project, branch), blockId);
     } catch {
       /* Private browsing. */
     }
   }
 }
-export function savedReading(branch?: string) {
+export function savedReading(project: string | undefined, branch: string | undefined) {
   try {
-    return branch ? localStorage.getItem(bookmarkKey(branch)) : null;
+    return project && branch ? localStorage.getItem(bookmarkKey(project, branch)) : null;
   } catch {
     return null;
   }
@@ -64,6 +64,7 @@ function Chapters({
   onRequest,
 }: Props) {
   const { state } = useWorkbench();
+  const projectKey: string | undefined = state.project?.key;
   const [chapters, setChapters] = useState<RecordData[]>([]);
   const [removed, setRemoved] = useState<RecordData[]>([]);
   const [error, setError] = useState('');
@@ -84,7 +85,7 @@ function Chapters({
       .then((data) => {
         if (controller.signal.aborted) return;
         const rows: RecordData[] = data.chapters;
-        const saved = savedReading(branchId);
+        const saved = savedReading(projectKey, branchId);
         setChapters(rows);
         setRemoved(data.removed_pending || []);
         select(
@@ -102,16 +103,16 @@ function Chapters({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [revision.id, branchId, state.versions.review_requests, state.versions.proposals, state.versions.branches]);
+  }, [projectKey, revision.id, branchId, state.versions.review_requests, state.versions.proposals, state.versions.branches]);
   const chapter = chapters.find((c) => c.id === selected);
   const visibleChapters = chapters.filter((item) => chapterMatches(item, chapterFilter, chapterQuery));
   const attentionCount = chapters.filter((item) => ['stale', 'needs_attention', 'pending'].includes(item.status)).length;
   const completeCount = chapters.filter((item) => item.status === 'complete').length;
   const go = (id: string) => {
-    rememberReading(branchId, id);
+    rememberReading(projectKey, branchId, id);
     onLocate(id);
   };
-  const saved = savedReading(branchId);
+  const saved = savedReading(projectKey, branchId);
   const next = chapter && (chapter.pending_request_id || chapter.request_ids?.[0]);
   return (
     <>

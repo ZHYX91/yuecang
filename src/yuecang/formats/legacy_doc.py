@@ -185,7 +185,7 @@ def extract_doc(path, resource_dir, *, converter="auto", priority=("libreoffice"
     ``cancel_check`` returns True to cancel, or can raise a caller's stale-lease
     exception; either path stops the owned converter before returning/raising.
     """
-    from .common import ExtractionError, ExtractionResult, MAX_INPUT_BYTES, resource_bytes, temporary_workspace
+    from .common import ExtractionError, ExtractionResult, MAX_INPUT_BYTES, resource_file, temporary_workspace
     from .docx import extract_docx
     path = Path(path)
     result = ExtractionResult(path.stem, parser="doc-conversion-v1", metadata={"source_format": "doc"})
@@ -259,8 +259,8 @@ def extract_doc(path, resource_dir, *, converter="auto", priority=("libreoffice"
                 return fail("doc_conversion_output", "转换得到的 DOCX 结构无效或超出处理上限，原件已保留")
             if any(issue["severity"] == "error" for issue in extracted.issues):
                 return fail("doc_conversion_output", "转换得到的 DOCX 正文结构无效，原件已保留")
-            artifact = resource_bytes(output.read_bytes(), "converted.docx", root,
-                                      mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            artifact = resource_file(output, "converted.docx", root,
+                                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
             if extracted.title == output.stem and not extracted.metadata.get("title"):
                 extracted.title = path.stem
             extracted.metadata.update(result.metadata)

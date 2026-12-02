@@ -22,7 +22,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 
 def run_python(python, arguments, directory):
     result = subprocess.run([str(python), "-I", "-B", "-X", "utf8", *arguments], cwd=directory,
-                            capture_output=True, text=True, encoding="utf-8", check=True)
+                            capture_output=True, text=True, encoding="utf-8", timeout=120, check=True)
     return json.loads(result.stdout)
 
 
@@ -126,6 +126,9 @@ def exercise(client):
         asset = client.get(path)
         asset.raise_for_status()
         assert asset.content and "text/html" not in asset.headers.get("content-type", "")
+    notices = client.get("/THIRD-PARTY-NOTICES.txt")
+    notices.raise_for_status()
+    assert notices.content.strip() and "text/plain" in notices.headers.get("content-type", "")
     body = "包内启动、编辑和恢复验收。🌧\n\n这一段用于校验文字与导出。"
     response = client.post("/api/imports", files={"files": ("synthetic.txt", body.encode("utf-8"), "text/plain")})
     response.raise_for_status()
@@ -202,7 +205,7 @@ print(json.dumps({"version":importlib.metadata.version("yuecang"),
             downloaded.raise_for_status()
             assert downloaded.content == content, f"Restored {format} bytes differ from the original export"
     report = {"ok": True, "installed": identity, "browser_writing": bool(options.browser),
-              "checks": ["frontend", "native_imports", "queued_import", "edit", "frozen_source",
+              "checks": ["frontend", "frontend_notices", "native_imports", "queued_import", "edit", "frozen_source",
                          "finalize", "txt", "markdown", "epub", "console_shutdown", "backup", "restore",
                          "restored_export_bytes"]}
     if options.browser:

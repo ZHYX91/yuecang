@@ -48,7 +48,12 @@ def exercise(page, base):
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def navigate(label):
-        page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=label, exact=True).click()
+        link = page.get_by_role("navigation", name="工作台导航").get_by_role(
+            "link", name=label, exact=True,
+        )
+        link.click()
+        expect(link).to_have_attribute("aria-current", "page")
+        expect(page.get_by_role("main")).to_be_focused()
 
     page.goto(base)
     expect(page.locator(".source-list-row").filter(has_text=title)).to_be_visible()
@@ -88,6 +93,11 @@ def exercise(page, base):
     expect(page.locator(".source-list-row").filter(has_text=new_source)).to_be_visible()
     navigate("整理工作台")
     expect(editor).to_have_value(unsaved)
+    page.go_back()
+    expect(page).to_have_url(base + "/#/sources")
+    expect(page.locator(".source-list-row").filter(has_text=new_source)).to_be_visible()
+    page.go_forward()
+    expect(editor).to_have_value(unsaved)
     saved = client.get(base + doc_path).json()["blocks"][0]
     assert saved["text"] == source["blocks"][0]["text"]
     assert not errors, errors
@@ -102,4 +112,4 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(executable_path=options.browser)
         exercise(browser.new_page(), options.base_url.rstrip("/"))
         browser.close()
-    print("Passed bounded manuscript opening, scoped live job refresh and retained unsaved edits.")
+    print("Passed bounded manuscript opening, scoped job refresh, browser history and retained unsaved edits.")

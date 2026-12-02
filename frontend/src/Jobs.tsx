@@ -26,11 +26,14 @@ const kinds: Record<string, string> = {
   ai_review: 'AI 校订',
   export: '导出整理稿',
   backup: '项目备份',
+  assignment_plan: '检查来源归属',
+  curation_plan: '生成组稿计划',
 };
 const filterStates: Record<string, string> = {
   active: 'queued,running,paused',
   failed: 'failed,needs_attention',
   done: 'succeeded',
+  cancelled: 'cancelled',
 };
 
 export default function Jobs() {
@@ -46,9 +49,8 @@ export default function Jobs() {
   return (
     <>
       <SectionHeading
-        eyebrow="TASK CENTER"
-        title="处理进展，一目了然"
-        description="任务保留状态与结果。关闭浏览器后仍继续处理，可在这里暂停或恢复。"
+        title="任务中心"
+        description="本机服务继续运行时，关闭浏览器也可以继续处理已提交的任务。"
       />
       <div className="stats-row">
         <div>
@@ -77,16 +79,18 @@ export default function Jobs() {
           }}
           placeholder="搜索任务编号"
         />
-        <div className="filter-tabs">
+        <div className="filter-tabs" role="group" aria-label="按任务状态筛选">
           {[
             ['all', '全部任务'],
             ['active', '进行与等待'],
             ['failed', '需关注'],
             ['done', '已完成'],
+            ['cancelled', '已取消'],
           ].map(([value, label]) => (
             <button
               key={value}
               className={filter === value ? 'active' : ''}
+              aria-pressed={filter === value}
               onClick={() => {
                 setFilter(value);
                 pagination.setPage(0);
@@ -98,18 +102,23 @@ export default function Jobs() {
         </div>
       </div>
       <Issues issues={pagination.error ? [pagination.error] : []} />
+      {pagination.loading && (
+        <p role="status" className="field-help">
+          正在读取任务…
+        </p>
+      )}
       <div className="job-list">
         {pagination.items.map((job) => {
-          const progress =
-            typeof job.progress === 'number'
-              ? job.progress <= 1
-                ? job.progress * 100
-                : job.progress
-              : job.progress?.percent;
+          const progress = typeof job.progress === 'number' ? Math.round(job.progress * 100) : null;
+          const title = job.title || kinds[job.kind] || job.kind || '处理任务';
+          const uncertain =
+            job.status === 'needs_attention' || job.error === 'external_outcome_unknown';
+          const backupPath =
+            job.kind === 'backup' && job.status === 'succeeded' ? job.result?.path : null;
           return (
             <article className="card job-card" key={job.id}>
               <div className="job-main">
-                <div className="job-symbol">
+                <div className="job-symbol" aria-hidden="true">
                   {job.status === 'running' ? (
                     <span className="spinner" />
                   ) : job.status === 'succeeded' ? (
@@ -121,9 +130,7 @@ export default function Jobs() {
                   )}
                 </div>
                 <div className="job-title">
-                  <h3>
-                    {job.title || kinds[job.kind || job.type] || job.kind || job.type || '处理任务'}
-                  </h3>
+                  <h3>{title}</h3>
                   <p>
                     {date(job.created_at)} · {shortId(job.id)}
                     {job.attempt ? ` · 第 ${job.attempt} 次尝试` : ''}
@@ -142,13 +149,16 @@ export default function Jobs() {
                       暂停
                     </button>
                   )}
-                  {['paused', 'failed', 'needs_attention'].includes(job.status) && (
+                  {['paused', 'failed', 'needs_attention', 'cancelled'].includes(job.status) && (
                     <button
                       className="button small"
                       disabled={busy > 0}
                       onClick={() => {
-                        const request = jobRecoveryRequest(job.id, job.status, (message) =>
-                          window.confirm(message),
+                        const request = jobRecoveryRequest(
+                          job.id,
+                          job.status,
+                          (message) => window.confirm(message),
+                          job.error,
                         );
                         if (request)
                           void run(
@@ -157,11 +167,7 @@ export default function Jobs() {
                           );
                       }}
                     >
-                      {job.status === 'needs_attention'
-                        ? '核实后重新请求'
-                        : job.status === 'failed'
-                          ? '重试'
-                          : '恢复'}
+                      {uncertain ? '核实后重新请求' : job.status === 'paused' ? '恢复' : '重试'}
                     </button>
                   )}
                   {canCancelJob(job.status) && (
@@ -177,19 +183,29 @@ export default function Jobs() {
                   )}
                 </div>
               </div>
-              {progress !== undefined && (
-                <div className="progress-line">
-                  <span style={{ width: `${Math.max(0, Math.min(100, progress))}%` }} />
+              {progress !== null && job.status === 'running' && (
+                <div
+                  className="progress-line"
+                  role="progressbar"
+                  aria-label={`${title}进度`}
+                  aria-valuenow={progress}
+                >
+                  <span style={{ width: `${progress}%` }} />
                 </div>
               )}
               {job.message && <p className="muted">{job.message}</p>}
               <Issues
                 issues={
                   job.error
-                    ? [typeof job.error === 'object' ? job.error : { message: job.error }]
+                    ? [
+                        uncertain
+                          ? '外部模型请求的结果未知。核实服务商记录后，再决定是否重试。'
+                          : job.error,
+                      ]
                     : []
                 }
               />
+              {backupPath && <p className="export-path">备份快照位置 {backupPath}</p>}
               {job.result && <JsonDetails title="查看处理结果与建议" value={job.result} />}
             </article>
           );

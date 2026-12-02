@@ -38,7 +38,7 @@ def extract_docx(path: Path, resource_dir: Path | None) -> ExtractionResult:
         if "word/_rels/document.xml.rels" in names:
             for rel in xml_root(archive.read("word/_rels/document.xml.rels")):
                 relationships[rel.get("Id")] = (rel.get("Target", ""), rel.get("TargetMode", ""))
-        used = set()
+        images = {}
 
         def resources_for(element):
             resources = []
@@ -49,9 +49,9 @@ def extract_docx(path: Path, resource_dir: Path | None) -> ExtractionResult:
                 if not member or member not in names:
                     result.issue("docx_resource_missing", "图片关系缺失或是外部资源", relationship=rel_id)
                     continue
-                resource = resource_bytes(archive.read(member), member, resource_dir)
-                resources.append(resource)
-                used.add(member)
+                if member not in images:
+                    images[member] = resource_bytes(archive.read(member), member, resource_dir)
+                resources.append(dict(images[member]))
             return resources
 
         body = document.find(f"{{{W}}}body")
@@ -102,7 +102,7 @@ def extract_docx(path: Path, resource_dir: Path | None) -> ExtractionResult:
                         result.issue("docx_note_complex_content", "注释中的图形与公式保留 XML，图片在辅助资源中，需核对关系", part=part, note_id=note_id)
         extras = []
         for member in sorted(names):
-            if ((member.startswith("word/media/") and member not in used) or member.startswith("word/embeddings/")
+            if ((member.startswith("word/media/") and member not in images) or member.startswith("word/embeddings/")
                     or (member.startswith("word/") and Path(member).name.startswith(("header", "footer", "comments")) and member.endswith(".xml"))):
                 extras.append(resource_bytes(archive.read(member), member, resource_dir))
         if extras:

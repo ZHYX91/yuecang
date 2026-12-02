@@ -6,6 +6,7 @@ from yuecang.api import create_app
 from yuecang.ai import ReviewService
 from yuecang.application.review_progress import review_progress
 from yuecang.application.service import Workbench
+from yuecang.jobs import JobQueue
 from yuecang.storage.project import DomainError
 
 
@@ -92,7 +93,7 @@ def test_join_verified_through_export_and_split(tmp_path):
     assert [b["text"] for b in result["revision"]["blocks"]] == ["清晨的雾散了。"]
     from pathlib import Path
     exported = wb.export(result["revision_id"], "txt", allow_draft=True)["report"]["output_path"]
-    assert Path(exported).read_text() == "清晨的雾散了。"
+    assert Path(exported).read_text(encoding="utf-8") == "清晨的雾散了。"
     req2 = review.create(result["revision_id"], mode="repair_breaks")
     t = req2["payload"]["blocks"][0]
     split = {"type": "split_block", "block_id": t["id"], "offset": 3, "reason": "分段", "evidence": proof(req2)}
@@ -138,6 +139,61 @@ def test_chapter_scope_local_rereview_and_stale_detail(tmp_path):
     again = review.create(edited["revision_id"], ranges=c2["remaining_ranges"])
     review.receive(again["id"], {"corrections": []})
     assert review_progress(wb, edited["revision_id"])["chapters"][1]["status"] == "complete"
+
+
+def test_http_review_progress_follows_cancelled_delivery_and_explicit_retry(tmp_path):
+    wb, review, draft = book(tmp_path, "合成送审文字")
+    wb.project.save_settings({"ai": {"endpoint": "http://127.0.0.1:1/model", "model": "synthetic"}})
+    request = review.create(draft["revision_id"], provider="http")
+    request_path = "/api/review-requests/" + request["id"]
+    revision_path = "/api/revisions/" + draft["revision_id"] + "/review-progress"
+    queue = JobQueue(wb.project)
+    app = create_app(wb.project.root, start_worker=False)
+    with TestClient(app) as client:
+        csrf = {"X-Yuecang-CSRF": client.get("/api/session").json()["csrf_token"]}
+
+        def get(path):
+            response = client.get(path)
+            response.raise_for_status()
+            return response.json()
+
+        assert get(request_path)["delivery_status"] == "unqueued"
+        cursor = get("/api/workspace-state")["event_id"]
+        job = queue.enqueue("review", {"request_id": request["id"]})
+        job_path = "/api/jobs/" + job["id"]
+        assert get(request_path)["delivery_status"] == "queued"
+        assert get(revision_path)["chapters"][0]["status"] == "waiting"
+        assert "review_requests" in get(f"/api/workspace-state?after={cursor}")["versions"]
+        reply = {"corrections": []}
+        assert client.post(request_path + "/response", headers=csrf, json=reply).json()["error"]["code"] == "review_delivery"
+
+        running = queue.claim()
+        queue.mark_external_started(job["id"], running["token"])
+        cursor = get("/api/workspace-state")["event_id"]
+        queue.cancel(job["id"])
+        detail = get(request_path)
+        assert detail["delivery_status"] == "cancelled"
+        assert detail["job"] == {"id": job["id"], "state": "cancelled", "error": "external_outcome_unknown"}
+        chapter = get(revision_path)["chapters"][0]
+        assert chapter["status"] == "needs_attention" and chapter["pending_request_id"] == request["id"]
+        assert "review_requests" in get(f"/api/workspace-state?after={cursor}")["versions"]
+        rejected = client.post(job_path + "/retry", headers=csrf)
+        assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "job_external_unknown"
+        retried = client.post(job_path + "/retry", headers=csrf, json={"acknowledge_external": True})
+        assert retried.status_code == 200, retried.text()
+        assert get(request_path)["delivery_status"] == "queued"
+        assert client.post(request_path + "/response", headers=csrf, json=reply).status_code == 409
+        running = queue.claim()
+        queue.mark_external_started(job["id"], running["token"])
+        queue.fail(job["id"], running["token"])
+        assert get(request_path)["can_recover_response"] is True
+        recovered = client.post(request_path + "/response", headers=csrf, json=reply)
+        assert recovered.status_code == 200, recovered.text()
+        assert get(request_path)["delivery_status"] == "completed"
+        assert get(job_path)["state"] == "succeeded"
+        assert get(revision_path)["chapters"][0]["status"] == "complete"
+        repeated = client.post(request_path + "/response", headers=csrf, json=reply)
+        assert repeated.is_success and repeated.json()["duplicate"]
 
 
 def test_independent_ai_joins_and_pending_request_selection(tmp_path):

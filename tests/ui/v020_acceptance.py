@@ -48,7 +48,8 @@ def main():
     with (output / "server.log").open("x", encoding="utf-8") as log:
         server = subprocess.Popen([args.product_python, "-B", "-m", "yuecang", "--project", str(output / "library"),
                                    "serve", "--port", str(args.port), "--no-browser"], stdout=log, stderr=log,
-                                  env=server_environment, start_new_session=os.name != "nt")
+                                  env=server_environment, start_new_session=os.name != "nt",
+                                  creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         try:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -70,7 +71,7 @@ def main():
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 try:
                     page.goto(base, wait_until="domcontentloaded")
-                    expect(page.get_by_role("heading", name="从每一份来源开始")).to_be_visible()
+                    expect(page.get_by_role("heading", name="来源与导入", exact=True)).to_be_visible()
                     headers = {"X-Yuecang-CSRF": context.request.get(base + "/api/session").json()["csrf_token"]}
 
                     def get(path):
@@ -204,15 +205,23 @@ def main():
                             "spans": [{"source_id": source["id"], "block_id": block["id"]} for block in source["blocks"]]})
                     mixed = upload_api("synthetic-interleaved-books.txt", A1 + "\n\n" + B3 + "\n\n" + A2)
                     assignments_before = get("/api/state")["assignments"]
-                    with page.expect_response(lambda response: response.url.endswith(f"/sources/{mixed['id']}/inspect") and response.request.method == "POST") as automatically_inspected:
-                        show_source(mixed["id"])
-                    assert automatically_inspected.value.ok
-                    automatic_report = automatically_inspected.value.json()
-                    assert len(automatic_report["boundaries"]) >= 2
-                    expect(page.locator(".source-inspection-alert")).to_contain_text("可能含不同图书")
+                    inspected_requests = []
+                    def record_inspection(request):
+                        if request.url.endswith(f"/sources/{mixed['id']}/inspect") and request.method == "POST":
+                            inspected_requests.append(request.url)
+                    page.on("request", record_inspection)
+                    show_source(mixed["id"])
                     inspection = page.locator(".source-tools").filter(has=page.locator("summary", has_text="混书线索与已知图书匹配"))
+                    expect(inspection.locator("summary").first).to_be_visible()
+                    expect(page.locator(".source-inspection-alert")).to_have_count(0)
+                    with page.expect_response(lambda response: response.url.endswith(f"/sources/{mixed['id']}/inspect") and response.request.method == "POST") as inspected_on_open:
+                        inspection.locator("summary").first.click()
+                    assert inspected_on_open.value.ok and len(inspected_requests) == 1
+                    page.remove_listener("request", record_inspection)
+                    report_on_open = inspected_on_open.value.json()
+                    assert len(report_on_open["boundaries"]) >= 2
+                    expect(page.locator(".source-inspection-alert")).to_contain_text("可能含不同图书")
                     expect(inspection.locator("summary").first).to_contain_text("处待核查")
-                    inspection.locator("summary").first.click()
                     with page.expect_response(lambda response: response.url.endswith("/inspect") and response.request.method == "POST") as inspected:
                         inspection.get_by_role("button", name="检查来源线索", exact=True).click()
                     report = inspected.value.json()
@@ -244,9 +253,9 @@ def main():
                     assert get("/api/state")["assignments"] == assignments_before
                     page.screenshot(path=str(output / "02-boundary-review.png"), full_page=True)
                     checks.append("boundary_decisions_and_offline_review_reload_without_auto_assignment")
-                    checks.append("automatic_bounded_inspection_alert_visible_when_details_collapsed")
+                    checks.append("bounded_source_inspection_runs_when_details_open")
 
-                    page.get_by_role("navigation", name="工作台导航").get_by_role("button", name="整理工作台", exact=True).click()
+                    page.get_by_role("navigation", name="工作台导航").get_by_role("link", name="整理工作台", exact=True).click()
                     page.get_by_label("目标图书", exact=True).select_option(book["id"])
                     page.get_by_label("目标版本", exact=True).select_option(book["edition_id"])
                     page.get_by_label("左侧来源", exact=True).select_option(left["id"])
@@ -295,7 +304,7 @@ def main():
                     browser.close()
         finally:
             if server.poll() is None:
-                server.send_signal(signal.SIGINT if os.name != "nt" else signal.SIGTERM)
+                server.send_signal(signal.SIGINT if os.name != "nt" else signal.CTRL_BREAK_EVENT)
                 try:
                     server.wait(timeout=20)
                 except subprocess.TimeoutExpired:
@@ -307,7 +316,12 @@ def main():
                         server.kill()
                     server.wait(timeout=5)
             receipt.update(server_exit_code=server.returncode, browser_errors=errors, duration_seconds=round(time.monotonic() - started, 2))
-            if server.returncode != 0:
+            log.flush()
+            shutdown_complete = "Application shutdown complete" in (output / "server.log").read_text(
+                encoding="utf-8", errors="replace",
+            )
+            receipt["server_shutdown_complete"] = shutdown_complete
+            if not shutdown_complete or (os.name != "nt" and server.returncode != 0):
                 receipt["passed"] = False
             (output / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
             print(json.dumps(receipt, ensure_ascii=False))

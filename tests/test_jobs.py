@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 import json
 import multiprocessing
 from multiprocessing.connection import wait as wait_connections
@@ -13,7 +14,7 @@ import time
 
 import pytest
 
-from yuecang.jobs import JobQueue, _attempt_stopped, _process_stamp, run_isolated_one, worker_main
+from yuecang.jobs import JobQueue, _attempt_stopped, _process_stamp, process_reservation_owner, run_isolated_one, worker_main
 from yuecang.storage.project import DomainError, Project
 
 
@@ -85,6 +86,80 @@ def test_expired_lease_requires_recovery_even_before_other_claim(project, clock)
     with pytest.raises(DomainError) as exc:
         queue.heartbeat(job["id"], job["token"])
     assert exc.value.code == "stale_job"
+
+
+@pytest.mark.parametrize("operation", ["heartbeat", "finish", "fail"])
+def test_lease_expiring_while_waiting_for_write_lock_cannot_be_used(project, clock, monkeypatch, operation):
+    queue = JobQueue(project, clock=lambda: clock[0])
+    queue.enqueue("analyze", {})
+    claimed = queue.claim(lease_seconds=1)
+    transaction = project.transaction
+
+    @contextmanager
+    def delayed_transaction():
+        with transaction() as db:
+            clock[0] += 1
+            yield db
+
+    monkeypatch.setattr(project, "transaction", delayed_transaction)
+    args = (claimed["id"], claimed["token"])
+    if operation == "finish":
+        args += ({},)
+    with pytest.raises(DomainError) as exc:
+        getattr(queue, operation)(*args)
+    assert exc.value.code == "stale_job"
+
+
+def test_restart_waits_for_previous_process_before_reclaiming_a_paused_job(project, monkeypatch):
+    queue = JobQueue(project, clock=lambda: 100)
+    with monkeypatch.context() as fixed_ids:
+        # The first task must win even when the clock ties and its ID sorts last.
+        fixed_ids.setattr("yuecang.jobs.uid", iter(("f" * 32, "0" * 32)).__next__)
+        first = queue.enqueue("analyze", {"source_id": "first"})
+        second = queue.enqueue("analyze", {"source_id": "second"})
+    old = queue.claim()
+    assert old["id"] == first["id"]
+    stamp = {"host": "synthetic", "pid": 1, "birth": "one", "running": True}
+    queue.heartbeat(first["id"], old["token"], checkpoint={"task_process": stamp, "attempt_processes": {old["token"]: stamp}})
+    queue.pause(first["id"])
+    queue.resume(first["id"])
+    assert queue.claim()["id"] == second["id"]
+    assert queue.claim() is None
+    monkeypatch.setattr("yuecang.jobs._attempt_stopped", lambda stamp: True)
+    assert queue.release_attempt_reservations(old, stamp)
+    current = queue.claim()
+    assert current["id"] == first["id"] and current["token"] != old["token"]
+    with pytest.raises(DomainError) as exc:
+        queue.pause(first["id"], token=old["token"])
+    assert exc.value.code == "stale_job"
+    assert queue.get(first["id"])["state"] == "running"
+
+
+def test_recovery_releases_only_owned_reservations_of_exited_process(project):
+    with subprocess.Popen([sys.executable, "-c", "from yuecang.jobs import process_reservation_owner; print(process_reservation_owner(), flush=True); input()"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}) as owner_process:
+        exited_owner = owner_process.stdout.readline().strip()
+        live_owner = process_reservation_owner()
+        assert exited_owner.startswith("process:") and live_owner.startswith("process:")
+        project.reserve("will-exit", 1, exited_owner)
+        project.reserve("live", 2, live_owner)
+        JobQueue(project).recover_expired()
+        assert project.storage_status()["reserved_bytes"] == 3
+        owner_process.communicate("\n", timeout=10)
+    JobQueue(project).recover_expired()
+    assert project.storage_status()["reserved_bytes"] == 2
+
+
+def test_unverifiable_worker_start_fails_only_its_attempt(project, monkeypatch):
+    queue = JobQueue(project)
+    first = queue.enqueue("analyze", {"source_id": "first"})
+    second = queue.enqueue("analyze", {"source_id": "second"})
+    monkeypatch.setattr("yuecang.jobs._process_stamp", lambda pid: None)
+    result = run_isolated_one(queue)
+    assert result["id"] == first["id"] and result["state"] == "failed"
+    assert result["error"] == "worker_process_identity"
+    assert queue.claim()["id"] == second["id"]
 
 
 def test_pause_resume_cancel_fence_running_callbacks(project):
@@ -181,6 +256,7 @@ def test_acknowledged_review_retry_only_resets_unanswered_request(project, tmp_p
     source = wb.source(wb.import_file(source_file)["source_id"])
     book = wb.create_book("合成重试")
     draft = wb.assemble(book["id"], [{"source_id": source["id"], "block_id": source["blocks"][0]["id"]}])
+    project.save_settings({"ai": {"endpoint": "http://127.0.0.1:1/chat/completions", "model": "synthetic"}})
     request = ReviewService(wb).create(draft["revision_id"], provider="http")
     response_sha = project.put_json({"corrections": []}, "ai_response") if has_response else None
     with project.transaction() as db:

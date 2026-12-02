@@ -19,6 +19,7 @@ ANCHOR_STRIDE = 128
 REFINEMENT_SCAN_BUDGET = 24_000_000
 REFINEMENT_DEPTH_LIMIT = 8
 POSITION_INDEX_LIMIT = 200_000
+LINE_BREAK = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
 
 def digest(text: str) -> str:
@@ -40,14 +41,30 @@ def evidence_key(members: list[dict], *, rule_version: str = RULE_VERSION) -> st
 
 
 def common_edges(left: str, right: str) -> tuple[int, int]:
+    chunk = 4096
+    left_end, right_end = len(left), len(right)
     size = min(len(left), len(right))
     prefix = 0
+    while prefix + chunk <= size and left[prefix:prefix + chunk] == right[prefix:prefix + chunk]:
+        prefix += chunk
     while prefix < size and left[prefix] == right[prefix]:
         prefix += 1
     suffix = 0
+    while suffix + chunk <= size - prefix and (
+            left[left_end - suffix - chunk:left_end - suffix] == right[right_end - suffix - chunk:right_end - suffix]):
+        suffix += chunk
     while suffix < size - prefix and left[-suffix - 1] == right[-suffix - 1]:
         suffix += 1
     return prefix, suffix
+
+
+def _bounded_lines(text: str, limit: int) -> list[str] | None:
+    # Count Python's splitlines boundaries up to the budget before allocating
+    # a line list. A terminal separator does not add an empty trailing line.
+    for count, match in enumerate(LINE_BREAK.finditer(text), 1):
+        if count == limit:
+            return text.splitlines(keepends=True) if match.end() == len(text) else None
+    return text.splitlines(keepends=True)
 
 
 def _anchor_opcodes(left: str, right: str, start: int, other_start: int) -> list[tuple] | None:
@@ -106,8 +123,11 @@ def _coarse_opcodes(left: str, right: str, start: int = 0, other_start: int = 0)
     if anchored is not None:return anchored
     # Line alignment bounds expensive character matching to the changed lines.
     # Large unmatched blocks remain explicit unresolved blocks, never omissions.
-    left_lines, right_lines = left.splitlines(keepends=True), right.splitlines(keepends=True)
-    if len(left_lines) < 2 or len(right_lines) < 2 or len(left_lines) + len(right_lines) > LINE_DIFF_LIMIT:
+    left_lines = _bounded_lines(left, LINE_DIFF_LIMIT - 2)
+    if left_lines is None or len(left_lines) < 2:
+        return [("unresolved", start, start + len(left), other_start, other_start + len(right))]
+    right_lines = _bounded_lines(right, LINE_DIFF_LIMIT - len(left_lines))
+    if right_lines is None or len(right_lines) < 2:
         return [("unresolved", start, start + len(left), other_start, other_start + len(right))]
     line_frequencies = Counter(left_lines)
     # SequenceMatcher removes popular right-side lines with autojunk=True.

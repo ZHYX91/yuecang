@@ -1,6 +1,7 @@
 import type { RecordData } from './types';
 
 let csrf = '';
+let projectKey: string | undefined;
 let sessionPromise: Promise<void> | undefined;
 export class ApiError extends Error {
   constructor(
@@ -22,8 +23,13 @@ export async function initSession(): Promise<void> {
       if (response.redirected || !response.ok)
         throw new ApiError('本机会话连接失败，请从阅藏启动器重新打开工作台。', response.status);
       const data = await response.json();
-      csrf = data.csrf_token || data.csrf || data.token || '';
-      if (!csrf) throw new ApiError('服务未返回有效的本机会话，请重新启动阅藏。');
+      if (projectKey && data.project_key !== projectKey)
+        throw new ApiError('本地服务打开了另一个书库。', 409, 'project_changed');
+      const token = data.csrf_token;
+      if (typeof token !== 'string' || !token)
+        throw new ApiError('服务未返回有效的本机会话，请重新启动阅藏。');
+      csrf = token;
+      projectKey = data.project_key;
     })().catch((error) => {
       sessionPromise = undefined;
       throw error;

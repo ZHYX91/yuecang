@@ -171,11 +171,7 @@ export default function Workspace({
   };
   return (
     <>
-      <SectionHeading
-        eyebrow="EDITORIAL WORKSPACE"
-        title="让每一处取舍有据可依"
-        description="对照来源，选择内容与顺序，保存为独立的整理稿。"
-      />
+      <SectionHeading title="整理工作台" description="对照来源，选择内容与顺序，创建整理稿。" />
       <div className="workspace-toolbar card">
         <label>
           搜索图书
@@ -247,13 +243,16 @@ export default function Workspace({
           管理图书与版本
         </button>
         {bookId && (
-          <button className="button small" disabled={busy > 0 || hasUnsavedEdits}
+          <button
+            className="button small"
+            disabled={busy > 0 || hasUnsavedEdits}
             onClick={async () => {
               const result = await run('原创稿已建立。', () =>
                 post(`/api/books/${bookId}/originals`, editionId ? { edition_id: editionId } : {}),
               );
               if (result) openDraft(result.revision_id, result.book_id);
-            }}>
+            }}
+          >
             新建原创稿
           </button>
         )}
@@ -268,174 +267,174 @@ export default function Workspace({
       </div>
       <Issues issues={[books.error, editions.error].filter(Boolean)} />
       <VisiblePanel active={tab === 'compare'}>
-      <div hidden={tab !== 'compare'}>
-        <CurationPanel
-          key={JSON.stringify([bookId, editionId])}
-          bookId={bookId}
-          editionId={editionId}
-          onOpen={openDraft}
-        />
-      </div>
-      <div hidden={tab !== 'compare'} className="comparison-layout">
-        <section className="card comparison-column">
-          {sourceSelect(leftId, setLeftId, '左侧来源', leftQuery, setLeftQuery, leftSources)}
-          <SourcePanel
-            key={leftId}
-            sourceId={leftId}
-            compact
-            selections={selections}
-            add={add}
-            remove={remove}
+        <div hidden={tab !== 'compare'}>
+          <CurationPanel
+            key={JSON.stringify([bookId, editionId])}
+            bookId={bookId}
+            editionId={editionId}
+            onOpen={openDraft}
           />
-        </section>
-        <section className="card comparison-column">
-          {sourceSelect(rightId, setRightId, '右侧来源', rightQuery, setRightQuery, rightSources)}
-          <SourcePanel
-            key={rightId}
-            sourceId={rightId}
-            compact
-            selections={selections}
-            add={add}
-            remove={remove}
-          />
-        </section>
-        <aside className="card selection-tray">
-          <div className="card-heading">
-            <h2>
-              整理片段 <span className="count">{selections.length}</span>
-            </h2>
-            {selections.length > 0 && (
-              <button className="text-button" onClick={clear}>
-                清空
-              </button>
+        </div>
+        <div hidden={tab !== 'compare'} className="comparison-layout">
+          <section className="card comparison-column">
+            {sourceSelect(leftId, setLeftId, '左侧来源', leftQuery, setLeftQuery, leftSources)}
+            <SourcePanel
+              key={leftId}
+              sourceId={leftId}
+              compact
+              selections={selections}
+              add={add}
+              remove={remove}
+            />
+          </section>
+          <section className="card comparison-column">
+            {sourceSelect(rightId, setRightId, '右侧来源', rightQuery, setRightQuery, rightSources)}
+            <SourcePanel
+              key={rightId}
+              sourceId={rightId}
+              compact
+              selections={selections}
+              add={add}
+              remove={remove}
+            />
+          </section>
+          <aside className="card selection-tray">
+            <div className="card-heading">
+              <h2>
+                整理片段 <span className="count">{selections.length}</span>
+              </h2>
+              {selections.length > 0 && (
+                <button className="text-button" onClick={clear}>
+                  清空
+                </button>
+              )}
+            </div>
+            <p className="muted">按下方顺序生成整理稿。可选择整个内容块，也可在原文中划选一段。</p>
+            <div className="tray-items">
+              {selections.map((span, index) => (
+                <article key={spanKey(span)} className="tray-item">
+                  <div>
+                    <span className="block-number">{String(index + 1).padStart(2, '0')}</span>
+                    <strong title={span.source_name}>{span.source_name}</strong>
+                  </div>
+                  <p>
+                    {span.text.slice(0, 130) || `[${span.type}]`}
+                    {span.text.length > 130 ? '…' : ''}
+                  </p>
+                  {span.start !== undefined && (
+                    <small>
+                      选取字符 {span.start}–{span.end}
+                    </small>
+                  )}
+                  <div className="tray-actions">
+                    <button
+                      aria-label={`片段 ${index + 1} 上移`}
+                      disabled={index === 0}
+                      onClick={() => reorder(index, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      aria-label={`片段 ${index + 1} 下移`}
+                      disabled={index === selections.length - 1}
+                      onClick={() => reorder(index, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      aria-label={`移除片段 ${index + 1}`}
+                      onClick={() => remove(spanKey(span))}
+                    >
+                      移除
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+            {!selections.length && (
+              <Empty title="选择要采用的内容" icon="workspace">
+                <p>勾选左侧来源块，或划选具体文字。</p>
+              </Empty>
             )}
-          </div>
-          <p className="muted">按下方顺序生成整理稿。可选择整个内容块，也可在原文中划选一段。</p>
-          <div className="tray-items">
-            {selections.map((span, index) => (
-              <article key={spanKey(span)} className="tray-item">
-                <div>
-                  <span className="block-number">{String(index + 1).padStart(2, '0')}</span>
-                  <strong title={span.source_name}>{span.source_name}</strong>
-                </div>
-                <p>
-                  {span.text.slice(0, 130) || `[${span.type}]`}
-                  {span.text.length > 130 ? '…' : ''}
-                </p>
-                {span.start !== undefined && (
-                  <small>
-                    选取字符 {span.start}–{span.end}
-                  </small>
-                )}
-                <div className="tray-actions">
-                  <button
-                    aria-label={`片段 ${index + 1} 上移`}
-                    disabled={index === 0}
-                    onClick={() => reorder(index, -1)}
-                  >
-                    ↑
-                  </button>
-                  <button
-                    aria-label={`片段 ${index + 1} 下移`}
-                    disabled={index === selections.length - 1}
-                    onClick={() => reorder(index, 1)}
-                  >
-                    ↓
-                  </button>
-                  <button
-                    aria-label={`移除片段 ${index + 1}`}
-                    onClick={() => remove(spanKey(span))}
-                  >
-                    移除
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-          {!selections.length && (
-            <Empty title="选择要采用的内容" icon="workspace">
-              <p>勾选左侧来源块，或划选具体文字。</p>
-            </Empty>
-          )}
-          <div className="tray-footer">
-            {!bookId && <p className="muted">先选择目标图书。</p>}
-            <button
-              className="button full-width"
-              disabled={!bookId || !selections.length || busy > 0}
-              onClick={() =>
-                void run('所选片段已保存归属。', () =>
-                  post('/api/assignments', {
-                    book_id: bookId,
-                    ...(editionId ? { edition_id: editionId } : {}),
-                    spans: selections.map(payloadSpan),
-                  }),
-                )
-              }
-            >
-              保存片段归属
-            </button>
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={allowComposite}
-                disabled={busy > 0 || hasUnsavedEdits}
-                onChange={(event) => setAllowComposite(event.target.checked)}
-              />
-              确认为综合整理版，保留各版本出处
-            </label>
-            <button
-              className="button primary full-width"
-              disabled={!bookId || !selections.length || busy > 0 || hasUnsavedEdits}
-              onClick={() => void assemble()}
-            >
-              生成整理稿 <Icon name="arrow" size={16} />
-            </button>
-          </div>
-        </aside>
-      </div>
-      <div hidden={tab !== 'compare'}>
-        <SourceAlignment
-          key={JSON.stringify([bookId, editionId, leftId, rightId, state.assignment_generation])}
-          bookId={bookId}
-          editionId={editionId}
-          leftId={leftId}
-          rightId={rightId}
-          add={add}
-        />
-        <Comparison leftId={leftId} rightId={rightId} />
-      </div>
+            <div className="tray-footer">
+              {!bookId && <p className="muted">先选择目标图书。</p>}
+              <button
+                className="button full-width"
+                disabled={!bookId || !selections.length || busy > 0}
+                onClick={() =>
+                  void run('所选片段已保存归属。', () =>
+                    post('/api/assignments', {
+                      book_id: bookId,
+                      ...(editionId ? { edition_id: editionId } : {}),
+                      spans: selections.map(payloadSpan),
+                    }),
+                  )
+                }
+              >
+                保存片段归属
+              </button>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={allowComposite}
+                  disabled={busy > 0 || hasUnsavedEdits}
+                  onChange={(event) => setAllowComposite(event.target.checked)}
+                />
+                确认为综合整理版，保留各版本出处
+              </label>
+              <button
+                className="button primary full-width"
+                disabled={!bookId || !selections.length || busy > 0 || hasUnsavedEdits}
+                onClick={() => void assemble()}
+              >
+                生成整理稿 <Icon name="arrow" size={16} />
+              </button>
+            </div>
+          </aside>
+        </div>
+        <div hidden={tab !== 'compare'}>
+          <SourceAlignment
+            key={JSON.stringify([bookId, editionId, leftId, rightId, state.assignment_generation])}
+            bookId={bookId}
+            editionId={editionId}
+            leftId={leftId}
+            rightId={rightId}
+            add={add}
+          />
+          <Comparison leftId={leftId} rightId={rightId} />
+        </div>
       </VisiblePanel>
       <VisiblePanel active={tab === 'edit'}>
-      <section hidden={tab !== 'edit'} className="card editor-card">
-        {bookId && !revisionId && revisions.total > 0 && (
-          <div className="editor-pick">
-            <label>
-              打开整理稿
-              <select value="" onChange={(event) => setRevisionId(event.target.value)}>
-                <option value="">选择已有修订</option>
-                {revisions.items.map((revision) => (
-                  <option key={revision.id} value={revision.id}>
-                    {shortId(revision.id)} · {revision.metadata?.title || '整理稿'}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Pager
-              page={revisions.page}
-              total={revisions.total}
-              size={revisions.size}
-              onChange={revisions.setPage}
-            />
-          </div>
-        )}
-        <RevisionEditor
-          revisionId={revisionId}
-          selectRevision={setRevisionId}
-          focus={focus}
-          selections={selections}
-          onReviewRequest={onReviewRequest}
-        />
-      </section>
+        <section hidden={tab !== 'edit'} className="card editor-card">
+          {bookId && !revisionId && revisions.total > 0 && (
+            <div className="editor-pick">
+              <label>
+                打开整理稿
+                <select value="" onChange={(event) => setRevisionId(event.target.value)}>
+                  <option value="">选择已有修订</option>
+                  {revisions.items.map((revision) => (
+                    <option key={revision.id} value={revision.id}>
+                      {shortId(revision.id)} · {revision.metadata?.title || '整理稿'}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Pager
+                page={revisions.page}
+                total={revisions.total}
+                size={revisions.size}
+                onChange={revisions.setPage}
+              />
+            </div>
+          )}
+          <RevisionEditor
+            revisionId={revisionId}
+            selectRevision={setRevisionId}
+            focus={focus}
+            selections={selections}
+            onReviewRequest={onReviewRequest}
+          />
+        </section>
       </VisiblePanel>
     </>
   );

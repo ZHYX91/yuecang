@@ -1,5 +1,5 @@
 import { useVisibleEffect } from './visibility';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { api, post } from './api';
 import { useCollection } from './collections';
 import {
@@ -29,9 +29,10 @@ export default function Books({
   const [creating, setCreating] = useState<'book' | 'original' | null>(null);
   const [title, setTitle] = useState('');
   const [author, setAuthor] = useState('');
-  const [editionLabel, setEditionLabel] = useState('');
   const [language, setLanguage] = useState('zh');
-  const [translator, setTranslator] = useState('');
+  const details = useRef<HTMLElement>(null);
+  const createBookButton = useRef<HTMLButtonElement>(null);
+  const createOriginalButton = useRef<HTMLButtonElement>(null);
   const [analysis, setAnalysis] = useState<{ bookId: string; result: unknown } | null>(null);
   const [bookError, setBookError] = useState<{ bookId: string; message: string } | null>(null);
   const pagination = useCollection('books', { search: query.trim() }, 18);
@@ -60,32 +61,47 @@ export default function Books({
     event.preventDefault();
     const original = creating === 'original';
     const result = await run(original ? '原创稿已建立。' : '图书已建立，可以开始归属来源。', () =>
-      post(original ? '/api/originals' : '/api/books', { title: title.trim(), author: author.trim(), language: 'zh' }),
+      post(original ? '/api/originals' : '/api/books', {
+        title: title.trim(),
+        author: author.trim(),
+        language: language.trim(),
+      }),
     );
     if (result) {
       if (result.book) remember('books', [result.book]);
       const bookId = result.book_id || result.id;
       setSelected(bookId);
       if (original) openWorkspace(bookId, result.revision_id);
+      else details.current?.focus();
       setCreating(null);
       setTitle('');
       setAuthor('');
+      setLanguage('zh');
     }
   };
   return (
     <>
       <SectionHeading
-        eyebrow="BOOKS & EDITIONS"
         title="图书与版本"
         description="管理图书与版本，整理已有材料，或新建原创稿开始写作。"
         actions={
           <>
-            <button className="button" aria-expanded={creating === 'original'} disabled={busy > 0 || hasUnsavedEdits}
-              onClick={() => setCreating(creating === 'original' ? null : 'original')}>
+            <button
+              ref={createOriginalButton}
+              className="button"
+              aria-expanded={creating === 'original'}
+              disabled={busy > 0 || hasUnsavedEdits}
+              onClick={() => setCreating(creating === 'original' ? null : 'original')}
+            >
               新建原创稿
             </button>
-            <button className="button primary" aria-expanded={creating === 'book'} disabled={busy > 0}
-              onClick={() => setCreating(creating === 'book' ? null : 'book')}>
+            <button
+              ref={createBookButton}
+              className="button primary"
+              aria-expanded={creating === 'book'}
+              disabled={busy > 0}
+              onClick={() => setCreating(creating === 'book' ? null : 'book')}
+            >
               <Icon name="plus" />
               建立图书
             </button>
@@ -99,6 +115,7 @@ export default function Books({
             <input
               autoFocus
               required
+              disabled={busy > 0}
               value={title}
               onChange={(event) => setTitle(event.target.value)}
               placeholder="输入准确书名"
@@ -108,14 +125,43 @@ export default function Books({
             作者
             <input
               value={author}
+              disabled={busy > 0}
               onChange={(event) => setAuthor(event.target.value)}
               placeholder="可留空，后续确认"
             />
           </label>
-          <button className="button primary" disabled={busy > 0 || !title.trim() || (creating === 'original' && hasUnsavedEdits)}>
+          <label>
+            图书语言
+            <input
+              value={language}
+              required
+              disabled={busy > 0}
+              onChange={(event) => setLanguage(event.target.value)}
+              placeholder="如 zh 或 en"
+            />
+          </label>
+          <button
+            className="button primary"
+            disabled={
+              busy > 0 ||
+              !title.trim() ||
+              !language.trim() ||
+              (creating === 'original' && hasUnsavedEdits)
+            }
+          >
             {creating === 'original' ? '开始写作' : '建立'}
           </button>
-          <button type="button" className="button" onClick={() => setCreating(null)}>
+          <button
+            type="button"
+            className="button"
+            disabled={busy > 0}
+            onClick={() => {
+              const trigger =
+                creating === 'original' ? createOriginalButton.current : createBookButton.current;
+              setCreating(null);
+              trigger?.focus();
+            }}
+          >
             取消
           </button>
         </form>
@@ -134,27 +180,33 @@ export default function Books({
             />
             <span className="muted">{pagination.total} 本图书</span>
           </div>
+          {pagination.loading && (
+            <p role="status" className="field-help">
+              正在读取图书…
+            </p>
+          )}
           <div className="book-grid">
             {pagination.items.map((item, index) => (
               <button
                 key={item.id}
                 className={`book-card ${selected === item.id ? 'selected' : ''}`}
+                aria-pressed={selected === item.id}
                 onClick={() => {
                   remember('books', [item]);
                   setSelected(item.id);
+                  details.current?.focus();
                 }}
               >
-                <div className={`book-cover cover-${index % 4}`}>
-                  <span>阅藏</span>
-                  <strong>{item.title.slice(0, 14)}</strong>
-                  <i>YUECANG COLLECTION</i>
+                <div className={`book-cover cover-${index % 4}`} aria-hidden="true">
+                  <strong>{Array.from(item.title).slice(0, 14).join('')}</strong>
                 </div>
                 <div className="book-card-info">
                   <h3>{item.title}</h3>
                   <p>{item.author || '作者待确认'}</p>
                   <div>
-                    <span>查看版本与整理稿</span>
-                    <Badge status={item.default_revision_id ? 'finalized' : 'draft'} />
+                    <Badge status={item.default_revision_id ? 'finalized' : 'draft'}>
+                      {item.default_revision_id ? '已定版' : '未定版'}
+                    </Badge>
                   </div>
                 </div>
               </button>
@@ -172,10 +224,9 @@ export default function Books({
             onChange={pagination.setPage}
           />
         </section>
-        <aside className="card book-detail">
+        <aside className="card book-detail" ref={details} tabIndex={-1} aria-label="图书详情">
           {book ? (
             <>
-              <div className="eyebrow">当前图书</div>
               <h2>{book.title}</h2>
               <p className="muted">{book.author || '作者待确认'}</p>
               <button className="button primary full-width" onClick={() => openWorkspace(book.id)}>
@@ -205,54 +256,7 @@ export default function Books({
                   size={editionPage.size}
                   onChange={editionPage.setPage}
                 />
-                <form
-                  className="stack-form small-form"
-                  onSubmit={async (event) => {
-                    event.preventDefault();
-                    const result = await run('版本已添加。', () =>
-                      post(`/api/books/${book.id}/editions`, {
-                        label: editionLabel.trim(),
-                        language,
-                        translator: translator.trim(),
-                      }),
-                    );
-                    if (result) {
-                      setEditionLabel('');
-                      setTranslator('');
-                    }
-                  }}
-                >
-                  <label>
-                    添加版本
-                    <input
-                      required
-                      placeholder="如：第二版 / 初版"
-                      value={editionLabel}
-                      onChange={(event) => setEditionLabel(event.target.value)}
-                    />
-                  </label>
-                  <div className="form-row">
-                    <label>
-                      语言
-                      <input
-                        value={language}
-                        onChange={(event) => setLanguage(event.target.value)}
-                        placeholder="zh"
-                      />
-                    </label>
-                    <label>
-                      译者
-                      <input
-                        value={translator}
-                        onChange={(event) => setTranslator(event.target.value)}
-                        placeholder="可选"
-                      />
-                    </label>
-                  </div>
-                  <button className="button small" disabled={!editionLabel.trim() || busy > 0}>
-                    添加版本
-                  </button>
-                </form>
+                <EditionForm key={book.id} book={book} />
               </div>
               <div className="detail-section">
                 <h3>整理分支</h3>
@@ -297,7 +301,9 @@ export default function Books({
           ) : bookError?.bookId === selected ? (
             <p role="alert">{bookError.message}</p>
           ) : selected ? (
-            <p className="muted">正在读取图书…</p>
+            <p className="muted" role="status">
+              正在读取图书…
+            </p>
           ) : (
             <Empty title="选择一本图书">
               <p>查看版本、整理分支和来源关系。</p>
@@ -306,5 +312,66 @@ export default function Books({
         </aside>
       </div>
     </>
+  );
+}
+
+function EditionForm({ book }: { book: Book }) {
+  const { run, busy } = useWorkbench();
+  const [label, setLabel] = useState('');
+  const [language, setLanguage] = useState(book.language || 'zh');
+  const [translator, setTranslator] = useState('');
+  return (
+    <form
+      className="stack-form small-form"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        const result = await run('版本已添加。', () =>
+          post(`/api/books/${encodeURIComponent(book.id)}/editions`, {
+            label: label.trim(),
+            language: language.trim(),
+            translator: translator.trim(),
+          }),
+        );
+        if (result) {
+          setLabel('');
+          setTranslator('');
+        }
+      }}
+    >
+      <label>
+        添加版本
+        <input
+          required
+          disabled={busy > 0}
+          placeholder="如：第二版 / 初版"
+          value={label}
+          onChange={(event) => setLabel(event.target.value)}
+        />
+      </label>
+      <div className="form-row">
+        <label>
+          语言
+          <input
+            required
+            disabled={busy > 0}
+            value={language}
+            onChange={(event) => setLanguage(event.target.value)}
+            placeholder="如 zh 或 en"
+          />
+        </label>
+        <label>
+          译者
+          <input
+            disabled={busy > 0}
+            value={translator}
+            onChange={(event) => setTranslator(event.target.value)}
+            placeholder="可选"
+          />
+        </label>
+      </div>
+      <button className="button small" disabled={!label.trim() || !language.trim() || busy > 0}>
+        添加版本
+      </button>
+    </form>
   );
 }

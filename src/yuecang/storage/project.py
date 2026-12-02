@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -38,14 +39,18 @@ class Connection(sqlite3.Connection):
 
 
 def linked(path):
-    return path.is_symlink() or path.exists() and bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 class Project:
     def __init__(self, root: str | Path):
         raw = Path(root).expanduser().absolute()
         for p in (raw, *raw.parents):
-            if p.exists() and (p.is_symlink() or getattr(p.lstat(), "st_file_attributes", 0) & 0x400):
+            if linked(p):
                 raise DomainError("linked_project", "项目路径不能经过链接或重解析点")
         self.root = raw.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -79,55 +84,118 @@ class Project:
             row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
             return row[0] if row else None
 
-    def settings(self, private=False):
-        value = json.loads(self.meta("settings"))
-        value["ai"]["configured"] = bool(value["ai"].get("endpoint") and value["ai"].get("model"))
+    def _provider_keys(self):
+        target = self.root / "provider-key"
+        if linked(target):
+            raise DomainError("linked_key", "模型凭据文件不能是链接")
+        try:
+            value = json.loads(target.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            # An old unbound key gives no evidence of the provider it belongs to.
+            return {}
+        if isinstance(value, dict) and value.get("format") == "yuecang-provider-keys/v1" and isinstance(value.get("keys"), dict):
+            return value["keys"]
+        return {}
+
+    def _write_provider_keys(self, keys):
+        target = self.root / "provider-key"
+        if linked(target):
+            raise DomainError("linked_key", "模型凭据文件不能是链接")
+        if not keys:
+            target.unlink(missing_ok=True)
+            return
+        temp = self.root / (".provider-key-" + uid())
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(canonical({"format": "yuecang-provider-keys/v1", "keys": keys}))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _stored_settings(db):
+        return json.loads(db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0])
+
+    def settings(self, private=False, *, db=None):
+        value = self._stored_settings(db) if db is not None else json.loads(self.meta("settings"))
+        ai = value["ai"]
+        credential = ai.pop("credential_id", None)
+        ai.pop("api_key", None)
+        ai["configured"] = bool(ai.get("endpoint") and ai.get("model"))
+        entry = self._provider_keys().get(credential) if credential or private else None
+        key = entry.get("key", "") if isinstance(entry, dict) and entry.get("endpoint") == ai.get("endpoint") else ""
+        ai["has_api_key"] = bool(key)
         if private:
-            keyfile = self.root / "provider-key"
-            if linked(keyfile):
-                raise DomainError("linked_key", "模型凭据文件不能是链接")
-            value["ai"]["api_key"] = keyfile.read_text(encoding="utf-8") if keyfile.exists() else ""
+            ai["api_key"] = key
         return value
 
     def save_settings(self, payload):
-        current = self.settings()
-        for section in ("ai", "storage"):
-            if section in payload:
-                if not isinstance(payload[section], dict):
-                    raise DomainError("settings", "设置项必须为对象")
-                if section == "storage" and set(payload[section]) - {"temporary_bytes", "minimum_free_bytes"}:
-                    raise DomainError("settings", "未知存储预算设置")
-                current[section].update(payload[section])
-        ai = current["ai"]
-        ai.pop("configured", None)
-        key = ai.pop("api_key", None)
-        if ai.get("endpoint") and not ai["endpoint"].startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
-            raise DomainError("endpoint", "模型服务应使用 HTTPS 或本机 HTTP 地址")
-        for field in ("token_budget", "max_output_tokens"):
-            if not isinstance(ai.get(field), int) or ai[field] < 1:
-                raise DomainError("budget", "模型预算必须为正整数")
-        for v in current["storage"].values():
-            if not isinstance(v, int) or v < 0:
-                raise DomainError("budget", "空间预算必须为非负整数")
-        if key is not None:
-            target = self.root / "provider-key"
-            if linked(target):
-                raise DomainError("linked_key", "模型凭据文件不能是链接")
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                if os.name != "nt":
-                    os.fchmod(f.fileno(), 0o600)
-                f.write(str(key))
+        from yuecang.model_provider import provider_endpoint
+
+        allowed = {"ai": {"endpoint", "model", "token_budget", "max_output_tokens", "api_key"},
+                   "storage": {"temporary_bytes", "minimum_free_bytes"}}
+        if (not isinstance(payload, dict) or set(payload) - set(allowed)
+                or any(not isinstance(fields, dict) or set(fields) - allowed[section]
+                       for section, fields in payload.items())):
+            raise DomainError("settings", "设置必须为对象，且只能包含已知字段")
+        changes = payload.get("ai", {})
+        key = changes.get("api_key", "")
+        if not isinstance(key, str) or len(key) > 8192 or any(not 33 <= ord(c) <= 126 for c in key):
+            raise DomainError("settings", "模型密钥格式不正确")
         with self.transaction() as db:
+            current = self._stored_settings(db)
+            ai = current["ai"]
+            old_endpoint = ai.get("endpoint")
+            ai.update({field: value for field, value in changes.items() if field != "api_key"})
+            current["storage"].update(payload.get("storage", {}))
+            endpoint = ai.get("endpoint")
+            if not isinstance(endpoint, str) or endpoint:
+                try:
+                    provider_endpoint(endpoint)
+                except ValueError:
+                    raise DomainError("endpoint", "模型服务应使用有效的 HTTPS 或本机 HTTP 地址，且地址中不能包含登录凭据或片段") from None
+            model = ai.get("model")
+            if not isinstance(model, str) or len(model) > 512 or any(ord(c) < 32 for c in model):
+                raise DomainError("settings", "模型名称格式不正确")
+            if any(type(ai.get(field)) is not int or ai[field] < 1 for field in ("token_budget", "max_output_tokens")):
+                raise DomainError("budget", "模型预算必须为正整数")
+            if any(type(value) is not int or value < 0 for value in current["storage"].values()):
+                raise DomainError("budget", "空间预算必须为非负整数")
+            credentials_changed = "api_key" in changes or endpoint != old_endpoint
+            if credentials_changed:
+                previous = ai.pop("credential_id", None)
+                keys = self._provider_keys()
+                if key:
+                    if not endpoint:
+                        raise DomainError("endpoint", "保存模型密钥前请填写服务地址")
+                    retained = {previous: keys[previous]} if previous in keys else {}
+                    credential = uid()
+                    # Stage both generations until the database selects the new
+                    # credential. On rollback the old generation still works.
+                    self._write_provider_keys({**retained, credential: {"endpoint": endpoint, "key": key}})
+                    ai["credential_id"] = credential
             db.execute("UPDATE meta SET value=? WHERE key='settings'", (canonical(current),))
             self.event(db, "settings.updated", "project")
+        if credentials_changed:
+            try:
+                with self.transaction() as db:
+                    selected = self._stored_settings(db)["ai"].get("credential_id")
+                    keys = self._provider_keys()
+                    self._write_provider_keys({selected: keys[selected]} if selected in keys else {})
+            except (OSError, sqlite3.Error):
+                # A stale file entry cannot be used without the database id.
+                # The next credential update removes it.
+                pass
         return self.settings()
 
     def object_path(self, sha: str) -> Path:
         if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
             raise DomainError("object_hash", "非法内容对象标识")
         path = self.root / "objects" / sha[:2] / sha
-        if linked(path) or linked(path.parent):
+        if linked(path.parent.parent) or linked(path.parent) or linked(path):
             raise DomainError("linked_object", "内容对象不能是链接")
         return path
 
@@ -136,6 +204,9 @@ class Project:
         own_reservation = reservation is None
         reservation = reservation or uid()
         if own_reservation:
+            if owner == "write":
+                from ..jobs import process_reservation_owner
+                owner = process_reservation_owner()
             self.reserve(reservation, 0, owner)
         else:
             self.check_reservation(reservation, limit, owner)

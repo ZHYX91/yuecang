@@ -1,59 +1,66 @@
 # 开发与验证
 
-## 运行
+## 安装并运行
 
-需要 Git、Python 3.12 或更高版本，以及 Node.js 和 npm。先取得源码，在项目根目录运行后续命令。以下示例使用 Windows PowerShell。
+验证工作流使用 CPython 3.12 x64、Node.js 24 和随 Node 安装的 npm。源码开发还需 Git 和 uv。以下命令在仓库根目录执行，示例使用 Windows PowerShell。
 
 ```powershell
 git clone https://github.com/ZHYX91/yuecang.git
 cd yuecang
+uv sync --locked --extra dev --python 3.12
+npm ci --prefix frontend
+npm run build --prefix frontend
+uv run --no-sync python -m yuecang --project D:\Books\Development serve
 ```
 
-使用明确的 Python 解释器创建专用环境。可用 uv 按 uv.lock 安装，也可用 pip 安装带哈希锁定的运行依赖。
+构建产物位于 `src/yuecang/web/dist`，包含界面资源和浏览器依赖的许可文本。前端开发可以用 `npm run dev --prefix frontend` 启动 Vite，在命令输出的地址打开界面。Vite 将 `/api` 转发到 `127.0.0.1:8765`，同一时间单独启动 Python 服务，使用测试用书库。
+
+仅需运行时也可以使用已有的 CPython 3.12 创建环境，再按带哈希的运行时依赖清单安装。以下命令中的解释器路径替换为本机实际位置。
 
 ```powershell
-python -m venv .venv
+& 'C:\Path\To\Python312\python.exe' -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
 .\.venv\Scripts\python.exe -m pip install --no-deps -e .
 ```
 
-构建前端会把静态文件写入 Python 包的 web/dist，然后启动本机服务。
+## 自动检查
 
 ```powershell
-cd frontend
-npm ci
-npm test
-npm run build
-cd ..
-.\.venv\Scripts\python.exe -m yuecang --project D:\Books\Development serve
+npm test --prefix frontend
+npm run check --prefix frontend
+uv run --no-sync python -m pytest -ra
 ```
 
-## 检查
-
-安装开发依赖并执行测试。测试使用临时目录和合成材料，涵盖内容哈希、来源区间、并发编辑、提案校验、任务租约、格式安全、导出、备份恢复和缓存保护。
+更新 Python 依赖后，提交 `uv.lock` 和从它生成的 `requirements.lock`。后者供 wheel 独立安装和便携包构建使用，CI 会重新导出并比对。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest
+uv lock
+uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.lock
 ```
 
-`tests/ui/acceptance.py` 使用 Playwright 对已运行的本机服务执行交互流程；参数见脚本帮助。需要独立空书库与浏览器环境。实际浏览器验收和 HTTP 模拟模型测试应分别记录，模拟服务不能冒充真实模型。
+自动测试使用临时目录和合成材料。修改格式适配时查阅 `tests/test_formats.py`、`test_encoding_recovery.py`、`test_legacy_doc.py` 和 `test_ocr_integration.py`。涉及 LibreOffice 或 Tesseract 实际运行的测试会按环境跳过，记录结果时注明跳过范围。
 
-`tests/ui/original_writing_acceptance.py` 使用真实浏览器和可暂缓响应的本机 HTTP 模型替身，覆盖新建原创稿、连续保存、段旁建议和人工采纳。模型只接收合成段落。
+## 浏览器场景
 
-`tests/luna_scenario.py` 生成合成离线审阅请求并校验返回提案，用于有明确授权的真实模型验收。它不会调用云服务或读取现有书库。
+安装 Playwright 与 Chromium，按场景要求使用独立书库。各脚本的 `--help` 会说明如何传入浏览器和服务地址，以及是否需先启动服务。
 
-`tests/test_encoding_recovery.py`、`test_source_analysis.py`、`test_v020_integration.py` 覆盖编码恢复、混书提醒、同版对齐和请求持久化。`tests/test_legacy_doc.py` 包含真实 LibreOffice 转换用例及进程生命周期检查；缺少平台或转换器时会明确跳过，应单独报告未验证范围。`tests/ui/v020_acceptance.py` 可自启一次性服务，使用现有 Playwright 与 LibreOffice 验证新功能界面，执行参数见 `--help`。测试仅生成合成书籍，不下载真实图书。
+```powershell
+uv sync --locked --extra dev --extra browser --python 3.12
+uv run --no-sync python -m playwright install chromium
+uv run --no-sync python tests/ui/original_writing_acceptance.py --help
+```
 
-`tests/test_organization.py`、`tests/test_curation.py` 和 `tests/test_guided_api.py` 验证归属纠错、计划快照、事务检查、按底本顺序组稿以及备份恢复。`tests/ui/guided_acceptance.py` 使用现有 Playwright 与 Chromium 自启一次性服务，验证导入合成资料、批量归属、组稿和导出。用明确的 Python 解释器执行脚本，参数见 `--help`。浏览器验收会在指定的新目录建立独立书库。
+| 需要验证的流程 | 场景 |
+| --- | --- |
+| 来源导入、分归、以底本组稿与导出 | `tests/ui/guided_acceptance.py`、`tests/ui/v020_acceptance.py` |
+| 原创写作、草稿、时间线、段旁建议 | `tests/ui/original_writing_acceptance.py`，使用本机 HTTP 模型替身 |
+| 段落操作、选区审阅、替换、疑难批注和质量检查 | `tests/ui/editorial_acceptance.py`、`tests/ui/editorial_tools_acceptance.py`、`tests/ui/editorial_checks_acceptance.py` |
+| PDF 原页、原件定位和窄屏 | `tests/ui/source_witness_acceptance.py` |
+| 首屏传输、事件同步、目录返回和正文草稿 | `tests/ui/workspace_requests_acceptance.py` |
 
-`tests/test_guided_quality.py` 检查独立合成样例中的归属匹配、待核范围、异文、来源可追溯性、历史目录访问和长文本预算。`tests/quality_scenarios.py` 可在新建的临时目录生成同类测试材料并写出 JSON 指标。评估记录应分别说明命中、错配、待核和预算截断，标注所用样本及实测规模。
+浏览器流程、本机模型替身和真实模型效果分别记录。需要独立验证模型时，可用 `tests/luna_scenario.py` 生成合成离线请求并校验返回提案。脚本由调用者提供响应 JSON。
 
-新增的段落修订和 AI 选区审阅可用 `tests/test_structure.py`、`test_editorial_review.py`、`test_editorial_tools.py` 与 `test_page_preview.py` 验证。在一次性书库启动本机服务并构建前端后，运行 `tests/ui/editorial_acceptance.py` 可核查 AI 断行提案、合拆段及下载 TXT 的实际内容；`tests/ui/editorial_tools_acceptance.py` 覆盖 TXT 预览、勾选替换和按章送审。两个脚本均使用合成输入，参数见各自的 `--help`。
-
-批注、术语与导出预检可用 `tests/test_editorial_checks.py` 验证，`tests/ui/editorial_checks_acceptance.py` 在真实浏览器核对同一选区的字符位置、批注待核状态与导出前提示。原件对照的浏览器流程见 `tests/ui/source_witness_acceptance.py`，包括 PDF 原页与窄屏阅读。
-
-### 长稿性能基准
+## 性能与算法样例
 
 用开发环境的 Python 在新目录生成合成书稿，分别计量定版前的来源校验、编辑器首屏接口与按原文反查整理稿位置的耗时。
 
@@ -64,17 +71,24 @@ cd ..
 
 比较两个提交时，用旧版代码生成一次样本，复制目录后，在两套环境中分别用同一版脚本执行 `run`。输出包含冻结稿哈希、校验耗时样本、单独一次校验的 Python 分配峰值与读取计数，以及编辑器接口首次与后续请求时间、响应字节和块数。首请求使用新应用实例，后续请求复用实例。编辑器接口计时包含本机 HTTP 测试客户端开销。原文反查逐次选取同一修订中的不同来源块，查完全部分页，分别记录首次请求和复用索引后的耗时。文件系统缓存和机器负载会影响结果。
 
-`tests/ui/workspace_requests_acceptance.py` 在一次性书库中用真实浏览器检查首屏传输、任务事件触发的页面请求、重新进入来源目录和未保存正文的恢复。参数为 `--base-url` 和 `--browser`。
+`tests/quality_scenarios.py` 在新建目录生成合成归属和组稿样例，并写出命中、错配、待核以及预算截断等指标。报告中注明样本规模和实测范围。
 
 ## 打包
 
-`tools/build_portable.py` 使用显式指定的已有 Windows CPython 运行时，按锁文件构建自包含目录。输出必须为新的目录；不复用维护者私有环境，不自动下载 Python，不从源码目录外寻找用户资料。打包前先构建前端，详见脚本 `--help`。
+`uv build` 生成 wheel 和含已构建界面的 Python 源码发行包。Windows 便携包另需现有的 CPython 3.12 x64 完整安装目录和 uv 可执行文件。先构建前端，再指定仓库外的新路径构建便携目录和 ZIP。
 
-`.github/workflows/verify.yml` 在拉取请求和主分支更新时执行，也可从 Actions 手动运行。在 Linux 与 Windows 上执行 Python 测试、前端检查与构建，然后从仓库外验证独立安装的 wheel，包括原生依赖、导入、编辑、导出、关闭服务、备份与恢复。Windows 便携包另外经过迁移安装目录后的同类验收，并执行真实 Chromium 写作流程。
+```powershell
+npm run build --prefix frontend
+uv run --no-sync python tools/build_portable.py --python-runtime C:\Path\To\Python312 --output D:\Build\YueCang
+uv run --no-sync python tools/archive_portable.py --candidate D:\Build\YueCang --archive D:\Build\yuecang-windows-x64.zip --extract-to 'D:\Build\测试安装'
+uv run --no-sync python tools/smoke_release.py --python 'D:\Build\测试安装\YueCang\runtime\python.exe' --work-dir 'D:\Build\测试书库' --browser auto
+```
 
-通过的 Windows 构建上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。其中包含 `yuecang-版本-windows-x64.zip`、`SHA256SUMS.txt` 和本次包内验收的 `smoke-report.json`。安装 ZIP 内的 `build-manifest.json` 记录版本、完整源码提交号和文件校验值。发布时从已验证的提交选择包，在发布说明记录对应提交、校验值、可选组件和已验证的平台。
+路径参数和离线缓存选项见构建脚本的 `--help`。便携包自带运行时、锁定的依赖和许可证。安装 ZIP 内的 `build-manifest.json` 记录版本、源码提交号、工作树状态及文件校验值。归档脚本会解压 ZIP，并核对实际解压结果的文件集合和 SHA-256。
 
-本地构建候选也应从仓库外启动，以包内 Python 验证安装、原生依赖、工作台、导入导出及恢复。
+验证工作流 `.github/workflows/verify.yml` 在拉取请求、主分支更新及手动触发时运行。Linux 和 Windows 测试拉取请求的合并结果，在仓库外用独立安装的 wheel 验证导入、编辑、导出、关闭服务、备份与恢复。Windows 便携候选对应触发提交，或拉取请求的分支提交。便携验收在从最终 ZIP 解压出的 Unicode 路径运行启动器、Python 服务和 Chromium，覆盖写作及混合来源整理。
+
+通过的 Windows 候选上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。工件包含版本 ZIP、`SHA256SUMS.txt` 和 `smoke-report.json`。发布时选择已验证的主分支提交，在发布说明中记录提交号、校验值、可选组件和实测平台。
 
 ## 修改原则
 

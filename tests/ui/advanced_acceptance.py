@@ -32,7 +32,7 @@ def main():
         page.on("pageerror", lambda error: errors.append(str(error)))
         try:
             page.goto(args.base_url, wait_until="domcontentloaded")
-            expect(page.get_by_role("heading", name="从每一份来源开始")).to_be_visible()
+            expect(page.get_by_role("heading", name="来源与导入", exact=True)).to_be_visible()
             headers = {"X-Yuecang-CSRF": context.request.get(args.base_url + "/api/session").json()["csrf_token"]}
 
             def get(path):
@@ -67,7 +67,7 @@ def main():
                 return book, draft
 
             def nav(label):
-                page.get_by_role("navigation", name="工作台导航").get_by_role("button", name=label, exact=True).click()
+                page.get_by_role("navigation", name="工作台导航").get_by_role("link", name=label, exact=True).click()
 
             def open_book(book):
                 nav("图书与版本")
@@ -87,12 +87,12 @@ def main():
             image_name = f"synthetic-page-{marker}.png"
             image_name = upload(image_name, png, "image/png")["name"]
             page.reload(wait_until="domcontentloaded")
-            expect(page.locator(".version-label")).to_have_text("LOCAL WORKBENCH · 0.3.0")
+            expect(page.locator(".connection-indicator")).to_have_text("已连接")
             page.locator(".source-list-row").filter(has_text=image_name).click()
             page.get_by_role("button", name="核对原图", exact=True).click()
             image = page.locator(".source-resource img")
             expect(image).to_be_visible()
-            assert image.evaluate("element => element.complete && element.naturalWidth === 32")
+            expect(image).to_have_js_property("naturalWidth", 32)
             with page.expect_download() as download:
                 page.get_by_role("link", name="下载原件", exact=True).click()
             download.value.save_as(output / "synthetic-original.png")

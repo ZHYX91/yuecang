@@ -1,22 +1,13 @@
-import { useVisibleEffect } from './visibility';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, post } from './api';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useCollection } from './collections';
-import {
-  Badge,
-  Empty,
-  Issues,
-  JsonDetails,
-  Pager,
-  Search,
-  SectionHeading,
-  shortId,
-} from './components';
+import { Empty, Issues, Pager, Search, SectionHeading } from './components';
 import { useWorkbench } from './store';
 import EditorialProposal from './EditorialProposal';
+import ReviewRequestPanel from './ReviewRequestPanel';
 import ShortcutPreferences, { useShortcuts } from './ShortcutPreferences';
 import { shortcutAction } from './shortcuts';
-import type { RecordData, RevisionFocus } from './types';
+import type { RevisionFocus } from './types';
+import { Screen } from './visibility';
 
 export default function Review({
   requestId,
@@ -29,38 +20,16 @@ export default function Review({
   openRevision: (id: string, focus?: RevisionFocus) => void;
   openSource?: (id: string, focus?: RevisionFocus) => void;
 }) {
-  const { state, run, busy, notify } = useWorkbench();
-  const [request, setRequest] = useState<RecordData | null>(null);
-  const [responseText, setResponseText] = useState('');
-  const [requestError, setRequestError] = useState('');
+  const { state, busy } = useWorkbench();
   const [allRequests, setAllRequests] = useState(false);
   const [filter, setFilter] = useState('pending');
   const [query, setQuery] = useState('');
   const [showRequest, setShowRequest] = useState(!!requestId);
-  const [requestQuery, setRequestQuery] = useState('');
+  const requestPanelId = useId();
   useEffect(() => {
-    if (!requestId) {
-      setRequest(null);
-      return;
-    }
-    setRequest(null);
-    setResponseText('');
-    setRequestError('');
-    setShowRequest(true);
+    if (requestId) setShowRequest(true);
     setAllRequests(false);
     setFilter('pending');
-  }, [requestId]);
-  useVisibleEffect(() => {
-    if (!requestId) return;
-    const controller = new AbortController();
-    void api(`/api/review-requests/${encodeURIComponent(requestId)}`, { signal: controller.signal })
-      .then((data) => {
-        if (!controller.signal.aborted) setRequest(data);
-      })
-      .catch((error) => {
-        if (error.name !== 'AbortError') setRequestError(error.message);
-      });
-    return () => controller.abort();
   }, [requestId]);
   const pagination = useCollection(
     'proposals',
@@ -105,183 +74,30 @@ export default function Review({
     const next = remaining[Math.min(decided.index, remaining.length - 1)];
     (next || list.current).focus();
   }, [pagination.items, pagination.loading]);
-  const requests = useCollection(
-    'review_requests',
-    { search: requestQuery.trim() },
-    15,
-    showRequest,
-  );
-  const submitResponse = async () => {
-    let response: unknown;
-    try {
-      response = JSON.parse(responseText);
-    } catch {
-      notify('响应不是有效的 JSON，请检查引号、逗号和括号。', 'error');
-      return;
-    }
-    const result = await run('响应已校验并转为校订提案。', () =>
-      post(`/api/review-requests/${requestId}/response`, { response }),
-    );
-    if (result) {
-      setResponseText('');
-      setRequest((previous) =>
-        previous?.id === requestId ? { ...previous, status: 'completed' } : previous,
-      );
-    }
-  };
-  const downloadRequest = () => {
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify(request, null, 2)], { type: 'application/json' }),
-    );
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `yuecang-review-${shortId(requestId)}.json`;
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
   return (
     <>
       <SectionHeading
-        eyebrow="REVIEW DESK"
-        title="每一次校订，都看得清楚"
-        description="查看原文、建议和依据。接受建议会生成新修订，原始文本始终保留。"
+        title="校订待办"
+        description="查看修改建议及依据。每条采纳的建议都会生成一份修订。"
         actions={
-          <button className="button" onClick={() => setShowRequest(!showRequest)}>
-            {showRequest ? '收起审阅请求' : '离线审阅请求'}
+          <button
+            className="button"
+            aria-expanded={showRequest}
+            aria-controls={requestPanelId}
+            onClick={() => setShowRequest((visible) => !visible)}
+          >
+            审阅请求
           </button>
         }
       />
-      {showRequest && (
-        <section className="card offline-review">
-          <div className="card-heading">
-            <h2>离线审阅</h2>
-            {request && (
-              <button className="button small" onClick={downloadRequest}>
-                下载请求 JSON
-              </button>
-            )}
-          </div>
-          <p className="muted">
-            在整理稿中创建离线审阅请求，将模型或人工处理结果导入这里。所有范围与证据都会再次校验。
-          </p>
-          <Search
-            value={requestQuery}
-            onChange={(value) => {
-              setRequestQuery(value);
-              requests.setPage(0);
-            }}
-            placeholder="搜索审阅请求或修订编号"
-          />
-          <label>
-            审阅请求
-            <select
-              aria-label="审阅请求"
-              disabled={busy > 0}
-              value={requestId}
-              onChange={(event) => setRequestId(event.target.value)}
-            >
-              <option value="">选择审阅请求</option>
-              {requests.items.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {state.revisions.find((r) => r.id === item.revision_id)?.metadata?.title ||
-                    '整理稿'}
-                  {' · '}
-                  {shortId(item.revision_id)} / {shortId(item.id)} ·{' '}
-                  {(
-                    {
-                      ready: '待处理',
-                      completed: '已完成',
-                      sending: '发送中',
-                      needs_attention: '需要关注',
-                    } as RecordData
-                  )[item.status] ||
-                    item.status ||
-                    '待处理'}
-                </option>
-              ))}
-              {requestId && !requests.items.some((item) => item.id === requestId) && (
-                <option value={requestId}>{shortId(requestId)}</option>
-              )}
-            </select>
-          </label>
-          <Pager
-            page={requests.page}
-            total={requests.total}
-            size={requests.size}
-            onChange={requests.setPage}
-          />
-          <Issues issues={[requests.error, requestError].filter(Boolean)} />
-          {request && (
-            <>
-              <div className="inline-banner warm review-batch">
-                <div>
-                  <strong>
-                    共 {request.payload?.batch?.count || 1} 片 · 当前第{' '}
-                    {request.payload?.batch?.index || 1} 片
-                  </strong>
-                  <p>
-                    每片分别下载并导入结果。完成本片不代表全书完成；请在上方切换其他待处理请求。
-                  </p>
-                </div>
-                <Badge
-                  status={requests.items.find((r) => r.id === requestId)?.status || request.status}
-                />
-              </div>
-              <details className="provenance-details">
-                <summary>本片范围（原始块的 Unicode 码点）</summary>
-                {(request.payload?.blocks || []).map((block: RecordData) => (
-                  <p key={`${block.id}:${block.start || 0}`}>
-                    块 {shortId(block.id)}：{block.start || 0}–
-                    {block.end ?? Array.from(block.text || '').length}
-                    {' / '}
-                    {block.block_length ?? Array.from(block.text || '').length} 字符
-                  </p>
-                ))}
-              </details>
-              <JsonDetails title="查看请求文本与允许引用的证据" value={request} />
-              <label>
-                导入结构化响应
-                <textarea
-                  aria-label="导入结构化响应"
-                  className="code-input"
-                  rows={8}
-                  value={responseText}
-                  onChange={(event) => setResponseText(event.target.value)}
-                  placeholder={
-                    '{"corrections": [{"block_id": "请求中的块 ID", "start": 0, "end": 1, "old_text": "原字", "new_text": "新字", "reason": "原因", "evidence": []}]}'
-                  }
-                />
-              </label>
-              <p className="field-help">
-                corrections 包含 block_id、start/end（Unicode 码点范围）、old_text、new_text、reason
-                和
-                evidence。坐标从原始块开始计数，不能从分片重新归零，也不能越片；证据只能引用本请求提供的来源区间。
-              </p>
-              <div className="button-group">
-                <button
-                  className="button primary"
-                  disabled={busy > 0 || !responseText.trim()}
-                  onClick={() => void submitResponse()}
-                >
-                  校验并导入提案
-                </button>
-                <label className="button file-button">
-                  从 JSON 文件读取
-                  <input
-                    type="file"
-                    accept=".json,application/json"
-                    onChange={async (event) => {
-                      const file = event.target.files?.[0];
-                      if (file) setResponseText(await file.text());
-                      event.target.value = '';
-                    }}
-                  />
-                </label>
-              </div>
-            </>
-          )}
-        </section>
-      )}
+      <Screen active={showRequest}>
+        <ReviewRequestPanel
+          panelId={requestPanelId}
+          requestId={requestId}
+          setRequestId={setRequestId}
+          openRevision={openRevision}
+        />
+      </Screen>
       <div className="list-toolbar">
         <Search
           value={query}
@@ -303,7 +119,7 @@ export default function Review({
             </select>
           </label>
         )}
-        <div className="filter-tabs">
+        <div className="filter-tabs" role="group" aria-label="校订状态筛选">
           {[
             ['pending', '待审阅'],
             ['accepted', '已接受'],
@@ -313,6 +129,7 @@ export default function Review({
             <button
               key={value}
               className={filter === value ? 'active' : ''}
+              aria-pressed={filter === value}
               onClick={() => {
                 setFilter(value);
                 pagination.setPage(0);
@@ -334,6 +151,7 @@ export default function Review({
         className="proposal-list"
         role="list"
         aria-label="校订建议列表"
+        aria-busy={pagination.loading}
         aria-keyshortcuts={
           [keys.nextProposal, keys.previousProposal].filter(Boolean).join(' ').toUpperCase() ||
           undefined

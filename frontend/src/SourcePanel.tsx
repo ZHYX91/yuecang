@@ -1,5 +1,5 @@
 import { useVisibleEffect } from './visibility';
-import { useEffect, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { focusText, frozenOffset } from './editorial';
 import { api, post } from './api';
 import { useWorkbench } from './store';
@@ -15,6 +15,7 @@ import {
   spanKey,
   textOf,
   type Block,
+  type RecordData,
   type SelectedSpan,
   type Source,
 } from './types';
@@ -32,6 +33,22 @@ const blockLabels: Record<string, string> = {
   page_break: '分页',
   unknown: '待识别',
 };
+const dispositionLabels: Record<string, string> = {
+  used: '已归属',
+  pending: '待处理',
+  ignored: '明确忽略',
+  attachment: '附属内容',
+  duplicate: '重复内容',
+};
+const structureTypes = new Set(['figure', 'unknown', 'formula', 'table']);
+const selectable = (block: Block) => textOf(block).length > 0 || structureTypes.has(block.type);
+
+type SourceDetail = Source & {
+  blocks: Block[];
+  dispositions: { block_id: string; kind: string }[];
+};
+const noBlocks: Block[] = [];
+
 export function SourcePanel({
   sourceId,
   focus,
@@ -49,41 +66,56 @@ export function SourcePanel({
 }) {
   const { state, run, busy } = useWorkbench();
   const dispositionGeneration = state.disposition_generation;
-  const [reloadKey, setReloadKey] = useState(0);
-  const [source, setSource] = useState<Source | null>(null);
-  const [blocks, setBlocks] = useState<Block[]>([]);
+  const [source, setSource] = useState<SourceDetail | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(Boolean(sourceId));
   const [query, setQuery] = useState('');
   const [range, setRange] = useState<{ block: Block; start: number; end: number } | null>(null);
   const textareas = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const blocks = source?.blocks || noBlocks;
   useVisibleEffect(() => {
     setError('');
     if (!sourceId) return;
     const controller = new AbortController();
-    void api<any>(`/api/sources/${encodeURIComponent(sourceId)}`, { signal: controller.signal })
+    void api<SourceDetail>(`/api/sources/${encodeURIComponent(sourceId)}`, {
+      signal: controller.signal,
+    })
       .then((data) => {
-        if (controller.signal.aborted) return;
-        setSource(data.source || data);
-        setBlocks(data.blocks || data.source?.blocks || data.extraction?.blocks || []);
+        if (!controller.signal.aborted) setSource(data);
       })
       .catch((error) => {
-        if (error.name !== 'AbortError') setError(error.message);
+        if (!controller.signal.aborted) setError(error.message);
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [sourceId, reloadKey, dispositionGeneration]);
-  const filtered = blocks.filter(
-    (block) => !query || textOf(block).toLowerCase().includes(query.toLowerCase()),
+  }, [sourceId, dispositionGeneration]);
+  const blockPositions = useMemo(
+    () => new Map(blocks.map((block, index) => [block.id, index])),
+    [blocks],
   );
+  const dispositionKinds = useMemo(() => {
+    const kinds = new Map<string, Set<string>>();
+    for (const item of source?.dispositions || []) {
+      const labels = kinds.get(item.block_id) || new Set<string>();
+      labels.add(dispositionLabels[item.kind] || item.kind);
+      kinds.set(item.block_id, labels);
+    }
+    return new Map(Array.from(kinds, ([id, labels]) => [id, [...labels].join(' · ')]));
+  }, [source?.dispositions]);
+  const filtered = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return term ? blocks.filter((block) => textOf(block).toLowerCase().includes(term)) : blocks;
+  }, [blocks, query]);
+  const selectedKeys = useMemo(() => new Set(selections.map(spanKey)), [selections]);
   const pagination = usePagination(filtered, compact ? 10 : 15);
   const lastFocus = useRef<RevisionFocus | null>(null);
-  useEffect(() => {
-    if (!focus || lastFocus.current === focus || !blocks.length) return;
-    const index = blocks.findIndex((block) => block.id === focus.blockId);
-    if (index < 0) return;
+  useVisibleEffect(() => {
+    if (!focus || lastFocus.current === focus) return;
+    const index = blockPositions.get(focus.blockId);
+    if (index === undefined) return;
+    setRange(null);
     if (query) {
       setQuery('');
       return;
@@ -98,7 +130,7 @@ export function SourcePanel({
     else
       document.getElementById('source-block-' + focus.blockId)?.scrollIntoView({ block: 'center' });
     lastFocus.current = focus;
-  }, [focus, blocks, query, pagination.page, pagination.size, pagination.setPage]);
+  }, [focus, blocks, blockPositions, query, pagination.page, pagination.size, pagination.setPage]);
   const toSpan = (block: Block, start = 0, end?: number): SelectedSpan => {
     const text = textOf(block);
     return {
@@ -111,6 +143,9 @@ export function SourcePanel({
       type: block.type,
     };
   };
+  const pageChoices = pagination.visible.filter(selectable);
+  const wholeBlockOnly =
+    range && (structureTypes.has(range.block.type) || !!range.block.resources?.length);
   if (!sourceId)
     return (
       <Empty title="选择一份来源" icon="sources">
@@ -119,8 +154,8 @@ export function SourcePanel({
     );
   if (loading)
     return (
-      <div className="loading-inline">
-        <span className="spinner" />
+      <div className="loading-inline" role="status">
+        <span className="spinner" aria-hidden="true" />
         正在读取来源…
       </div>
     );
@@ -161,7 +196,7 @@ export function SourcePanel({
         <details className="segment-suggestions">
           <summary>识别到 {source.metadata.suggested_segments.length} 个范围候选</summary>
           <p className="muted">候选不会自动归并。确认范围后，可选入整理片段。</p>
-          {source.metadata.suggested_segments.map((segment: any, index: number) => (
+          {source.metadata.suggested_segments.map((segment: RecordData, index: number) => (
             <div className="segment-row" key={index}>
               <span>
                 <strong>{segment.title || '待确认范围'}</strong>
@@ -171,13 +206,14 @@ export function SourcePanel({
               </span>
               <button
                 className="button small"
-                onClick={() =>
+                onClick={() => {
+                  const ids = new Set<string>(segment.block_ids);
                   add(
                     blocks
-                      .filter((block) => segment.block_ids?.includes(block.id))
+                      .filter((block) => ids.has(block.id) && selectable(block))
                       .map((block) => toSpan(block)),
-                  )
-                }
+                  );
+                }}
               >
                 选择此范围
               </button>
@@ -190,6 +226,7 @@ export function SourcePanel({
           value={query}
           onChange={(value) => {
             setQuery(value);
+            setRange(null);
             pagination.setPage(0);
           }}
           placeholder="搜索来源内容"
@@ -197,8 +234,8 @@ export function SourcePanel({
         {add && (
           <button
             className="button small"
-            disabled={!pagination.visible.length}
-            onClick={() => add(pagination.visible.map((block) => toSpan(block)))}
+            disabled={!pageChoices.length}
+            onClick={() => add(pageChoices.map((block) => toSpan(block)))}
           >
             选择本页
           </button>
@@ -206,22 +243,30 @@ export function SourcePanel({
       </div>
       {range && add && (
         <div className="range-action">
-          <span>已选 {range.end - range.start} 字</span>
+          <span role="status">
+            第 {(blockPositions.get(range.block.id) ?? 0) + 1} 块 · 已选 {range.end - range.start}{' '}
+            字{wholeBlockOnly && ' · 此块含结构或资源，需要整块选入'}
+          </span>
           <button
             className="button small accent"
             onClick={() => {
-              add([toSpan(range.block, range.start, range.end)]);
+              add([
+                wholeBlockOnly ? toSpan(range.block) : toSpan(range.block, range.start, range.end),
+              ]);
               setRange(null);
             }}
           >
-            采用所选文字
+            {wholeBlockOnly ? '选择整个内容块' : '采用所选文字'}
           </button>
         </div>
       )}
       <div className="source-blocks">
-        {pagination.visible.map((block, index) => {
+        {pagination.visible.map((block) => {
           const full = toSpan(block);
-          const checked = selections.some((span) => spanKey(span) === spanKey(full));
+          const key = spanKey(full);
+          const checked = selectedKeys.has(key);
+          const number = (blockPositions.get(block.id) ?? 0) + 1;
+          const text = textOf(block);
           return (
             <article
               id={compact ? undefined : 'source-block-' + block.id}
@@ -233,43 +278,41 @@ export function SourcePanel({
                   {add && (
                     <input
                       type="checkbox"
-                      aria-label={`选择第 ${pagination.page * pagination.size + index + 1} 块`}
+                      aria-label={`选择第 ${number} 块`}
                       checked={checked}
-                      onChange={(event) =>
-                        event.target.checked ? add([full]) : remove?.(spanKey(full))
-                      }
+                      disabled={!selectable(block)}
+                      onChange={(event) => (event.target.checked ? add([full]) : remove?.(key))}
                     />
                   )}
-                  <span className="block-number">
-                    {String(pagination.page * pagination.size + index + 1).padStart(2, '0')}
-                  </span>
+                  <span className="block-number">{String(number).padStart(2, '0')}</span>
                   <span>{blockLabels[block.type] || block.type || '正文'}</span>
                 </label>
                 {block.locator?.page && <span>第 {block.locator.page} 页</span>}
               </div>
-              {!textOf(block).trim() && textOf(block).length > 0 ? (
-                <p className="blank-block">空白 / 分隔 · {textOf(block).length} 个字符</p>
-              ) : textOf(block) ? (
+              {!text.trim() && text.length > 0 ? (
+                <p className="blank-block">空白 / 分隔 · {full.end} 个字符</p>
+              ) : text ? (
                 <textarea
                   ref={(element) => {
-                    textareas.current[block.id] = element;
+                    if (element) textareas.current[block.id] = element;
+                    else delete textareas.current[block.id];
                   }}
                   className={`source-text type-${block.type}`}
-                  aria-label={`来源内容 ${pagination.page * pagination.size + index + 1}`}
-                  value={textOf(block)}
+                  aria-label={`来源内容 ${number}`}
+                  value={text}
                   readOnly
-                  rows={Math.max(
-                    2,
-                    Math.min(10, Math.ceil(textOf(block).length / (compact ? 35 : 60))),
-                  )}
+                  rows={Math.max(2, Math.min(10, Math.ceil(text.length / (compact ? 35 : 60))))}
                   onSelect={(event) => {
-                    const element = event.currentTarget;
-                    if (element.selectionEnd > element.selectionStart)
-                      setRange({
-                        block,
-                        start: frozenOffset(textOf(block), element.selectionStart),
-                        end: frozenOffset(textOf(block), element.selectionEnd),
-                      });
+                    const { selectionStart, selectionEnd } = event.currentTarget;
+                    setRange(
+                      selectionEnd > selectionStart
+                        ? {
+                            block,
+                            start: frozenOffset(text, selectionStart),
+                            end: frozenOffset(text, selectionEnd),
+                          }
+                        : null,
+                    );
                   }}
                 />
               ) : (
@@ -279,8 +322,8 @@ export function SourcePanel({
               )}
               {block.issues && <Issues issues={block.issues} />}
               {(block.resources || [])
-                .filter((resource: any) => resource.sha256)
-                .map((resource: any, ordinal: number) => (
+                .filter((resource: RecordData) => resource.sha256)
+                .map((resource: RecordData, ordinal: number) => (
                   <SourceResource
                     key={`${resource.sha256}:${ordinal}`}
                     sourceId={sourceId}
@@ -288,45 +331,24 @@ export function SourcePanel({
                   />
                 ))}
               <div className="disposition-row">
-                <span>
-                  {(source?.dispositions || [])
-                    .filter((item: any) => item.block_id === block.id)
-                    .map(
-                      (item: any) =>
-                        (
-                          ({
-                            used: '已归属',
-                            pending: '待处理',
-                            ignored: '明确忽略',
-                            attachment: '附属内容',
-                            duplicate: '重复内容',
-                          }) as Record<string, string>
-                        )[item.kind] || item.kind,
-                    )
-                    .filter(
-                      (value: string, index: number, array: string[]) =>
-                        array.indexOf(value) === index,
-                    )
-                    .join(' · ')}
-                </span>
+                <span>{dispositionKinds.get(block.id)}</span>
                 <select
-                  aria-label={`来源块 ${pagination.page * pagination.size + index + 1} 处置`}
+                  aria-label={`来源块 ${number} 处置`}
                   value=""
                   disabled={busy > 0}
                   onChange={async (event) => {
                     const kind = event.target.value;
                     if (!kind) return;
-                    const result = await run('来源块处置已记录。', () =>
+                    await run('来源块处置已记录。', () =>
                       post('/api/dispositions', {
                         source_id: sourceId,
                         block_id: block.id,
                         start: 0,
-                        end: Array.from(textOf(block)).length,
+                        end: full.end,
                         kind,
                         reason: '用户在来源预览中明确选择',
                       }),
                     );
-                    if (result) setReloadKey((value) => value + 1);
                   }}
                 >
                   <option value="">标记此块…</option>
@@ -349,13 +371,16 @@ export function SourcePanel({
         page={pagination.page}
         total={filtered.length}
         size={pagination.size}
-        onChange={pagination.setPage}
+        onChange={(page) => {
+          setRange(null);
+          pagination.setPage(page);
+        }}
       />
     </div>
   );
 }
 
-export function SourceResource({ sourceId, resource }: { sourceId: string; resource: any }) {
+export function SourceResource({ sourceId, resource }: { sourceId: string; resource: RecordData }) {
   const [open, setOpen] = useState(false);
   const url = `/api/sources/${encodeURIComponent(sourceId)}/resources/${encodeURIComponent(resource.sha256)}`;
   const raster = resource.mime
@@ -365,7 +390,7 @@ export function SourceResource({ sourceId, resource }: { sourceId: string; resou
     <div className="source-resource">
       <div className="button-group">
         {raster && (
-          <button className="text-button" onClick={() => setOpen(!open)}>
+          <button className="text-button" aria-expanded={open} onClick={() => setOpen(!open)}>
             {open ? '收起原图' : '核对原图'}
           </button>
         )}
