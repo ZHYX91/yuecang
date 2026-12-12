@@ -94,7 +94,11 @@ uv run --no-sync python tools/smoke_release.py --python 'D:\Build\测试安装\Y
 
 手动触发时，Linux 作业还在临时运行器上安装 LibreOffice Writer、Tesseract 和中英语言包，验证真实 DOC 转换、图像和扫描 PDF 的 OCR、默认中英识别及临时资源清理。任一格式用例被跳过会使这一步失败。
 
-通过的 Windows 候选上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。工件包含版本 ZIP、`SHA256SUMS.txt` 和 `smoke-report.json`。发布时选择已验证的主分支提交，在发布说明中记录提交号、校验值、可选组件和实测平台。
+通过的 Windows 候选上传 `yuecang-windows-x64-提交号前12位`，保留 30 天。工件包含版本 ZIP、`SHA256SUMS.txt` 和 `smoke-report.json`。
+
+## 正式发布
+
+首次正式发布前，确定版本标签格式，并在 GitHub 配置标签保护规则。每次发布前确认规则覆盖拟用的正式版本标签，禁止修改或删除。为已验证的主分支提交创建标签，在发布说明中记录提交号、校验值、可选组件和实测平台。发布后如需修正代码，使用新版本和新标签。
 
 ## 修改原则
 
